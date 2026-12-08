@@ -28,6 +28,16 @@ impl ThemeMode {
     pub const fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
+
+    /// Returns the matching [`ThemeMode`] for an egui `dark_mode` flag.
+    #[inline]
+    pub const fn from_dark(dark: bool) -> Self {
+        if dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
 }
 
 /// Canonical design tokens from `gms_studio/ui/theme.py` (`DESIGN_TOKENS`).
@@ -65,6 +75,7 @@ pub struct ThemePalette {
     pub fg: Color32,
     pub fg_disabled: Color32,
     pub accent_fg: Color32,
+    pub ok_fg: Color32,
     pub compact_fg: Color32,
     pub danger_fg: Color32,
     pub menu_active_bg: Color32,
@@ -101,9 +112,10 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     bg_field: hex("#111111"),
     fg: hex("#e0e0e0"),
     fg_disabled: hex("#666666"),
-    accent_fg: hex("#00ffcc"),
-    compact_fg: hex("#ffcc00"),
-    danger_fg: hex("#ff5555"),
+    accent_fg: hex("#80b0e0"),
+    ok_fg: hex("#72b882"),
+    compact_fg: hex("#d4b268"),
+    danger_fg: hex("#d47070"),
     menu_active_bg: hex("#004080"),
     menu_active_fg: hex("#ffffff"),
     bevel_light: hex("#444444"),
@@ -112,10 +124,10 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     sidebar_bg: hex("#222428"),
     sidebar_hover: hex("#2f343d"),
     sidebar_text: hex("#e0e0e0"),
-    sidebar_hover_text: hex("#00ffff"),
+    sidebar_hover_text: hex("#a6caf0"),
     ruler_bg: hex("#222428"),
     ruler_tick: hex("#d0d0d0"),
-    ruler_bar_fg: hex("#00ffff"),
+    ruler_bar_fg: hex("#80b0e0"),
     ruler_beat_fg: hex("#e0e0e0"),
     ruler_sub_fg: hex("#888888"),
     row_even: hex("#080b0e"),
@@ -139,7 +151,8 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     fg: hex("#000000"),
     fg_disabled: hex("#808080"),
     accent_fg: hex("#000080"),
-    compact_fg: hex("#400040"),
+    ok_fg: hex("#006000"),
+    compact_fg: hex("#804000"),
     danger_fg: hex("#800000"),
     menu_active_bg: hex("#000080"),
     menu_active_fg: hex("#ffffff"),
@@ -342,9 +355,11 @@ mod tests {
     fn palettes_match_exact_hex_tokens() {
         assert_eq!(DARK_PALETTE.row_even, Color32::from_rgb(0x08, 0x0b, 0x0e));
         assert_eq!(DARK_PALETTE.bg, Color32::from_rgb(0x1e, 0x1e, 0x1e));
-        assert_eq!(DARK_PALETTE.accent_fg, Color32::from_rgb(0x00, 0xff, 0xcc));
+        assert_eq!(DARK_PALETTE.accent_fg, Color32::from_rgb(0x80, 0xb0, 0xe0));
+        assert_eq!(DARK_PALETTE.ok_fg, Color32::from_rgb(0x72, 0xb8, 0x82));
 
         assert_eq!(LIGHT_PALETTE.bg, Color32::from_rgb(0xd4, 0xd0, 0xc8));
+        assert_eq!(LIGHT_PALETTE.ok_fg, Color32::from_rgb(0x00, 0x60, 0x00));
         assert_eq!(LIGHT_PALETTE.row_even, Color32::from_rgb(0x00, 0x00, 0x00));
         assert_eq!(LIGHT_PALETTE.row_odd, Color32::from_rgb(0x06, 0x10, 0x0b));
     }

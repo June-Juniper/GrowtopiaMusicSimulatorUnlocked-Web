@@ -26,7 +26,7 @@ use gms_renderer::import_canvases::{
     MiniRollLane, MiniRollNote, PitchMatrixData, IMPORT_COL_WIDTH, IMPORT_HEADER_WIDTH,
 };
 use gms_renderer::sequencer::{note_instrument_key, note_letter_and_accidental, DRUM_NAMES};
-use gms_renderer::theme::{hex, instrument_color};
+use gms_renderer::theme::{hex, instrument_color, ThemeMode};
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::AnalyzeMidiRequest;
@@ -923,7 +923,7 @@ fn show_import_sheet_preview(
             Align2::CENTER_CENTER,
             msg,
             FontId::monospace(11.0),
-            hex("#00ffcc"),
+            hex("#80b0e0"),
         );
         return;
     };
@@ -949,7 +949,7 @@ fn show_import_sheet_preview(
                 Align2::CENTER_CENTER,
                 format!("{}", c + 1),
                 FontId::monospace(9.0),
-                hex("#00ffff"),
+                hex("#80b0e0"),
             );
         }
 
@@ -1057,11 +1057,12 @@ fn show_import_hotspots_tab(ui: &mut Ui, state: &mut MidiImportState) {
                 diag.total_columns, diag.worlds_required
             ));
             ui.separator();
+            let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
             ui.colored_label(
                 if diag.dropped_out_of_range > 0 || diag.dropped_polyphony_overflow > 0 {
-                    hex("#ffcc00")
+                    p.compact_fg
                 } else {
-                    hex("#00ff88")
+                    p.ok_fg
                 },
                 format!(
                     "Dropped: {} range / {} polyphony",
@@ -1074,7 +1075,7 @@ fn show_import_hotspots_tab(ui: &mut Ui, state: &mut MidiImportState) {
     ui.add_space(6.0);
     ui.label(RichText::new("Polyphony & Collision Hotspots (>14 notes on a single step):").strong());
     if diag.hotspots.is_empty() {
-        let ok_col = if ui.visuals().dark_mode { hex("#00ff88") } else { hex("#006622") };
+        let ok_col = ThemeMode::from_dark(ui.visuals().dark_mode).palette().ok_fg;
         ui.colored_label(ok_col, "No polyphony hotspots detected.");
     } else {
         egui::ScrollArea::vertical().show(ui, |ui| {

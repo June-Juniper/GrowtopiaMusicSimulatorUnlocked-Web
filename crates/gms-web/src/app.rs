@@ -27,7 +27,7 @@ use gms_renderer::sequencer::{
     note_instrument_key, SequencerRenderData, SequencerToolMode, SequencerViewMode,
     SequencerViewportState, SequencerWgpuCallback, DRUM_NAMES,
 };
-use gms_renderer::theme::{apply_theme, hex, instrument_color, ThemeMode};
+use gms_renderer::theme::{apply_theme, instrument_color, ThemeMode};
 
 use crate::api::{
     decode_gmsu_b64, encode_gmsu_b64, ApiClient, AutoSweepRequest, AutoSweepResponse,
@@ -2319,6 +2319,7 @@ impl GmsWebStudioApp {
                 let row = self.vp.y_to_row(local.y);
                 self.vp.hover_row = Some(row);
                 if local.x >= lw {
+                    self.vp.hover_local_pos = Some([local.x, local.y]);
                     let st = self.vp.step_ticks.max(1);
                     match self.vp.view_mode {
                         SequencerViewMode::Gmsu => {
@@ -2336,16 +2337,19 @@ impl GmsWebStudioApp {
                 } else {
                     self.vp.hover_col = None;
                     self.vp.hover_tick = None;
+                    self.vp.hover_local_pos = None;
                 }
             } else {
                 self.vp.hover_row = None;
                 self.vp.hover_col = None;
                 self.vp.hover_tick = None;
+                self.vp.hover_local_pos = None;
             }
         } else {
             self.vp.hover_row = None;
             self.vp.hover_col = None;
             self.vp.hover_tick = None;
+            self.vp.hover_local_pos = None;
         }
 
         // Scroll Wheel handling (Zoom, Volume, Duration, Pan)
@@ -3164,7 +3168,8 @@ impl GmsWebStudioApp {
                     }
                     ui.separator();
 
-                    ui.toggle_value(&mut self.mobile_edit_bar_open, "Edit/Len");
+                    ui.toggle_value(&mut self.mobile_edit_bar_open, "Quick Edit")
+                        .on_hover_text("Toggle quick edit, nudge & duration buttons");
                     ui.toggle_value(&mut self.mobile_inspector_open, "Inspector");
                 });
                 return;
@@ -3324,13 +3329,6 @@ impl GmsWebStudioApp {
                     if ui.button("Sounds...").clicked() {
                         self.trigger_open_sample_zip_dialog(ctx);
                     }
-                    if ui.button("1:1").clicked() {
-                        self.vp.row_height = 28.0;
-                        self.vp.square_grid = true;
-                        self.vp.sync_square_grid();
-                        self.vp.clamp_scroll_y(self.last_viewport_height);
-                        self.render_cache = None;
-                    }
                     if ui.button("Zoom +").clicked() {
                         self.vp.zoom(1.25);
                         self.vp.clamp_scroll_y(self.last_viewport_height);
@@ -3356,7 +3354,8 @@ impl GmsWebStudioApp {
                     }
                     let cols = self.total_project_cols();
                     let fits = cols <= self.world_limit;
-                    let ok_col = if ui.visuals().dark_mode { hex("#00ff88") } else { hex("#006622") };
+                    let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
+                    let ok_col = p.ok_fg;
                     let err_col = ui.visuals().error_fg_color;
                     ui.colored_label(
                         if fits { ok_col } else { err_col },
@@ -3410,7 +3409,8 @@ impl GmsWebStudioApp {
 
                     let cols = self.total_project_cols();
                     let fits = cols <= self.world_limit;
-                    let ok_col = if ui.visuals().dark_mode { hex("#00ff88") } else { hex("#006622") };
+                    let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
+                    let ok_col = p.ok_fg;
                     let err_col = ui.visuals().error_fg_color;
                     ui.colored_label(
                         if fits { ok_col } else { err_col },
@@ -4103,11 +4103,12 @@ impl GmsWebStudioApp {
                         ui.strong("Coll");
                         ui.strong("Payoff");
                         ui.end_row();
+                        let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
                         for (i, row) in self.c5_leaderboard.iter().enumerate() {
                             let col = if row.fits_target {
-                                hex("#00ff88")
+                                p.ok_fg
                             } else {
-                                hex("#ffcc00")
+                                p.compact_fg
                             };
                             ui.label(format!("{}", i + 1));
                             ui.label(&row.tempo_mode);
@@ -4148,7 +4149,46 @@ impl GmsWebStudioApp {
                 ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
             }
 
-            // Palette / Page Bar (compact on mobile, full on desktop)
+            let total_cols = self.total_project_cols();
+            let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
+            let step_col = p.ok_fg;
+
+            let show_quick_edit_buttons = |app: &mut Self, ui: &mut egui::Ui| {
+                if ui.button("Del").on_hover_text("Delete selected [Del]").clicked() {
+                    app.action_smart_delete();
+                }
+                if ui.button("Copy").on_hover_text("Copy [Ctrl+C]").clicked() {
+                    app.action_copy();
+                }
+                if ui.button("Paste").on_hover_text("Paste [Ctrl+V]").clicked() {
+                    app.action_paste();
+                }
+                if ui.button("Dup").on_hover_text("Duplicate [Ctrl+D]").clicked() {
+                    app.action_duplicate();
+                }
+                ui.separator();
+                if ui.button("< Step").clicked() {
+                    app.action_nudge_horizontal(-1, false);
+                }
+                if ui.button("Step >").clicked() {
+                    app.action_nudge_horizontal(1, false);
+                }
+                if ui.button("Row Up").clicked() {
+                    app.action_nudge_vertical(-1);
+                }
+                if ui.button("Row Dn").clicked() {
+                    app.action_nudge_vertical(1);
+                }
+                ui.separator();
+                if ui.button("-Shorter").clicked() {
+                    app.action_adjust_duration(-1, false);
+                }
+                if ui.button("+Longer").clicked() {
+                    app.action_adjust_duration(1, false);
+                }
+            };
+
+            // Compact Palette + Categorized Dropdowns + Spammed Quick Controls
             ui.horizontal_wrapped(|ui| {
                 if !is_narrow {
                     ui.label("Instrument:");
@@ -4160,9 +4200,9 @@ impl GmsWebStudioApp {
 
                 let cur_label = format_note_label(self.active_note_id);
                 let inst_cb_w = if is_narrow {
-                    (ui.available_width() * 0.48).clamp(110.0, 175.0)
+                    (ui.available_width() * 0.44).clamp(105.0, 165.0)
                 } else {
-                    205.0
+                    190.0
                 };
                 egui::ComboBox::from_id_salt("palette_nid")
                     .selected_text(cur_label)
@@ -4180,252 +4220,331 @@ impl GmsWebStudioApp {
                         }
                     });
 
-                ui.label("Vol%:");
-                ui.add(egui::DragValue::new(&mut self.draw_vol_pct).range(1..=100));
-                if !is_compact && ui.button("Apply Vol").clicked() {
-                    let targets = self.active_selection_indices();
-                    if !targets.is_empty() {
-                        self.push_undo();
-                        let v = self.draw_vol_pct.clamp(1, 100);
-                        for i in targets {
-                            if let Some(ev) = self.project.events.get_mut(i) {
-                                ev.vol_pct = v;
-                            }
-                        }
-                        self.mark_project_mutated();
-                        self.sync_selected_inspector();
-                    }
-                }
+                ui.separator();
 
-                if !is_compact {
-                    ui.separator();
-                    ui.label("Len:");
-                    ui.add(egui::DragValue::new(&mut self.vp.draw_duration_ticks).range(1..=99999));
-                }
-                let prev_dp = self.draw_dur_preset.clone();
-                let dur_cb_w = if is_narrow { 96.0 } else { 120.0 };
-                egui::ComboBox::from_id_salt("dur_preset_cb")
-                    .selected_text(&self.draw_dur_preset)
-                    .width(dur_cb_w)
-                    .show_ui(ui, |ui| {
-                        for opt in [
-                            "1/64 (Staccato)",
-                            "1/32 (Short)",
-                            "1/16 (1 Col)",
-                            "1/8 (Half Beat)",
-                            "1/4 (1 Beat)",
-                            "1/2 (Half Bar)",
-                            "1 Bar (16 Cols)",
-                            "2 Bars (32 Cols)",
-                        ] {
-                            ui.selectable_value(&mut self.draw_dur_preset, opt.to_string(), opt);
+                // 1. Note Draw Dropdown (Volume + Length + Presets)
+                let short_dur = self
+                    .draw_dur_preset
+                    .split(" (")
+                    .next()
+                    .unwrap_or(&self.draw_dur_preset);
+                let note_btn_lbl = if is_narrow {
+                    format!("Note {}%", self.draw_vol_pct)
+                } else {
+                    format!("Note ({}% | {})", self.draw_vol_pct, short_dur)
+                };
+                ui.menu_button(note_btn_lbl, |ui| {
+                    ui.label(RichText::new("Note Volume").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Vol%:");
+                        ui.add(egui::DragValue::new(&mut self.draw_vol_pct).range(1..=100));
+                        if ui
+                            .button("Apply Vol")
+                            .on_hover_text("Apply volume to selected notes")
+                            .clicked()
+                        {
+                            let targets = self.active_selection_indices();
+                            if !targets.is_empty() {
+                                self.push_undo();
+                                let v = self.draw_vol_pct.clamp(1, 100);
+                                for i in targets {
+                                    if let Some(ev) = self.project.events.get_mut(i) {
+                                        ev.vol_pct = v;
+                                    }
+                                }
+                                self.mark_project_mutated();
+                                self.sync_selected_inspector();
+                            }
                         }
                     });
-                if prev_dp != self.draw_dur_preset {
-                    self.sync_draw_duration_preset();
-                }
-                if !is_compact && ui.button("Apply Len").clicked() {
-                    let targets = self.active_selection_indices();
-                    if !targets.is_empty() {
-                        self.push_undo();
-                        let d = self.vp.draw_duration_ticks.max(1);
-                        for i in targets {
-                            if let Some(ev) = self.project.events.get_mut(i) {
-                                ev.duration_ticks = d;
+
+                    ui.separator();
+                    ui.label(RichText::new("Note Length").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Len:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.vp.draw_duration_ticks).range(1..=99999),
+                        );
+                        if ui
+                            .button("Apply Len")
+                            .on_hover_text("Apply duration to selected notes")
+                            .clicked()
+                        {
+                            let targets = self.active_selection_indices();
+                            if !targets.is_empty() {
+                                self.push_undo();
+                                let d = self.vp.draw_duration_ticks.max(1);
+                                for i in targets {
+                                    if let Some(ev) = self.project.events.get_mut(i) {
+                                        ev.duration_ticks = d;
+                                    }
+                                }
+                                self.mark_project_mutated();
+                                self.sync_selected_inspector();
                             }
                         }
-                        self.mark_project_mutated();
-                        self.sync_selected_inspector();
-                    }
-                }
+                    });
 
-                if !is_compact || self.vp.page_mode_100 {
+                    let prev_dp = self.draw_dur_preset.clone();
+                    egui::Grid::new("note_dur_presets_grid")
+                        .num_columns(2)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            for (idx, opt) in [
+                                "1/64 (Staccato)",
+                                "1/32 (Short)",
+                                "1/16 (1 Col)",
+                                "1/8 (Half Beat)",
+                                "1/4 (1 Beat)",
+                                "1/2 (Half Bar)",
+                                "1 Bar (16 Cols)",
+                                "2 Bars (32 Cols)",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                ui.selectable_value(
+                                    &mut self.draw_dur_preset,
+                                    (*opt).to_string(),
+                                    *opt,
+                                );
+                                if idx % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    if prev_dp != self.draw_dur_preset {
+                        self.sync_draw_duration_preset();
+                    }
+                });
+
+                // 2. Edit & Chords Dropdown
+                let edit_btn_lbl = if is_narrow { "Edit" } else { "Edit & Chords" };
+                ui.menu_button(edit_btn_lbl, |ui| {
+                    ui.label(RichText::new("Clipboard & Selection").strong());
+                    ui.horizontal(|ui| {
+                        if ui.button("Cut").clicked() {
+                            self.action_cut();
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy").clicked() {
+                            self.action_copy();
+                            ui.close_menu();
+                        }
+                        if ui.button("Paste").clicked() {
+                            self.action_paste();
+                            ui.close_menu();
+                        }
+                        if ui.button("Dup [Ctrl+D]").clicked() {
+                            self.action_duplicate();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Select All").clicked() {
+                            self.action_select_all();
+                            ui.close_menu();
+                        }
+                        if ui.button("Clear All").clicked() {
+                            self.action_clear_all_notes();
+                            ui.close_menu();
+                        }
+                    });
+
                     ui.separator();
-                    ui.checkbox(&mut self.vp.page_mode_100, if is_narrow { "100-Step" } else { "100-Step Pages" });
+                    ui.label(RichText::new("Delete & Space").strong());
+                    if ui.button("Delete [Del]").clicked() {
+                        self.action_smart_delete();
+                        ui.close_menu();
+                    }
+                    if ui.button("Clear Range").clicked() {
+                        self.action_delete_range();
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete & Close Gap").clicked() {
+                        self.action_ripple_delete_range();
+                        ui.close_menu();
+                    }
+                    if ui.button("+Insert Space").clicked() {
+                        self.action_insert_silence_range();
+                        ui.close_menu();
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("Grid & Chords").strong());
+                    if ui.button("Slice to Grid").clicked() {
+                        self.action_slice_long_notes_to_steps();
+                        ui.close_menu();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("+Octave").clicked() {
+                            self.action_stack_chord("octave");
+                            ui.close_menu();
+                        }
+                        if ui.button("+5th").clicked() {
+                            self.action_stack_chord("fifth");
+                            ui.close_menu();
+                        }
+                        if ui.button("+Chord").clicked() {
+                            self.action_stack_chord("triad");
+                            ui.close_menu();
+                        }
+                    });
+                });
+
+                // 3. Song Length & View/Pages Dropdown
+                let song_btn_lbl = if is_narrow {
+                    format!("Song ({})", total_cols)
+                } else {
+                    format!("Song & View ({})", total_cols)
+                };
+                ui.menu_button(song_btn_lbl, |ui| {
+                    ui.label(RichText::new("Song Length").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Cols:");
+                        ui.add(egui::DragValue::new(&mut self.ui_total_cols).range(1..=10000));
+                        if ui.button("Apply").clicked() {
+                            self.action_set_total_columns(self.ui_total_cols);
+                        }
+                    });
+                    egui::Grid::new("song_len_append_grid")
+                        .num_columns(2)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            if ui.button("+1 Step").clicked() {
+                                self.action_append_columns(1);
+                            }
+                            if ui.button("+1 Beat (4)").clicked() {
+                                self.action_append_columns(4);
+                            }
+                            ui.end_row();
+                            if ui.button("+1 Bar (16)").clicked() {
+                                self.action_append_columns(16);
+                            }
+                            if ui.button("+1 World (100)").clicked() {
+                                self.action_append_columns(100);
+                            }
+                            ui.end_row();
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.button("+Insert Step").clicked() {
+                            self.action_insert_col_at_cursor();
+                        }
+                        if ui.button("-Remove Step").clicked() {
+                            self.action_remove_col_at_cursor();
+                        }
+                    });
+                    if ui.button("Trim Empty End").clicked() {
+                        self.action_trim_empty_end();
+                        ui.close_menu();
+                    }
+                    ui.colored_label(
+                        step_col,
+                        format!(
+                            "LEN: {} Cols ({:.2} Worlds)",
+                            total_cols,
+                            total_cols as f64 / 100.0
+                        ),
+                    );
+
+                    ui.separator();
+                    ui.label(RichText::new("Pages & View").strong());
+                    ui.checkbox(&mut self.vp.page_mode_100, "100-Step Pages");
+                    ui.horizontal(|ui| {
+                        if ui.button("<<").clicked() {
+                            self.action_switch_page(-1);
+                        }
+                        let (p0, p1) = self.vp.page_col_bounds();
+                        ui.colored_label(step_col, format!("{}..{}", p0 + 1, p1));
+                        if ui.button(">>").clicked() {
+                            self.action_switch_page(1);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Fit 100")
+                            .on_hover_text("Fit 100 steps to viewport width")
+                            .clicked()
+                        {
+                            self.vp.square_grid = false;
+                            self.vp.fit_100_page_width(self.last_viewport_width.max(200.0));
+                            self.render_cache = None;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("1:1")
+                            .on_hover_text("Reset zoom to 1:1 square grid")
+                            .clicked()
+                        {
+                            self.vp.row_height = 28.0;
+                            self.vp.square_grid = true;
+                            self.vp.sync_square_grid();
+                            self.vp.clamp_scroll_y(self.last_viewport_height);
+                            self.render_cache = None;
+                            ui.close_menu();
+                        }
+                    });
+                });
+
+                // Inline page navigation when 100-Step Pages is enabled (desktop & mobile)
+                if self.vp.page_mode_100 {
+                    ui.separator();
                     if ui.button("<<").clicked() {
                         self.action_switch_page(-1);
                     }
                     let (p0, p1) = self.vp.page_col_bounds();
-                    let step_col = if ui.visuals().dark_mode { hex("#00ff00") } else { hex("#006622") };
                     ui.colored_label(step_col, format!("{}..{}", p0 + 1, p1));
                     if ui.button(">>").clicked() {
                         self.action_switch_page(1);
                     }
-                    if !is_compact && ui.button("Fit 100").clicked() {
-                        self.vp.square_grid = false;
-                        self.vp.fit_100_page_width(ui.available_width());
-                        self.render_cache = None;
-                    }
                 }
 
+                // Inline spammed quick-edit / nudge / duration controls on desktop
                 if !is_compact {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let cursor_txt = match (self.vp.hover_row, self.vp.hover_col) {
-                            (Some(r), Some(c)) => {
-                                let note_l = GT_ROW_NOTE_LETTERS.get(r as usize).copied().unwrap_or("?");
-                                let drum_l = if r >= 7 {
-                                    DRUM_NAMES[(r - 7) as usize]
-                                } else {
-                                    "-"
-                                };
-                                format!("Cursor: Step {} | Row {r} ({note_l}/{drum_l})", c + 1)
-                            }
-                            _ => "Cursor: ---".to_string(),
-                        };
-                        let cursor_col = if ui.visuals().dark_mode { hex("#00ffff") } else { hex("#000080") };
-                        ui.colored_label(cursor_col, cursor_txt);
-                        ui.separator();
-                        let st = self.active_step_ticks();
-                        let s0 = (self.range_start_tick / st) + 1;
-                        let s1 = self.range_end_tick.div_ceil(st).max(s0);
-                        let range_col = if ui.visuals().dark_mode { hex("#ffcc00") } else { hex("#7a4a00") };
-                        ui.colored_label(
-                            range_col,
-                            format!(
-                                "Range: [{}..{}]t (Steps {}..{})",
-                                self.range_start_tick, self.range_end_tick, s0, s1
-                            ),
-                        );
-                    });
+                    ui.separator();
+                    show_quick_edit_buttons(self, ui);
+
+                    let cursor_txt = match (self.vp.hover_row, self.vp.hover_col) {
+                        (Some(r), Some(c)) => {
+                            let note_l = GT_ROW_NOTE_LETTERS.get(r as usize).copied().unwrap_or("?");
+                            let drum_l = if r >= 7 {
+                                DRUM_NAMES[(r - 7) as usize]
+                            } else {
+                                "-"
+                            };
+                            format!("Cursor: Step {} | Row {r} ({note_l}/{drum_l})", c + 1)
+                        }
+                        _ => "Cursor: ---".to_string(),
+                    };
+                    let cursor_col = p.accent_fg;
+                    let st = self.active_step_ticks();
+                    let s0 = (self.range_start_tick / st) + 1;
+                    let s1 = self.range_end_tick.div_ceil(st).max(s0);
+                    let range_col = p.compact_fg;
+                    let range_txt = format!(
+                        "Range: [{}..{}]t (Steps {}..{})",
+                        self.range_start_tick, self.range_end_tick, s0, s1
+                    );
+                    let len_txt = format!(
+                        "LEN: {} Cols ({:.2} W)",
+                        total_cols,
+                        total_cols as f64 / 100.0
+                    );
+
+                    ui.separator();
+                    ui.colored_label(step_col, &len_txt);
+                    ui.separator();
+                    ui.colored_label(range_col, &range_txt);
+                    ui.separator();
+                    ui.colored_label(cursor_col, &cursor_txt);
                 }
             });
 
-            // Edit Action Bar + Song Length Bar (always visible on desktop, collapsible drawer on mobile)
-            if !is_compact || self.mobile_edit_bar_open {
-                let show_edit_and_len = |app: &mut Self, ui: &mut egui::Ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Edit:").strong());
-                        if ui.button("Delete [Del]").clicked() {
-                            app.action_smart_delete();
-                        }
-                        if ui.button("Clear Range").clicked() {
-                            app.action_delete_range();
-                        }
-                        if ui.button("Delete & Close Gap").clicked() {
-                            app.action_ripple_delete_range();
-                        }
-                        if ui.button("+Insert Space").clicked() {
-                            app.action_insert_silence_range();
-                        }
-                        ui.separator();
-                        if ui.button("Cut").clicked() {
-                            app.action_cut();
-                        }
-                        if ui.button("Copy").clicked() {
-                            app.action_copy();
-                        }
-                        if ui.button("Paste").clicked() {
-                            app.action_paste();
-                        }
-                        if ui.button("Dup [Ctrl+D]").clicked() {
-                            app.action_duplicate();
-                        }
-                        ui.separator();
-                        if ui.button("Select All").clicked() {
-                            app.action_select_all();
-                        }
-                        if ui.button("Clear All").clicked() {
-                            app.action_clear_all_notes();
-                        }
-                        ui.separator();
-                        if ui.button("< Step").clicked() {
-                            app.action_nudge_horizontal(-1, false);
-                        }
-                        if ui.button("Step >").clicked() {
-                            app.action_nudge_horizontal(1, false);
-                        }
-                        if ui.button("Row Up").clicked() {
-                            app.action_nudge_vertical(-1);
-                        }
-                        if ui.button("Row Dn").clicked() {
-                            app.action_nudge_vertical(1);
-                        }
-                        ui.separator();
-                        if ui.button("-Shorter").clicked() {
-                            app.action_adjust_duration(-1, false);
-                        }
-                        if ui.button("+Longer").clicked() {
-                            app.action_adjust_duration(1, false);
-                        }
-                        if ui.button("Slice to Grid").clicked() {
-                            app.action_slice_long_notes_to_steps();
-                        }
-                        ui.separator();
-                        if ui.button("+Octave").clicked() {
-                            app.action_stack_chord("octave");
-                        }
-                        if ui.button("+5th").clicked() {
-                            app.action_stack_chord("fifth");
-                        }
-                        if ui.button("+Chord").clicked() {
-                            app.action_stack_chord("triad");
-                        }
-                    });
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Song Length:").strong());
-                        ui.add(egui::DragValue::new(&mut app.ui_total_cols).range(1..=10000));
-                        if ui.button("Apply").clicked() {
-                            app.action_set_total_columns(app.ui_total_cols);
-                        }
-                        ui.separator();
-                        if ui.button("+1 Step").clicked() {
-                            app.action_append_columns(1);
-                        }
-                        if ui.button("+1 Beat (4)").clicked() {
-                            app.action_append_columns(4);
-                        }
-                        if ui.button("+1 Bar (16)").clicked() {
-                            app.action_append_columns(16);
-                        }
-                        if ui.button("+1 World (100)").clicked() {
-                            app.action_append_columns(100);
-                        }
-                        ui.separator();
-                        if ui.button("+Insert Step").clicked() {
-                            app.action_insert_col_at_cursor();
-                        }
-                        if ui.button("-Remove Step").clicked() {
-                            app.action_remove_col_at_cursor();
-                        }
-                        if ui.button("Trim Empty End").clicked() {
-                            app.action_trim_empty_end();
-                        }
-                        if ui.button("Apply Vol Sel").clicked() {
-                            let targets = app.active_selection_indices();
-                            if !targets.is_empty() {
-                                app.push_undo();
-                                let v = app.draw_vol_pct.clamp(1, 100);
-                                for i in targets {
-                                    if let Some(ev) = app.project.events.get_mut(i) {
-                                        ev.vol_pct = v;
-                                    }
-                                }
-                                app.mark_project_mutated();
-                                app.sync_selected_inspector();
-                            }
-                        }
-
-                        let cols = app.total_project_cols();
-                        let len_col = if ui.visuals().dark_mode { hex("#00ff00") } else { hex("#006622") };
-                        let len_txt = format!("LEN: {} Cols ({:.2} Worlds)", cols, cols as f64 / 100.0);
-                        if is_compact {
-                            ui.colored_label(len_col, len_txt);
-                        } else {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.colored_label(len_col, len_txt);
-                            });
-                        }
-                    });
-                };
-
-                if is_compact {
-                    egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() * 0.35).clamp(80.0, 160.0))
-                        .show(ui, |ui| show_edit_and_len(self, ui));
-                } else {
-                    show_edit_and_len(self, ui);
-                }
+            // Collapsible Quick Edit bar on mobile / compact viewports
+            if is_compact && self.mobile_edit_bar_open {
+                ui.horizontal_wrapped(|ui| {
+                    show_quick_edit_buttons(self, ui);
+                });
             }
 
             ui.separator();

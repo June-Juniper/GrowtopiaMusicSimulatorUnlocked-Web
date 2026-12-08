@@ -10,7 +10,7 @@ use gms_core_public::registry::{
     default_base_midi_for_key, GT_REGISTRY, ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS,
 };
 use gms_core_public::settings::{AppSettings, BaseMidiSetting};
-use gms_renderer::theme::hex;
+use gms_renderer::theme::ThemeMode;
 
 use crate::api::{validate_api_base_url, DEFAULT_API_BASE_URL};
 use crate::storage::{open_file_picker, trigger_file_download};
@@ -816,8 +816,9 @@ fn show_health_check_dialog(
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.set_max_width((max_w - 16.0).max(240.0));
+            let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
             ui.colored_label(
-                hex("#00ffcc"),
+                p.accent_fg,
                 RichText::new(format!("Song: {current_path}")).strong(),
             );
             ui.label(format!(
@@ -826,9 +827,9 @@ fn show_health_check_dialog(
             ));
             ui.colored_label(
                 if fits_world {
-                    hex("#00ff88")
+                    p.ok_fg
                 } else {
-                    hex("#ff5555")
+                    p.danger_fg
                 },
                 if fits_world {
                     format!("[OK] Fits in 1 Growtopia World ({est_cols}/{world_limit} cols)")
@@ -1004,9 +1005,9 @@ fn show_api_config_dialog(
 
                     if let Some(ref msg) = st.info_msg {
                         let col = if msg.starts_with("Invalid") {
-                            hex("#ff6666")
+                            ui.visuals().error_fg_color
                         } else {
-                            hex("#00ffcc")
+                            ui.visuals().hyperlink_color
                         };
                         ui.colored_label(col, msg);
                     }
@@ -1072,7 +1073,7 @@ fn show_about_dialog(
                 .max_height(body_h)
                 .show(ui, |ui| {
                     ui.colored_label(
-                        hex("#00ffcc"),
+                        ui.visuals().hyperlink_color,
                         RichText::new("GMSU Unlocked Studio — Compact 5.1 Web").strong().size(15.0),
                     );
                     ui.label("100% Rust WebAssembly studio with GPU-accelerated rendering & Web Audio synthesis.");

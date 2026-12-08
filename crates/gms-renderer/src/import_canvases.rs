@@ -111,7 +111,7 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
             Align2::CENTER_CENTER,
             "[ LOADING SONG OVERVIEW... ]",
             FontId::monospace(10.0),
-            hex("#00ffff"),
+            hex("#80b0e0"),
         );
         return MiniRollResponse::default();
     }
@@ -122,7 +122,7 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
             Align2::CENTER_CENTER,
             format!("[ PREVIEW ERROR: {err} ]"),
             FontId::monospace(10.0),
-            hex("#ff5555"),
+            hex("#d47070"),
         );
         return MiniRollResponse::default();
     }
@@ -251,7 +251,7 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
         Align2::CENTER_CENTER,
         "NOTE",
         FontId::monospace(9.5),
-        hex("#00ffff"),
+        hex("#80b0e0"),
     );
 
     // Instrument column headers
@@ -299,7 +299,7 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
             *p_name,
             FontId::monospace(10.0),
             if p_name.contains('#') {
-                hex("#00ffff")
+                hex("#a6caf0")
             } else {
                 Color32::WHITE
             },
@@ -331,7 +331,7 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
                     Align2::CENTER_CENTER,
                     cnt.to_string(),
                     FontId::monospace(9.5),
-                    hex("#00ffcc"),
+                    hex("#a6caf0"),
                 );
             }
         }
@@ -343,7 +343,7 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
             Align2::CENTER_CENTER,
             "[ BUILDING NOTE & INSTRUMENT MAP... ]",
             FontId::monospace(11.0),
-            hex("#00ffff"),
+            hex("#80b0e0"),
         );
     }
 
@@ -438,7 +438,7 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
         Align2::CENTER_CENTER,
         "NOTES / COL",
         FontId::monospace(9.5),
-        hex("#00ffcc"),
+        hex("#80b0e0"),
     );
 
     if data.is_staging && data.collision_heatmap.is_empty() {
@@ -447,7 +447,7 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
             Align2::CENTER_CENTER,
             "[ BUILDING CROWDED NOTES MAP... ]",
             FontId::monospace(10.0),
-            hex("#00ffcc"),
+            hex("#80b0e0"),
         );
         return HeatmapResponse::default();
     }
@@ -457,7 +457,7 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
             Align2::CENTER_CENTER,
             "[ CROWDED NOTES MAP UNAVAILABLE ]",
             FontId::monospace(10.0),
-            hex("#ff5555"),
+            hex("#d47070"),
         );
         return HeatmapResponse::default();
     }

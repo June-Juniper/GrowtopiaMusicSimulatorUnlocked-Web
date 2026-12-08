@@ -146,6 +146,8 @@ pub struct SequencerViewportState {
     pub hover_col: Option<u32>,
     /// Hovered tick (GMSU mode), if pointer is over grid.
     pub hover_tick: Option<u32>,
+    /// Pointer position in viewport-local logical points `[x, y]`, if hovering over the grid.
+    pub hover_local_pos: Option<[f32; 2]>,
     /// Active 2D marquee selection box in viewport-local logical points `[x0, y0, x1, y1]`.
     pub marquee_rect: Option<[f32; 4]>,
     /// Active playhead position (tick in GMSU mode, column in GMSF mode).
@@ -178,6 +180,7 @@ impl Default for SequencerViewportState {
             hover_row: None,
             hover_col: None,
             hover_tick: None,
+            hover_local_pos: None,
             marquee_rect: None,
             playhead_unit: None,
             show_gpu_hud: false,
@@ -1090,7 +1093,7 @@ pub fn build_sequencer_batches(
         let y0 = 8.0;
         let x1 = (w - 12.0).max(x0 + 20.0);
         let y1 = y0 + hud_h;
-        let hud_fg = [0.0, 1.0, 0.8, 1.0];
+        let hud_fg = color32_to_rgba(p.accent_fg, 1.0);
         out.push_quad(
             3,
             x0,
@@ -1303,7 +1306,7 @@ fn draw_gmsu_layers(
                 if x + 2.0 >= last_col_right_x && (x + 2.0 + est_w <= x + px_per_step - 1.0 || is_bar)
                 {
                     let fg = if is_100_boundary {
-                        amber
+                        color32_to_rgba(p.compact_fg, 1.0)
                     } else if is_bar {
                         color32_to_rgba(p.ruler_bar_fg, 1.0)
                     } else {
@@ -1395,11 +1398,7 @@ fn draw_gmsu_layers(
                 page_start_col + 1,
                 page_end_col
             );
-            let fg = if dark_mode {
-                amber
-            } else {
-                color32_to_rgba(hex("#800000"), 1.0)
-            };
+            let fg = color32_to_rgba(p.compact_fg, 1.0);
             atlas.layout_text(
                 px_end + 6.0,
                 hh * 0.5 - 2.0,
@@ -1428,11 +1427,7 @@ fn draw_gmsu_layers(
                 2.0,
                 Some((4.0, 2.0)),
             );
-            let fg = if dark_mode {
-                song_end_col
-            } else {
-                color32_to_rgba(hex("#006633"), 1.0)
-            };
+            let fg = color32_to_rgba(p.ok_fg, 1.0);
             let lbl = format!("Song End ({tot_cols} Steps) — Draw here or +Step to extend");
             atlas.layout_text(
                 ex + 4.0,
@@ -1461,11 +1456,7 @@ fn draw_gmsu_layers(
                 2.0,
                 Some((6.0, 3.0)),
             );
-            let fg = if dark_mode {
-                color32_to_rgba(hex("#ff5555"), 1.0)
-            } else {
-                color32_to_rgba(hex("#a00000"), 1.0)
-            };
+            let fg = color32_to_rgba(p.danger_fg, 1.0);
             let lbl = format!("{w_lim_cols}-Step World Limit");
             atlas.layout_text(
                 lx + 4.0,
@@ -1500,6 +1491,16 @@ fn draw_gmsu_layers(
     let yellow = [1.0, 1.0, 0.0, 1.0];
     let gold = color32_to_rgba(hex("#ffcc00"), 1.0);
 
+    struct VisibleGmsu<'a> {
+        ev: &'a SequencerEventItem,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        raw_y0: f32,
+    }
+
+    let mut visible: Vec<VisibleGmsu<'_>> = Vec::new();
     for ev in &ev_list[start_idx..] {
         if (ev.tick as u64) >= cutoff_t {
             if data.is_dragging_move {
@@ -1513,15 +1514,68 @@ fn draw_gmsu_layers(
             continue;
         }
         let x0 = vp.tick_to_x(ev.tick as f32) + 1.0;
-        let x1 = (vp.tick_to_x(ev_end_t as f32) - 1.0).max(x0 + 5.0);
+        let x1 = match ev.kind {
+            RenderEventKind::RepeatStart | RenderEventKind::RepeatEnd => {
+                (vp.tick_to_x(ev_end_t as f32) - 1.0).max(x0 + 16.0)
+            }
+            _ => (vp.tick_to_x(ev_end_t as f32) - 1.0).max(x0 + 5.0),
+        };
         let raw_y0 = vp.row_to_y(ev.row_y) + 1.0;
         let y1 = raw_y0 + rh - 2.0;
         if y1 <= hh + 1.0 {
             continue;
         }
         let y0 = raw_y0.max(hh);
+        visible.push(VisibleGmsu {
+            ev,
+            x0,
+            x1,
+            y0,
+            y1,
+            raw_y0,
+        });
+    }
+
+    let hovered_idx = vp.hover_local_pos.and_then(|[hx, hy]| {
+        visible
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| hx >= item.x0 && hx <= item.x1 && hy >= item.y0 && hy <= item.y1)
+            .map(|(i, _)| i)
+    });
+
+    for (idx, item) in visible.iter().enumerate() {
+        let ev = item.ev;
+        let x0 = item.x0;
+        let x1 = item.x1;
+        let y0 = item.y0;
+        let y1 = item.y1;
+        let raw_y0 = item.raw_y0;
         let cell_w = x1 - x0;
         let show_row_text = (raw_y0 + y1) * 0.5 >= hh + 2.0;
+
+        // Compute unoccluded visible horizontal span against later notes on the same row.
+        let mut vis_x0 = x0;
+        let mut vis_x1 = x1;
+        for later in &visible[idx + 1..] {
+            if later.ev.row_y != ev.row_y {
+                continue;
+            }
+            if later.x0 >= vis_x1 || later.x1 <= vis_x0 {
+                continue;
+            }
+            if later.x0 <= vis_x0 && later.x1 >= vis_x1 {
+                vis_x1 = vis_x0;
+                break;
+            } else if later.x0 <= vis_x0 {
+                vis_x0 = later.x1;
+            } else if later.x0 < vis_x1 {
+                vis_x1 = later.x0;
+            }
+        }
+        let vis_w = (vis_x1 - vis_x0).max(0.0);
+        let is_hovered = hovered_idx == Some(idx);
 
         let is_sel = ev.is_primary_selected || ev.is_multi_selected;
         let outline_col = if ev.is_primary_selected {
@@ -1545,7 +1599,6 @@ fn draw_gmsu_layers(
         match &ev.kind {
             RenderEventKind::RepeatStart | RenderEventKind::RepeatEnd => {
                 let is_start = matches!(ev.kind, RenderEventKind::RepeatStart);
-                let rx1 = x1.max(x0 + 16.0);
                 let rep_col = color32_to_rgba(
                     if is_start {
                         hex("#00c000")
@@ -1564,7 +1617,7 @@ fn draw_gmsu_layers(
                     1,
                     x0,
                     y0,
-                    rx1,
+                    x1,
                     y1,
                     rep_col,
                     outline_col,
@@ -1572,16 +1625,35 @@ fn draw_gmsu_layers(
                     0.0,
                     flags,
                 );
-                if cell_w >= 10.0 && show_row_text {
-                    atlas.layout_text(
-                        (x0 + rx1) * 0.5,
-                        (y0 + y1) * 0.5,
-                        sym,
-                        TextStyle::mono_bold(8),
-                        TextAnchor::Center,
-                        black,
-                        &mut out.layers[1].texts,
-                    );
+                if show_row_text {
+                    let style = TextStyle::mono_bold(8);
+                    let (tw, _) = atlas.measure_text(sym, style);
+                    if tw + 3.0 <= vis_w {
+                        atlas.layout_text(
+                            (vis_x0 + vis_x1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            sym,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[1].texts,
+                        );
+                    } else if is_hovered {
+                        let pad = 4.0;
+                        let pill_w = (tw + pad * 2.0).max(cell_w);
+                        let px0 = vis_x0.max(lw + 1.0).min((w - 2.0 - pill_w).max(lw + 1.0));
+                        let px1 = px0 + pill_w;
+                        out.push_quad(2, px0, y0, px1, y1, rep_col, white, 1.5, 0.0, quad_flags::TOP_BEVEL);
+                        atlas.layout_text(
+                            (px0 + px1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            sym,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[2].texts,
+                        );
+                    }
                 }
             }
             RenderEventKind::AudioGear { slot_count } => {
@@ -1590,21 +1662,49 @@ fn draw_gmsu_layers(
                     flags |= quad_flags::TOP_BEVEL;
                 }
                 out.push_quad(1, x0, y0, x1, y1, gold, outline_col, outline_w, 0.0, flags);
-                if cell_w >= 12.0 && show_row_text {
-                    let lbl = if cell_w < 42.0 {
-                        format!("@{slot_count}")
-                    } else {
-                        format!("@Gear({slot_count}) {}%", ev.vol_pct)
-                    };
-                    atlas.layout_text(
-                        x0 + 3.0,
-                        (y0 + y1) * 0.5,
-                        &lbl,
-                        TextStyle::mono_bold(7),
-                        TextAnchor::W,
-                        black,
-                        &mut out.layers[1].texts,
-                    );
+                if show_row_text {
+                    let full_lbl = format!("@Gear({slot_count}) {}%", ev.vol_pct);
+                    let short_lbl = format!("@{slot_count}");
+                    let style = TextStyle::mono_bold(7);
+                    let (full_w, _) = atlas.measure_text(&full_lbl, style);
+                    let (short_w, _) = atlas.measure_text(&short_lbl, style);
+
+                    if full_w + 6.0 <= vis_w {
+                        atlas.layout_text(
+                            vis_x0 + 3.0,
+                            (y0 + y1) * 0.5,
+                            &full_lbl,
+                            style,
+                            TextAnchor::W,
+                            black,
+                            &mut out.layers[1].texts,
+                        );
+                    } else if is_hovered {
+                        let pad = 5.0;
+                        let pill_w = (full_w + pad * 2.0).max(cell_w);
+                        let px0 = vis_x0.max(lw + 1.0).min((w - 2.0 - pill_w).max(lw + 1.0));
+                        let px1 = px0 + pill_w;
+                        out.push_quad(2, px0, y0, px1, y1, gold, white, 1.5, 0.0, flags);
+                        atlas.layout_text(
+                            px0 + pad,
+                            (y0 + y1) * 0.5,
+                            &full_lbl,
+                            style,
+                            TextAnchor::W,
+                            black,
+                            &mut out.layers[2].texts,
+                        );
+                    } else if short_w + 4.0 <= vis_w {
+                        atlas.layout_text(
+                            (vis_x0 + vis_x1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            &short_lbl,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[1].texts,
+                        );
+                    }
                 }
             }
             RenderEventKind::Note {
@@ -1640,7 +1740,7 @@ fn draw_gmsu_layers(
                     vel_frac,
                     flags,
                 );
-                if cell_w >= 10.0 && show_row_text {
+                if show_row_text {
                     let dt_str = if dt != 0 {
                         format!("{dt:+}t")
                     } else {
@@ -1661,36 +1761,100 @@ fn draw_gmsu_layers(
                         String::new()
                     };
 
-                    let txt_lbl = if cell_w >= 52.0 {
-                        format!("{letter}{accidental}[{note_id}]{dt_str}{dur_str}")
-                    } else if cell_w >= 34.0 && !dur_str.is_empty() {
-                        format!("{letter}{accidental}{dur_str}")
-                    } else if cell_w >= 14.0 {
-                        format!("{letter}{accidental}")
+                    let full_lbl = format!("{letter}{accidental}[{note_id}]{dt_str}{dur_str}");
+                    let med_lbl = if !dur_str.is_empty() {
+                        Some(format!("{letter}{accidental}{dur_str}"))
                     } else {
-                        letter.clone()
+                        None
                     };
+                    let short_lbl = format!("{letter}{accidental}");
 
-                    let tx = if cell_w < 38.0 {
-                        (x0 + x1) * 0.5
+                    let style_lg = TextStyle::mono_bold(8);
+                    let style_sm = TextStyle::mono_bold(7);
+                    let (full_w, _) = atlas.measure_text(&full_lbl, style_lg);
+
+                    let full_fits = full_w + 6.0 <= vis_w;
+                    let needs_popout = is_hovered && !full_fits;
+
+                    if needs_popout {
+                        let pad = 5.0;
+                        let pill_w = (full_w + pad * 2.0).max(vis_w);
+                        let px0 = vis_x0.max(lw + 1.0).min((w - 2.0 - pill_w).max(lw + 1.0));
+                        let px1 = px0 + pill_w;
+                        out.push_quad(
+                            2,
+                            px0,
+                            y0,
+                            px1,
+                            y1,
+                            fill_col,
+                            white,
+                            1.5,
+                            vel_frac,
+                            quad_flags::TOP_BEVEL | quad_flags::VELOCITY_BAR,
+                        );
+                        atlas.layout_text(
+                            px0 + pad,
+                            (y0 + y1) * 0.5 - 1.0,
+                            &full_lbl,
+                            style_lg,
+                            TextAnchor::W,
+                            white,
+                            &mut out.layers[2].texts,
+                        );
                     } else {
-                        x0 + 3.0
-                    };
-                    let anchor = if cell_w < 38.0 {
-                        TextAnchor::Center
-                    } else {
-                        TextAnchor::W
-                    };
-                    let style = TextStyle::mono_bold(if cell_w >= 14.0 { 8 } else { 7 });
-                    atlas.layout_text(
-                        tx,
-                        (y0 + y1) * 0.5 - 1.0,
-                        &txt_lbl,
-                        style,
-                        anchor,
-                        white,
-                        &mut out.layers[1].texts,
-                    );
+                        // Pick the longest label variant that strictly fits inside the unoccluded box.
+                        let chosen: Option<(&str, TextStyle, f32)> = if full_fits {
+                            Some((&full_lbl, style_lg, full_w))
+                        } else if let Some(ref med) = med_lbl {
+                            let (mw, _) = atlas.measure_text(med, style_lg);
+                            if mw + 6.0 <= vis_w {
+                                Some((med.as_str(), style_lg, mw))
+                            } else {
+                                let (sw, _) = atlas.measure_text(&short_lbl, style_lg);
+                                if sw + 4.0 <= vis_w {
+                                    Some((&short_lbl, style_lg, sw))
+                                } else {
+                                    let (lw_txt, _) = atlas.measure_text(letter, style_sm);
+                                    if lw_txt + 3.0 <= vis_w {
+                                        Some((letter.as_str(), style_sm, lw_txt))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else {
+                            let (sw, _) = atlas.measure_text(&short_lbl, style_lg);
+                            if sw + 4.0 <= vis_w {
+                                Some((&short_lbl, style_lg, sw))
+                            } else {
+                                let (lw_txt, _) = atlas.measure_text(letter, style_sm);
+                                if lw_txt + 3.0 <= vis_w {
+                                    Some((letter.as_str(), style_sm, lw_txt))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+
+                        if let Some((txt_lbl, style, tw)) = chosen {
+                            let left_align = vis_w >= 38.0 && tw + 6.0 <= vis_w;
+                            let (tx, anchor) = if left_align {
+                                (vis_x0 + 3.0, TextAnchor::W)
+                            } else {
+                                ((vis_x0 + vis_x1) * 0.5, TextAnchor::Center)
+                            };
+                            atlas.layout_text(
+                                tx,
+                                (y0 + y1) * 0.5 - 1.0,
+                                txt_lbl,
+                                style,
+                                anchor,
+                                white,
+                                &mut out.layers[1].texts,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1706,7 +1870,7 @@ fn draw_gmsf_layers(
     grid_bottom: f32,
     vp: &SequencerViewportState,
     data: &SequencerRenderData,
-    dark_mode: bool,
+    _dark_mode: bool,
     atlas: &mut GlyphAtlas,
     out: &mut SequencerBatch,
 ) {
@@ -1968,21 +2132,44 @@ fn draw_gmsf_layers(
             }
         }
 
+        let is_hovered = vp.hover_local_pos.is_some_and(|[hx, hy]| {
+            hx >= x0 && hx <= x1 && hy >= y0 && hy <= y1
+        });
+
         match &cell.kind {
             RenderEventKind::AudioGear { slot_count } => {
                 flags |= quad_flags::GEAR_GOLD_BEVEL;
                 out.push_quad(1, x0, y0, x1, y1, gold, out_col, out_w, 0.0, flags);
-                if cell_w >= 12.0 && show_row_text && (x0 + x1) * 0.5 >= lw + 4.0 {
+                if show_row_text && (x0 + x1) * 0.5 >= lw + 4.0 {
                     let lbl = format!("@{slot_count}");
-                    atlas.layout_text(
-                        (x0 + x1) * 0.5,
-                        (y0 + y1) * 0.5,
-                        &lbl,
-                        TextStyle::mono_bold(7),
-                        TextAnchor::Center,
-                        black,
-                        &mut out.layers[1].texts,
-                    );
+                    let style = TextStyle::mono_bold(7);
+                    let (tw, _) = atlas.measure_text(&lbl, style);
+                    if tw + 3.0 <= cell_w {
+                        atlas.layout_text(
+                            (x0 + x1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            &lbl,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[1].texts,
+                        );
+                    } else if is_hovered {
+                        let pad = 4.0;
+                        let pill_w = (tw + pad * 2.0).max(cell_w);
+                        let px0 = x0.max(lw + 1.0).min((w - 2.0 - pill_w).max(lw + 1.0));
+                        let px1 = px0 + pill_w;
+                        out.push_quad(2, px0, y0, px1, y1, gold, white, 1.5, 0.0, flags);
+                        atlas.layout_text(
+                            (px0 + px1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            &lbl,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[2].texts,
+                        );
+                    }
                 }
             }
             RenderEventKind::RepeatStart | RenderEventKind::RepeatEnd => {
@@ -1997,16 +2184,35 @@ fn draw_gmsf_layers(
                 );
                 let sym = if is_start { "|:" } else { ":|" };
                 out.push_quad(1, x0, y0, x1, y1, r_col, out_col, out_w, 0.0, flags);
-                if cell_w >= 10.0 && show_row_text && (x0 + x1) * 0.5 >= lw + 4.0 {
-                    atlas.layout_text(
-                        (x0 + x1) * 0.5,
-                        (y0 + y1) * 0.5,
-                        sym,
-                        TextStyle::mono_bold(8),
-                        TextAnchor::Center,
-                        black,
-                        &mut out.layers[1].texts,
-                    );
+                if show_row_text && (x0 + x1) * 0.5 >= lw + 4.0 {
+                    let style = TextStyle::mono_bold(8);
+                    let (tw, _) = atlas.measure_text(sym, style);
+                    if tw + 3.0 <= cell_w {
+                        atlas.layout_text(
+                            (x0 + x1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            sym,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[1].texts,
+                        );
+                    } else if is_hovered {
+                        let pad = 4.0;
+                        let pill_w = (tw + pad * 2.0).max(cell_w);
+                        let px0 = x0.max(lw + 1.0).min((w - 2.0 - pill_w).max(lw + 1.0));
+                        let px1 = px0 + pill_w;
+                        out.push_quad(2, px0, y0, px1, y1, r_col, white, 1.5, 0.0, flags);
+                        atlas.layout_text(
+                            (px0 + px1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            sym,
+                            style,
+                            TextAnchor::Center,
+                            black,
+                            &mut out.layers[2].texts,
+                        );
+                    }
                 }
             }
             RenderEventKind::Note {
@@ -2017,17 +2223,50 @@ fn draw_gmsf_layers(
             } => {
                 let fill_col = instrument_rgba(instrument_key, 1.0);
                 out.push_quad(1, x0, y0, x1, y1, fill_col, out_col, out_w, 0.0, flags);
-                if cell_w >= 10.0 && show_row_text && (x0 + x1) * 0.5 >= lw + 4.0 {
+                if show_row_text && (x0 + x1) * 0.5 >= lw + 4.0 {
                     let lbl = format!("{letter}{accidental}");
-                    atlas.layout_text(
-                        (x0 + x1) * 0.5,
-                        (y0 + y1) * 0.5,
-                        &lbl,
-                        TextStyle::mono_bold(8),
-                        TextAnchor::Center,
-                        white,
-                        &mut out.layers[1].texts,
-                    );
+                    let style = TextStyle::mono_bold(8);
+                    let (tw, _) = atlas.measure_text(&lbl, style);
+                    if tw + 3.0 <= cell_w {
+                        atlas.layout_text(
+                            (x0 + x1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            &lbl,
+                            style,
+                            TextAnchor::Center,
+                            white,
+                            &mut out.layers[1].texts,
+                        );
+                    } else if is_hovered {
+                        let pad = 4.0;
+                        let pill_w = (tw + pad * 2.0).max(cell_w);
+                        let px0 = x0.max(lw + 1.0).min((w - 2.0 - pill_w).max(lw + 1.0));
+                        let px1 = px0 + pill_w;
+                        out.push_quad(2, px0, y0, px1, y1, fill_col, white, 1.5, 0.0, flags);
+                        atlas.layout_text(
+                            (px0 + px1) * 0.5,
+                            (y0 + y1) * 0.5,
+                            &lbl,
+                            style,
+                            TextAnchor::Center,
+                            white,
+                            &mut out.layers[2].texts,
+                        );
+                    } else {
+                        let style_sm = TextStyle::mono_bold(7);
+                        let (lw_txt, _) = atlas.measure_text(letter, style_sm);
+                        if lw_txt + 2.0 <= cell_w {
+                            atlas.layout_text(
+                                (x0 + x1) * 0.5,
+                                (y0 + y1) * 0.5,
+                                letter,
+                                style_sm,
+                                TextAnchor::Center,
+                                white,
+                                &mut out.layers[1].texts,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2062,11 +2301,7 @@ fn draw_gmsf_layers(
                 page_start_col + 1,
                 page_end_col
             );
-            let fg = if dark_mode {
-                amber
-            } else {
-                color32_to_rgba(hex("#800000"), 1.0)
-            };
+            let fg = color32_to_rgba(p.compact_fg, 1.0);
             atlas.layout_text(
                 px_end + 6.0,
                 hh * 0.5 - 2.0,
@@ -2093,11 +2328,7 @@ fn draw_gmsf_layers(
             2.0,
             Some((4.0, 2.0)),
         );
-        let fg = if dark_mode {
-            song_end_col
-        } else {
-            color32_to_rgba(hex("#006633"), 1.0)
-        };
+        let fg = color32_to_rgba(p.ok_fg, 1.0);
         let lbl = format!("Song End ({tot_cols} Steps) — Draw here or +Step to extend");
         atlas.layout_text(
             ex + 4.0,
@@ -2120,12 +2351,10 @@ fn draw_gmsf_layers(
         if lx >= lw && lx <= w {
             let line_c = color32_to_rgba(hex(col_hex), 1.0);
             out.push_line(2, lx, 0.0, lx, grid_bottom, line_c, 2.0, Some((6.0, 3.0)));
-            let fg = if dark_mode {
-                line_c
-            } else if col_hex == "#00ffff" {
-                color32_to_rgba(hex("#000080"), 1.0)
+            let fg = if col_hex == "#00ffff" {
+                color32_to_rgba(p.accent_fg, 1.0)
             } else {
-                color32_to_rgba(hex("#a00000"), 1.0)
+                color32_to_rgba(p.danger_fg, 1.0)
             };
             atlas.layout_text(
                 lx + 4.0,
