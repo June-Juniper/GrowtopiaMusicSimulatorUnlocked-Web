@@ -296,7 +296,7 @@ impl SequencerViewportState {
     #[inline]
     pub fn x_to_tick(&self, x: f32) -> i64 {
         let t = self.scroll_x_units + (x - self.sidebar_width) / self.pixels_per_tick.max(1e-6);
-        t.round().max(0.0) as i64
+        t.floor().max(0.0) as i64
     }
 
     #[inline]

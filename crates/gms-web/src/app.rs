@@ -477,7 +477,7 @@ impl GmsWebStudioApp {
             return t;
         }
         let div = self.vp.snap_step_ticks.max(1);
-        ((t + div / 2) / div) * div
+        (t / div) * div
     }
 
     fn sync_snap_division(&mut self) {
@@ -2753,7 +2753,14 @@ impl GmsWebStudioApp {
                 event_idx,
                 anchor_tick,
             } => {
-                let end_t = cur_snapped_tick.max(*anchor_tick + 1);
+                let end_t = if snap_div > 1 {
+                    let step = snap_div as u32;
+                    cur_snapped_tick
+                        .saturating_add(step)
+                        .max(anchor_tick.saturating_add(step))
+                } else {
+                    cur_snapped_tick.max(*anchor_tick + 1)
+                };
                 let new_dur = end_t.saturating_sub(*anchor_tick).max(1);
                 if let Some(ev) = self.project.events.get_mut(*event_idx) {
                     ev.duration_ticks = new_dur;
