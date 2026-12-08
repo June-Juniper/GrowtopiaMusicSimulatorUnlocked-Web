@@ -1,0 +1,4749 @@
+//! Main `GmsWebStudioApp` implementing `eframe::App` with dual-projection `GMSU` / `GMSF`
+//! GPU sequencer (`gms-renderer`), 4-tab workstation notebook, Web Audio playback,
+//! MIDI Import Studio modal, and typed remote backend integration.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use egui::{CornerRadius, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Vec2};
+use gms_audio::export::{encode_flac_stereo_f32, encode_wav_stereo_f32};
+use gms_audio::render::{try_render_gmsf_grid, try_render_gmsu_events};
+use gms_core_public::codecs::gmsf_io::{
+    parse_gmsf_bytes, serialize_gmsf_project, GMSFProject,
+};
+use gms_core_public::codecs::gmsu_io::{parse_gmsu_bytes, serialize_gmsu_bytes};
+use gms_core_public::codecs::smf::{gmsf_to_midi_bytes, gmsu_to_midi_bytes};
+use gms_core_public::codecs::unroll::{gmsf_to_gmsu, resolve_project_step_ticks};
+use gms_core_public::models::cells::{is_musical_note_id, AudioGearCell, Cell};
+use gms_core_public::models::gmsu::{GMSUEvent, GMSUProject};
+use gms_core_public::registry::{
+    default_base_midi_for_key, default_base_midi_map, get_note_info, instrument_pitch_lookup,
+    note_id_to_instrument_key, GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR, ID_BLANK, ID_EMPTY,
+    ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
+};
+use gms_core_public::settings::AppSettings;
+use gms_renderer::sequencer::{
+    note_instrument_key, SequencerRenderData, SequencerToolMode, SequencerViewMode,
+    SequencerViewportState, SequencerWgpuCallback, DRUM_NAMES,
+};
+use gms_renderer::theme::{apply_theme, hex, instrument_color, ThemeMode};
+
+use crate::api::{
+    decode_gmsu_b64, encode_gmsu_b64, ApiClient, AutoSweepRequest, AutoSweepResponse,
+    BundleAction, BundleRequest, BundleResponse, CompactRequest, CompactTrackResultDto,
+    GrooveRequest, GrooveResponse,
+};
+use crate::dialogs::{show_dialogs, DialogAction, StudioDialogs};
+use crate::legal::{show_disclaimer_strip, show_legal_modal, LegalDialogState, LegalTab};
+use crate::midi_import::{show_midi_import_dialog, MidiImportState};
+use crate::storage::{
+    load_api_base_url, load_autosave, load_settings, open_file_picker, save_api_base_url,
+    save_autosave, save_settings, trigger_file_download, AutosaveRecord,
+};
+use crate::web_audio::{load_custom_notes_zip, spawn_load_default_sample_bank, WebAudioEngine};
+
+const MAX_UNDO_DEPTH: usize = 25;
+const MAX_GMSF_CACHE_COLS: usize = 20_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioTool {
+    Select,
+    Draw,
+    Erase,
+    Pan,
+    Range,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightTab {
+    NoteAndSong,
+    TransposeAndGear,
+    TimingAndGrid,
+    CompressSheet,
+}
+
+#[derive(Clone, Debug)]
+struct UndoSnapshot {
+    project: GMSUProject,
+    selected_idx: Option<usize>,
+    multi_indices: Vec<usize>,
+    range_start_tick: u32,
+    range_end_tick: u32,
+}
+
+#[derive(Clone, Debug)]
+enum DragOperation {
+    None,
+    DrawNote {
+        event_idx: usize,
+        anchor_tick: u32,
+    },
+    DrawGmsfPaint {
+        last_cell: Option<(u8, u32)>,
+    },
+    EraseNotes {
+        erased_any: bool,
+    },
+    MoveNotes {
+        orig_positions: Vec<(usize, u32, u8)>,
+        start_tick: i64,
+        start_row: i32,
+        moved: bool,
+    },
+    ResizeNotes {
+        orig_durs: Vec<(usize, u32)>,
+        start_tick: i64,
+        resized: bool,
+    },
+    Marquee {
+        origin_local: Pos2,
+        current_local: Pos2,
+    },
+    RangeSelect {
+        anchor_tick: u32,
+    },
+    Pan {
+        start_x: f32,
+        start_y: f32,
+        orig_scroll_x: f32,
+        orig_scroll_y: f32,
+    },
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub enum AppAsyncMsg {
+    BundleOk {
+        resp: BundleResponse,
+        push_undo: bool,
+    },
+    GrooveOk(GrooveResponse),
+    CompactOk {
+        resp: CompactTrackResultDto,
+        download_gmsf: bool,
+    },
+    AutoSweepOk {
+        resp: AutoSweepResponse,
+        download_gmsf: bool,
+    },
+    ApiErr(String),
+    FileOpened {
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    SampleZipLoaded {
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    AutosaveRestored(Option<AutosaveRecord>),
+}
+
+/// 100%-Rust GMSU Unlocked Studio Web Application (`eframe::App`).
+pub struct GmsWebStudioApp {
+    pub settings: AppSettings,
+    pub api: ApiClient,
+    pub audio: Rc<RefCell<WebAudioEngine>>,
+
+    pub project: GMSUProject,
+    pub current_path: String,
+    pub is_dirty: bool,
+    pub gmsf_cache: Option<GMSFProject>,
+    pub gmsf_dirty: bool,
+
+    pub vp: SequencerViewportState,
+    pub tool: StudioTool,
+    pub snap_to_grid: bool,
+    pub snap_division: String,
+    pub draw_dur_preset: String,
+    pub audition_on_click: bool,
+    pub loop_playback: bool,
+    pub auto_scroll_playback: bool,
+    last_viewport_width: f32,
+    pub active_note_id: u8,
+    pub draw_vol_pct: u8,
+    pub world_limit: u32,
+
+    pub selected_idx: Option<usize>,
+    pub multi_indices: Vec<usize>,
+    pub selected_gmsf_cell: Option<(u8, u32)>,
+    pub multi_gmsf_cells: Vec<(u8, u32)>,
+    pub range_start_tick: u32,
+    pub range_end_tick: u32,
+
+    clipboard: Vec<GMSUEvent>,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    drag_op: DragOperation,
+    pending_drag_undo: Option<UndoSnapshot>,
+
+    pub right_tab: RightTab,
+    pub status_text: String,
+    pub busy_api: bool,
+    pub adapter_name: String,
+    pub render_cache: Option<ArcRenderCache>,
+
+    // Right Tab 1: Note & Song fields
+    ui_bpm: u16,
+    ui_ppqn: u16,
+    ui_vel_tol: u8,
+    ui_total_cols: u32,
+    ui_fold_oct: bool,
+    ui_legacy_drums: bool,
+    ev_tick: u32,
+    ev_dur: u32,
+    ev_nid: u8,
+    ev_row: u8,
+    ev_vol: u8,
+    ev_midi: u8,
+    gear_slots: [(u8, u8); MAX_GEAR_SLOTS],
+    gear_vol: u8,
+
+    // Right Tab 2: Transpose & Audio Gear
+    transpose_semi: i32,
+    transpose_key: String,
+    transpose_in_range: bool,
+    manual_base_midi: i32,
+    rep_from_id: u8,
+    rep_to_id: u8,
+    bundle_win_ticks: u32,
+    unbundle_mode: String,
+    unbundle_lock_inst: bool,
+    force_gear_key: String,
+    delete_inst_key: String,
+
+    // Right Tab 3: Timing & Sheet Grid
+    q_step_ticks: u32,
+    q_groove: f64,
+    q_swing: f64,
+    q_humanize: i32,
+    q_seed: u32,
+    q_mode: String,
+    q_sustain_roll: String,
+    q_empty_repeats: bool,
+
+    // Right Tab 4: Compress Sheet (Compact 5.1)
+    c5_target_cols: u32,
+    c5_max_passes: u32,
+    c5_max_loops: u32,
+    c5_max_subpasses: u32,
+    c5_tempo_mode: String,
+    c5_gap_mode: String,
+    c5_balance_mode: String,
+    c5_balance_bias: f64,
+    c5_recal_bpm: bool,
+    c5_fallback: bool,
+    c5_strict_payoff: bool,
+    c5_report_text: String,
+    c5_leaderboard: Vec<CompactTrackResultDto>,
+
+    // Modals & Async Inboxes
+    pub dialogs: StudioDialogs,
+    pub legal: LegalDialogState,
+    pub midi_import: Option<MidiImportState>,
+    pub inbox: Rc<RefCell<Vec<AppAsyncMsg>>>,
+    pub imported_settings_slot: Rc<RefCell<Option<Result<AppSettings, String>>>>,
+
+    // Mobile / Touch & Telemetry
+    mobile_inspector_open: bool,
+    mobile_edit_bar_open: bool,
+    multi_touch_active: bool,
+    last_viewport_height: f32,
+    last_primary_press_time: f64,
+
+    last_autosave_check_sec: f64,
+    autosave_pending: bool,
+    last_theme_applied: Option<ThemeMode>,
+    last_frame_time: f64,
+    telemetry_fps: f32,
+    telemetry_frame_ms: f32,
+    playback_timeline_cols: Vec<usize>,
+}
+
+type ArcRenderCache = std::sync::Arc<SequencerRenderData>;
+
+impl GmsWebStudioApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut settings = load_settings();
+        settings.validate();
+
+        let api_url = load_api_base_url();
+        let api = ApiClient::new(api_url);
+        let audio = WebAudioEngine::new(settings.audio.sample_rate);
+        spawn_load_default_sample_bank(audio.clone());
+
+        let mut adapter_name = "Software / WebGPU".to_string();
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            gms_renderer::init_sequencer_resources(rs);
+            let info = rs.adapter.get_info();
+            adapter_name = format!("{} ({:?})", info.name, info.backend);
+        }
+
+        let ppqn = settings.project_defaults.ppqn.clamp(24, 1920) as u16;
+        let bpm = settings.project_defaults.bpm.clamp(1, 1000) as u16;
+        let cols = settings.project_defaults.new_cols.clamp(1, 10000);
+        let step_t = (ppqn as u32 / 4).max(1);
+
+        let mut project = GMSUProject::new(ppqn, bpm as f64);
+        project.duration_ticks = cols.saturating_mul(step_t);
+        project.fold_octave = settings.project_defaults.fold_octave;
+        project.legacy_drums = settings.project_defaults.legacy_drums;
+        project.vel_tolerance = settings.project_defaults.vel_tolerance as u8;
+        project.metadata = format!("Created in GMSU Web Studio ({cols} cols @ {bpm} BPM)");
+
+        let theme = if settings.ui.theme.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        apply_theme(&cc.egui_ctx, theme);
+
+        let mut vp = SequencerViewportState {
+            theme,
+            view_mode: if settings.ui.default_view_mode.eq_ignore_ascii_case("gmsf") {
+                SequencerViewMode::Gmsf
+            } else {
+                SequencerViewMode::Gmsu
+            },
+            square_grid: settings.ui.square_grid,
+            row_height: settings.ui.row_height as f32,
+            pixels_per_col: settings.ui.pixels_per_col as f32,
+            step_ticks: step_t,
+            page_mode_100: settings.ui.page_mode_100,
+            show_gpu_hud: settings.gpu.overlay,
+            ..Default::default()
+        };
+        vp.sync_square_grid();
+
+        let tool = match settings.ui.default_tool_mode.to_ascii_lowercase().as_str() {
+            "draw" => StudioTool::Draw,
+            "range" => StudioTool::Range,
+            _ => StudioTool::Select,
+        };
+        vp.tool_mode = match tool {
+            StudioTool::Draw => SequencerToolMode::Draw,
+            StudioTool::Erase => SequencerToolMode::Erase,
+            StudioTool::Select | StudioTool::Pan | StudioTool::Range => SequencerToolMode::Select,
+        };
+
+        let inbox = Rc::new(RefCell::new(Vec::new()));
+        let mut app = Self {
+            settings: settings.clone(),
+            api,
+            audio,
+            project,
+            current_path: "untitled.gmsu".to_string(),
+            is_dirty: false,
+            gmsf_cache: None,
+            gmsf_dirty: true,
+            vp,
+            tool,
+            snap_to_grid: settings.ui.snap_to_grid,
+            snap_division: settings.ui.snap_division.clone(),
+            draw_dur_preset: settings.ui.draw_dur_preset.clone(),
+            audition_on_click: settings.ui.audition_on_click,
+            loop_playback: settings.ui.loop_playback,
+            auto_scroll_playback: true,
+            last_viewport_width: 960.0,
+            active_note_id: settings.ui.default_active_note_id.clamp(1, 34),
+            draw_vol_pct: settings.ui.default_draw_vol_pct.clamp(1, 100),
+            world_limit: settings.project_defaults.world_limit.clamp(16, 10000),
+            selected_idx: None,
+            multi_indices: Vec::new(),
+            selected_gmsf_cell: None,
+            multi_gmsf_cells: Vec::new(),
+            range_start_tick: 0,
+            range_end_tick: step_t.saturating_mul(16),
+            clipboard: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            drag_op: DragOperation::None,
+            pending_drag_undo: None,
+            right_tab: RightTab::NoteAndSong,
+            status_text: "Ready. Drag-and-drop .mid / .gmsu / .gmsf / notes.zip or click Draw [2] to compose.".to_string(),
+            busy_api: false,
+            adapter_name,
+            render_cache: None,
+            ui_bpm: bpm,
+            ui_ppqn: ppqn,
+            ui_vel_tol: settings.project_defaults.vel_tolerance as u8,
+            ui_total_cols: cols,
+            ui_fold_oct: settings.project_defaults.fold_octave,
+            ui_legacy_drums: settings.project_defaults.legacy_drums,
+            ev_tick: 0,
+            ev_dur: step_t,
+            ev_nid: settings.ui.default_active_note_id.clamp(1, 34),
+            ev_row: 6,
+            ev_vol: 100,
+            ev_midi: 60,
+            gear_slots: [(0, 0); MAX_GEAR_SLOTS],
+            gear_vol: 100,
+            transpose_semi: 0,
+            transpose_key: "ALL".to_string(),
+            transpose_in_range: false,
+            manual_base_midi: 50,
+            rep_from_id: 1,
+            rep_to_id: 20,
+            bundle_win_ticks: 0,
+            unbundle_mode: "safe".to_string(),
+            unbundle_lock_inst: settings.quantizer.unbundle_lock_instrument,
+            force_gear_key: "piano".to_string(),
+            delete_inst_key: "drum".to_string(),
+            q_step_ticks: settings.quantizer.step_ticks,
+            q_groove: settings.quantizer.groove_q,
+            q_swing: settings.quantizer.swing,
+            q_humanize: settings.quantizer.humanize_ticks as i32,
+            q_seed: settings.quantizer.seed.max(1) as u32,
+            q_mode: settings.quantizer.quant_mode.clone(),
+            q_sustain_roll: settings.project_defaults.sustain_roll.clone(),
+            q_empty_repeats: settings.quantizer.compress_empty_repeats,
+            c5_target_cols: settings.compact5.target_cols,
+            c5_max_passes: settings.compact5.max_passes,
+            c5_max_loops: settings.compact5.max_loops,
+            c5_max_subpasses: settings.compact5.max_subpasses,
+            c5_tempo_mode: settings.compact5.tempo_mode.clone(),
+            c5_gap_mode: settings.compact5.gap_mode.clone(),
+            c5_balance_mode: settings.compact5.balance_mode.clone(),
+            c5_balance_bias: settings.compact5.balance_bias,
+            c5_recal_bpm: settings.compact5.recalibrate_bpm,
+            c5_fallback: settings.compact5.fallback_compaction,
+            c5_strict_payoff: settings.compact5.strict_payoff,
+            c5_report_text: "Ready. Run Compress or Auto-Fit Sheet to see length savings, repeat loops, and any dropped notes.".to_string(),
+            c5_leaderboard: Vec::new(),
+            dialogs: StudioDialogs::default(),
+            legal: LegalDialogState::new(),
+            midi_import: None,
+            inbox: inbox.clone(),
+            imported_settings_slot: Rc::new(RefCell::new(None)),
+            mobile_inspector_open: false,
+            mobile_edit_bar_open: false,
+            multi_touch_active: false,
+            last_viewport_height: 500.0,
+            last_primary_press_time: 0.0,
+            last_autosave_check_sec: 0.0,
+            autosave_pending: false,
+            last_theme_applied: None,
+            last_frame_time: 0.0,
+            telemetry_fps: 60.0,
+            telemetry_frame_ms: 16.6,
+            playback_timeline_cols: Vec::new(),
+        };
+
+        app.sync_snap_division();
+        app.sync_draw_duration_preset();
+        app.sync_ui_from_project();
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx_c = cc.egui_ctx.clone();
+            let inbox_c = inbox;
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(rec) = load_autosave().await {
+                    inbox_c.borrow_mut().push(AppAsyncMsg::AutosaveRestored(rec));
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = load_autosave;
+
+        app
+    }
+
+    // ========================================================================
+    // Project / Grid Helpers
+    // ========================================================================
+
+    fn active_step_ticks(&self) -> u32 {
+        let ov = (self.q_step_ticks > 0).then_some(self.q_step_ticks);
+        resolve_project_step_ticks(&self.project, ov).max(1)
+    }
+
+    fn total_project_cols(&self) -> u32 {
+        let st = self.active_step_ticks();
+        let max_ev_t = self
+            .project
+            .events
+            .iter()
+            .map(|e| e.tick.saturating_add(e.duration_ticks.max(1)))
+            .max()
+            .unwrap_or(0);
+        let max_t = self.project.duration_ticks.max(max_ev_t);
+        max_t.div_ceil(st).max(1)
+    }
+
+    fn snap_tick(&self, raw_tick: i64) -> u32 {
+        let t = raw_tick.max(0) as u32;
+        if !self.snap_to_grid {
+            return t;
+        }
+        let div = self.vp.snap_step_ticks.max(1);
+        ((t + div / 2) / div) * div
+    }
+
+    fn sync_snap_division(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let ppqn = self.project.ppqn.max(1) as u32;
+        self.vp.step_ticks = st;
+        self.vp.snap_step_ticks = if !self.snap_to_grid || self.snap_division.starts_with("Free") {
+            1
+        } else if self.snap_division.starts_with("1/64") {
+            (ppqn / 16).max(1)
+        } else if self.snap_division.starts_with("1/32") {
+            (ppqn / 8).max(1)
+        } else if self.snap_division.starts_with("1/24") {
+            (ppqn / 6).max(1)
+        } else if self.snap_division.starts_with("1/8") {
+            (ppqn / 2).max(1)
+        } else if self.snap_division.starts_with("1/4") {
+            ppqn
+        } else {
+            st
+        };
+        self.vp.sync_square_grid();
+    }
+
+    fn sync_draw_duration_preset(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let ppqn = self.project.ppqn.max(1) as u32;
+        self.vp.draw_duration_ticks = if self.draw_dur_preset.starts_with("1/64") {
+            (ppqn / 16).max(1)
+        } else if self.draw_dur_preset.starts_with("1/32") {
+            (ppqn / 8).max(1)
+        } else if self.draw_dur_preset.starts_with("1/8") {
+            (ppqn / 2).max(1)
+        } else if self.draw_dur_preset.starts_with("1/4") {
+            ppqn
+        } else if self.draw_dur_preset.starts_with("1/2") {
+            ppqn * 2
+        } else if self.draw_dur_preset.starts_with("1 Bar") {
+            ppqn * 4
+        } else if self.draw_dur_preset.starts_with("2 Bars") {
+            ppqn * 8
+        } else {
+            st
+        };
+    }
+
+    fn sync_ui_from_project(&mut self) {
+        self.ui_bpm = self.project.bpm;
+        self.ui_ppqn = self.project.ppqn;
+        self.ui_vel_tol = self.project.vel_tolerance;
+        self.ui_total_cols = self.total_project_cols();
+        self.ui_fold_oct = self.project.fold_octave;
+        self.ui_legacy_drums = self.project.legacy_drums;
+        self.sync_snap_division();
+        self.sync_selected_inspector();
+    }
+
+    fn sync_selected_inspector(&mut self) {
+        if let Some(idx) = self.selected_idx {
+            if let Some(ev) = self.project.events.get(idx) {
+                self.ev_tick = ev.tick;
+                self.ev_dur = ev.duration_ticks;
+                self.ev_nid = ev.note_id;
+                self.ev_row = ev.row_y;
+                self.ev_vol = ev.vol_pct;
+                self.ev_midi = ev.raw_midi;
+                for s in 0..MAX_GEAR_SLOTS {
+                    self.gear_slots[s] = (ev.gear_data[s * 2], ev.gear_data[s * 2 + 1]);
+                }
+                self.gear_vol = ev.vol_pct;
+            }
+        }
+    }
+
+    fn mark_project_mutated(&mut self) {
+        self.is_dirty = true;
+        self.gmsf_dirty = true;
+        self.render_cache = None;
+        self.autosave_pending = true;
+        self.ui_total_cols = self.total_project_cols();
+    }
+
+    fn push_undo(&mut self) {
+        let snap = UndoSnapshot {
+            project: self.project.clone(),
+            selected_idx: self.selected_idx,
+            multi_indices: self.multi_indices.clone(),
+            range_start_tick: self.range_start_tick,
+            range_end_tick: self.range_end_tick,
+        };
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        let Some(prev) = self.undo_stack.pop() else {
+            self.status_text = "Nothing to undo.".to_string();
+            return;
+        };
+        self.redo_stack.push(UndoSnapshot {
+            project: self.project.clone(),
+            selected_idx: self.selected_idx,
+            multi_indices: self.multi_indices.clone(),
+            range_start_tick: self.range_start_tick,
+            range_end_tick: self.range_end_tick,
+        });
+        self.project = prev.project;
+        self.selected_idx = prev.selected_idx;
+        self.multi_indices = prev.multi_indices;
+        self.range_start_tick = prev.range_start_tick;
+        self.range_end_tick = prev.range_end_tick;
+        self.mark_project_mutated();
+        self.sync_ui_from_project();
+        self.status_text = "Undid last edit.".to_string();
+    }
+
+    fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.status_text = "Nothing to redo.".to_string();
+            return;
+        };
+        self.undo_stack.push(UndoSnapshot {
+            project: self.project.clone(),
+            selected_idx: self.selected_idx,
+            multi_indices: self.multi_indices.clone(),
+            range_start_tick: self.range_start_tick,
+            range_end_tick: self.range_end_tick,
+        });
+        self.project = next.project;
+        self.selected_idx = next.selected_idx;
+        self.multi_indices = next.multi_indices;
+        self.range_start_tick = next.range_start_tick;
+        self.range_end_tick = next.range_end_tick;
+        self.mark_project_mutated();
+        self.sync_ui_from_project();
+        self.status_text = "Redid edit.".to_string();
+    }
+
+    /// Builds a direct quantized 14xW GMSF view snapshot from `self.project` when `gmsf_dirty`.
+    fn ensure_gmsf_cache(&mut self) -> Result<&GMSFProject, String> {
+        if self.gmsf_dirty || self.gmsf_cache.is_none() {
+            let st = self.active_step_ticks().max(1);
+            let cols = self.total_project_cols();
+            let gmsf = build_gmsf_grid_from_project(&self.project, st, cols)?;
+            self.gmsf_cache = Some(gmsf);
+            self.gmsf_dirty = false;
+        }
+        Ok(self.gmsf_cache.as_ref().unwrap())
+    }
+
+    fn build_render_data(&mut self) -> ArcRenderCache {
+        if let Some(ref cached) = self.render_cache {
+            return cached.clone();
+        }
+        let st = self.active_step_ticks().max(1);
+        let mut data = SequencerRenderData::from_gmsu_project(
+            &self.project,
+            self.selected_idx,
+            &self.multi_indices,
+            Some(st),
+        );
+        data.is_dragging_move = matches!(self.drag_op, DragOperation::MoveNotes { .. });
+        data.target_cols = self.c5_target_cols;
+        data.world_limit_cols = self.world_limit;
+        data.range_start_tick = self.range_start_tick;
+        data.range_end_tick = self.range_end_tick;
+        data.range_start_col = self.range_start_tick / st;
+        data.range_end_col = self.range_end_tick.div_ceil(st).max(data.range_start_col + 1);
+        data.telemetry_fps = self.telemetry_fps;
+        data.telemetry_frame_ms = self.telemetry_frame_ms;
+        data.adapter_name = self.adapter_name.clone();
+
+        if self.vp.view_mode == SequencerViewMode::Gmsf {
+            let sel_cell = self.selected_gmsf_cell;
+            let multi_cells = self.multi_gmsf_cells.clone();
+            match self.ensure_gmsf_cache() {
+                Ok(gmsf) => {
+                    let gmsf = gmsf.clone();
+                    data.populate_from_gmsf(&gmsf, sel_cell, &multi_cells);
+                }
+                Err(msg) => {
+                    self.vp.view_mode = SequencerViewMode::Gmsu;
+                    self.status_text = msg;
+                }
+            }
+        }
+
+        let arc = std::sync::Arc::new(data);
+        self.render_cache = Some(arc.clone());
+        arc
+    }
+
+    // ========================================================================
+    // Audio Playback & Audition
+    // ========================================================================
+
+    fn start_playback(&mut self, from_range: bool) {
+        let st = self.active_step_ticks().max(1);
+        let mut eng = self.audio.borrow_mut();
+        eng.resume_on_gesture();
+
+        match self.vp.view_mode {
+            SequencerViewMode::Gmsu => {
+                let start_tick = if from_range {
+                    self.range_start_tick
+                } else {
+                    0
+                };
+                let end_tick = if from_range && self.range_end_tick > self.range_start_tick {
+                    Some(self.range_end_tick)
+                } else {
+                    None
+                };
+                let rendered = match try_render_gmsu_events(
+                    &self.project,
+                    &eng.bank,
+                    start_tick,
+                    end_tick,
+                    Some(st),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status_text = format!("Playback error: {e}");
+                        return;
+                    }
+                };
+                let origin_sec = self.project.tick_to_seconds(start_tick as f64);
+                let span_sec = if let Some(et) = end_tick {
+                    (self.project.tick_to_seconds(et as f64) - origin_sec).max(0.1)
+                } else {
+                    (self.project.duration_seconds() - origin_sec).max(0.25)
+                };
+                self.playback_timeline_cols.clear();
+                match eng.play_stereo_f32(
+                    &rendered.stereo_interleaved,
+                    rendered.sample_rate,
+                    origin_sec,
+                    self.loop_playback,
+                    span_sec,
+                    from_range,
+                ) {
+                    Ok(()) => {
+                        self.status_text = if from_range {
+                            format!("Playing range [{start_tick}..{}]...", end_tick.unwrap_or(self.project.duration_ticks))
+                        } else {
+                            format!("Playing GMSU ({:.1}s)...", span_sec)
+                        };
+                    }
+                    Err(e) => self.status_text = format!("Playback error: {e}"),
+                }
+            }
+            SequencerViewMode::Gmsf => {
+                let start_col = if from_range {
+                    (self.range_start_tick / st) as usize
+                } else {
+                    0
+                };
+                drop(eng);
+                let gmsf = match self.ensure_gmsf_cache() {
+                    Ok(g) => g.clone(),
+                    Err(msg) => {
+                        self.status_text = format!("Playback error: {msg}");
+                        return;
+                    }
+                };
+                let mut eng = self.audio.borrow_mut();
+                let rendered = match try_render_gmsf_grid(&gmsf, &eng.bank, start_col) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status_text = format!("Playback error: {e}");
+                        return;
+                    }
+                };
+                let sec_per_step = 15.0 / gmsf.bpm.clamp(1, 1000) as f64;
+                let span_sec = (rendered.col_timeline.len() as f64 * sec_per_step).max(0.25);
+                self.playback_timeline_cols = rendered.col_timeline;
+                match eng.play_stereo_f32(
+                    &rendered.stereo_interleaved,
+                    rendered.sample_rate,
+                    0.0,
+                    self.loop_playback,
+                    span_sec,
+                    from_range,
+                ) {
+                    Ok(()) => {
+                        self.status_text = format!(
+                            "Playing 14-Row GMSF sheet from step {}...",
+                            start_col + 1
+                        );
+                    }
+                    Err(e) => self.status_text = format!("Playback error: {e}"),
+                }
+            }
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        self.audio.borrow_mut().stop();
+        self.vp.playhead_unit = None;
+        self.playback_timeline_cols.clear();
+        self.status_text = "Playback stopped.".to_string();
+    }
+
+    fn toggle_playback(&mut self) {
+        if self.audio.borrow().is_playing() {
+            self.stop_playback();
+        } else {
+            self.start_playback(false);
+        }
+    }
+
+    fn update_playhead(&mut self, ctx: &egui::Context) {
+        let song_sec_opt = self.audio.borrow_mut().poll_song_seconds();
+        if let Some(sec) = song_sec_opt {
+            let playhead_unit = match self.vp.view_mode {
+                SequencerViewMode::Gmsu => {
+                    let tick = self.project.seconds_to_tick(sec) as f32;
+                    self.vp.playhead_unit = Some(tick);
+                    tick
+                }
+                SequencerViewMode::Gmsf => {
+                    let bpm = self.project.bpm.clamp(1, 1000) as f64;
+                    let sec_per_step = 15.0 / bpm;
+                    let step_pos = (sec / sec_per_step).max(0.0);
+                    let idx = (step_pos as usize)
+                        .min(self.playback_timeline_cols.len().saturating_sub(1));
+                    let col = self
+                        .playback_timeline_cols
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(step_pos as usize);
+                    self.vp.playhead_unit = Some(col as f32);
+                    col as f32
+                }
+            };
+
+            if self.auto_scroll_playback {
+                let st = self.active_step_ticks().max(1) as f32;
+                let units_per_col = match self.vp.view_mode {
+                    SequencerViewMode::Gmsu => st,
+                    SequencerViewMode::Gmsf => 1.0,
+                };
+                if self.vp.page_mode_100 {
+                    let page_size = self.vp.page_size_cols.max(1);
+                    let col = (playhead_unit / units_per_col).max(0.0) as u32;
+                    let target_page = col / page_size;
+                    if self.vp.current_page != target_page {
+                        self.vp.current_page = target_page;
+                        self.vp.scroll_x_units = (target_page * page_size) as f32 * units_per_col;
+                        self.render_cache = None;
+                    }
+                } else {
+                    let grid_w = (self.last_viewport_width - self.vp.sidebar_width).max(120.0);
+                    let ppc = self.vp.pixels_per_col.max(4.0);
+                    let visible_units = (grid_w / ppc) * units_per_col;
+                    if playhead_unit < self.vp.scroll_x_units
+                        || playhead_unit > self.vp.scroll_x_units + visible_units * 0.82
+                    {
+                        self.vp.scroll_x_units =
+                            (playhead_unit - visible_units * 0.18).max(0.0);
+                    }
+                }
+            }
+            ctx.request_repaint();
+        } else if self.vp.playhead_unit.is_some() {
+            self.vp.playhead_unit = None;
+        }
+    }
+
+    fn audition_event(&mut self, ev: &GMSUEvent) {
+        if !self.audition_on_click {
+            return;
+        }
+        let mut eng = self.audio.borrow_mut();
+        eng.resume_on_gesture();
+        let gd = if ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR {
+            Some(ev.gear_data.as_slice())
+        } else {
+            None
+        };
+        let st = self.active_step_ticks();
+        let spt = (60.0 / self.project.bpm.max(1) as f64) / self.project.ppqn.max(1) as f64;
+        eng.audition_cell(
+            ev.note_id,
+            ev.row_y,
+            ev.vol_pct,
+            gd,
+            Some(ev.duration_ticks),
+            Some(st),
+            Some(spt),
+        );
+    }
+
+    // ========================================================================
+    // Editing Actions (Local Public Operations)
+    // ========================================================================
+
+    fn active_selection_indices(&self) -> Vec<usize> {
+        let mut set = BTreeSet::new();
+        if let Some(i) = self.selected_idx {
+            if i < self.project.events.len() {
+                set.insert(i);
+            }
+        }
+        for &i in &self.multi_indices {
+            if i < self.project.events.len() {
+                set.insert(i);
+            }
+        }
+        if set.is_empty() && self.range_end_tick > self.range_start_tick {
+            for (idx, ev) in self.project.events.iter().enumerate() {
+                if ev.tick >= self.range_start_tick && ev.tick < self.range_end_tick {
+                    set.insert(idx);
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn action_smart_delete(&mut self) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            self.status_text = "No notes selected or in range to delete.".to_string();
+            return;
+        }
+        self.push_undo();
+        let del_set: BTreeSet<usize> = targets.into_iter().collect();
+        let mut new_evs = Vec::with_capacity(self.project.events.len());
+        for (i, ev) in self.project.events.iter().enumerate() {
+            if !del_set.contains(&i) {
+                new_evs.push(ev.clone());
+            }
+        }
+        let removed = self.project.events.len() - new_evs.len();
+        self.project.events = new_evs;
+        self.selected_idx = None;
+        self.multi_indices.clear();
+        self.mark_project_mutated();
+        self.status_text = format!("Deleted {removed} note(s).");
+    }
+
+    fn action_delete_range(&mut self) {
+        if self.range_end_tick <= self.range_start_tick {
+            return;
+        }
+        self.push_undo();
+        let before = self.project.events.len();
+        let (r0, r1) = (self.range_start_tick, self.range_end_tick);
+        self.project.events.retain(|e| e.tick < r0 || e.tick >= r1);
+        let removed = before - self.project.events.len();
+        self.selected_idx = None;
+        self.multi_indices.clear();
+        self.mark_project_mutated();
+        self.status_text = format!("Cleared {removed} note(s) in range [{r0}..{r1}].");
+    }
+
+    fn action_ripple_delete_range(&mut self) {
+        if self.range_end_tick <= self.range_start_tick {
+            return;
+        }
+        let span = self.range_end_tick - self.range_start_tick;
+        let (r0, r1) = (self.range_start_tick, self.range_end_tick);
+        self.push_undo();
+        self.project.events.retain(|e| e.tick < r0 || e.tick >= r1);
+        for ev in &mut self.project.events {
+            if ev.tick >= r1 {
+                ev.tick -= span;
+            }
+        }
+        self.project.duration_ticks = self.project.duration_ticks.saturating_sub(span).max(1);
+        self.selected_idx = None;
+        self.multi_indices.clear();
+        self.mark_project_mutated();
+        self.status_text = format!("Ripple-deleted {span} ticks.");
+    }
+
+    fn action_insert_silence_range(&mut self) {
+        let span = self
+            .range_end_tick
+            .saturating_sub(self.range_start_tick)
+            .max(self.active_step_ticks());
+        let r0 = self.range_start_tick;
+        self.push_undo();
+        for ev in &mut self.project.events {
+            if ev.tick >= r0 {
+                ev.tick = ev.tick.saturating_add(span);
+            }
+        }
+        self.project.duration_ticks = self.project.duration_ticks.saturating_add(span);
+        self.mark_project_mutated();
+        self.status_text = format!("Inserted {span} ticks of space at {r0}.");
+    }
+
+    fn action_copy(&mut self) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            self.status_text = "Nothing selected to copy.".to_string();
+            return;
+        }
+        let min_tick = targets
+            .iter()
+            .filter_map(|&i| self.project.events.get(i))
+            .map(|e| e.tick)
+            .min()
+            .unwrap_or(0);
+        self.clipboard = targets
+            .iter()
+            .filter_map(|&i| self.project.events.get(i).cloned())
+            .map(|mut e| {
+                e.tick = e.tick.saturating_sub(min_tick);
+                e
+            })
+            .collect();
+        self.status_text = format!("Copied {} note(s) to clipboard.", self.clipboard.len());
+    }
+
+    fn action_cut(&mut self) {
+        self.action_copy();
+        if !self.clipboard.is_empty() {
+            self.action_smart_delete();
+        }
+    }
+
+    fn action_paste(&mut self) {
+        if self.clipboard.is_empty() {
+            self.status_text = "Clipboard is empty.".to_string();
+            return;
+        }
+        let anchor = self.range_start_tick;
+        self.push_undo();
+        let mut new_indices = Vec::with_capacity(self.clipboard.len());
+        for ev in &self.clipboard {
+            let mut copy = ev.clone();
+            copy.tick = anchor.saturating_add(copy.tick);
+            let idx = self.project.events.len();
+            self.project.events.push(copy);
+            new_indices.push(idx);
+        }
+        self.selected_idx = new_indices.first().copied();
+        self.multi_indices = new_indices;
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+        self.status_text = format!("Pasted {} note(s) at tick {anchor}.", self.clipboard.len());
+    }
+
+    fn action_duplicate(&mut self) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            return;
+        }
+        let min_t = targets
+            .iter()
+            .filter_map(|&i| self.project.events.get(i))
+            .map(|e| e.tick)
+            .min()
+            .unwrap_or(0);
+        let max_t = targets
+            .iter()
+            .filter_map(|&i| self.project.events.get(i))
+            .map(|e| e.tick.saturating_add(e.duration_ticks.max(1)))
+            .max()
+            .unwrap_or(min_t);
+        let st = self.active_step_ticks();
+        let shift = (max_t.saturating_sub(min_t)).max(st);
+
+        self.push_undo();
+        let mut clones = Vec::with_capacity(targets.len());
+        let mut new_indices = Vec::new();
+        for &i in &targets {
+            if let Some(mut ev) = self.project.events.get(i).cloned() {
+                ev.tick = ev.tick.saturating_add(shift);
+                clones.push(ev);
+            }
+        }
+        for c in clones {
+            new_indices.push(self.project.events.len());
+            self.project.events.push(c);
+        }
+        self.selected_idx = new_indices.first().copied();
+        self.multi_indices = new_indices;
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+        self.status_text = format!("Duplicated {} note(s) (+{shift} ticks).", targets.len());
+    }
+
+    fn action_select_all(&mut self) {
+        self.multi_indices = (0..self.project.events.len()).collect();
+        self.selected_idx = self.multi_indices.first().copied();
+        self.render_cache = None;
+        self.sync_selected_inspector();
+        self.status_text = format!("Selected all {} event(s).", self.multi_indices.len());
+    }
+
+    fn action_clear_all_notes(&mut self) {
+        if self.project.events.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.project.events.clear();
+        self.selected_idx = None;
+        self.multi_indices.clear();
+        self.mark_project_mutated();
+        self.status_text = "Cleared all notes from song.".to_string();
+    }
+
+    fn action_nudge_horizontal(&mut self, dir: i32, fine: bool) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            return;
+        }
+        let step = if fine {
+            1i64
+        } else {
+            self.vp.snap_step_ticks.max(1) as i64
+        };
+        let delta = dir as i64 * step;
+        self.push_undo();
+        for i in targets {
+            if let Some(ev) = self.project.events.get_mut(i) {
+                ev.tick = (ev.tick as i64 + delta).max(0) as u32;
+            }
+        }
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+    }
+
+    fn action_nudge_vertical(&mut self, dir: i32) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for i in targets {
+            let Some((nid, cur_row)) = self.project.events.get(i).map(|e| (e.note_id, e.row_y))
+            else {
+                continue;
+            };
+            let ny = (cur_row as i32 + dir).clamp(0, (STAFF_ROWS - 1) as i32) as u8;
+            let raw_midi = self.project.compute_raw_midi_for_cell(nid, ny as usize);
+            if let Some(ev) = self.project.events.get_mut(i) {
+                ev.row_y = ny;
+                ev.raw_midi = raw_midi;
+            }
+        }
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+    }
+
+    fn action_adjust_duration(&mut self, dir: i32, fine: bool) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            return;
+        }
+        let step = if fine {
+            1i64
+        } else {
+            self.vp.snap_step_ticks.max(1) as i64
+        };
+        let delta = dir as i64 * step;
+        self.push_undo();
+        for i in targets {
+            if let Some(ev) = self.project.events.get_mut(i) {
+                ev.duration_ticks = (ev.duration_ticks as i64 + delta).max(1) as u32;
+            }
+        }
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+    }
+
+    fn action_slice_long_notes_to_steps(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let targets: BTreeSet<usize> = self.active_selection_indices().into_iter().collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut out = Vec::with_capacity(self.project.events.len());
+        let mut added = 0usize;
+        for (i, ev) in self.project.events.iter().enumerate() {
+            if !targets.contains(&i) || ev.cell_type == 2 || ev.duration_ticks <= st {
+                out.push(ev.clone());
+                continue;
+            }
+            let steps = (ev.duration_ticks / st).max(1);
+            for s in 0..steps {
+                let mut piece = ev.clone();
+                piece.tick = ev.tick.saturating_add(s * st);
+                piece.duration_ticks = st;
+                out.push(piece);
+                if s > 0 {
+                    added += 1;
+                }
+            }
+        }
+        self.project.events = out;
+        self.selected_idx = None;
+        self.multi_indices.clear();
+        self.mark_project_mutated();
+        self.status_text = format!("Sliced held notes into {st}-tick steps (+{added} notes).");
+    }
+
+    fn action_stack_chord(&mut self, mode: &str) {
+        let targets = self.active_selection_indices();
+        if targets.is_empty() {
+            return;
+        }
+        let intervals: &[i32] = match mode {
+            "octave" => &[12],
+            "fifth" => &[7],
+            "triad" => &[4, 7],
+            _ => &[],
+        };
+        self.push_undo();
+        let mut created = 0usize;
+        let orig_evs: Vec<GMSUEvent> = targets
+            .iter()
+            .filter_map(|&i| self.project.events.get(i).cloned())
+            .collect();
+        for ev in orig_evs {
+            if ev.cell_type != 0 || !is_musical_note_id(ev.note_id) || ev.key == "drum" {
+                continue;
+            }
+            let base_midi = self
+                .project
+                .compute_raw_midi_for_cell(ev.note_id, ev.row_y as usize) as i32;
+            for &iv in intervals {
+                let target_midi = (base_midi + iv).clamp(0, 127) as u8;
+                let mut copy = ev.clone();
+                copy.raw_midi = target_midi;
+                // Map target MIDI back to best row/accidental for this instrument
+                let base = self
+                    .project
+                    .base_midi_by_key
+                    .get(&copy.key)
+                    .copied()
+                    .unwrap_or_else(|| default_base_midi_for_key(&copy.key));
+                let rel = target_midi as i32 - base;
+                if let Some(cand) = instrument_pitch_lookup()
+                    .get(copy.key.as_str())
+                    .and_then(|m| m.get(&rel))
+                    .and_then(|cands| {
+                        gms_core_public::registry::choose_pitch_candidate(cands, target_midi as i32)
+                    })
+                {
+                    copy.note_id = cand.note_id;
+                    copy.row_y = cand.row_y as u8;
+                    self.project.events.push(copy);
+                    created += 1;
+                }
+            }
+        }
+        self.mark_project_mutated();
+        self.status_text = format!("Added {created} chord harmony note(s).");
+    }
+
+    fn action_set_total_columns(&mut self, new_cols: u32) {
+        let cols = new_cols.clamp(1, 10000);
+        let st = self.active_step_ticks().max(1);
+        self.push_undo();
+        self.project.duration_ticks = cols.saturating_mul(st);
+        self.ui_total_cols = cols;
+        self.mark_project_mutated();
+        self.status_text = format!("Set song length to {cols} steps.");
+    }
+
+    fn action_append_columns(&mut self, add_cols: u32) {
+        let cur = self.total_project_cols();
+        self.action_set_total_columns(cur.saturating_add(add_cols));
+    }
+
+    fn action_insert_col_at_cursor(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let at_tick = (self.range_start_tick / st) * st;
+        self.push_undo();
+        for ev in &mut self.project.events {
+            if ev.tick >= at_tick {
+                ev.tick = ev.tick.saturating_add(st);
+            }
+        }
+        self.project.duration_ticks = self.project.duration_ticks.saturating_add(st);
+        self.mark_project_mutated();
+        self.status_text = format!("Inserted 1 step at tick {at_tick}.");
+    }
+
+    fn action_remove_col_at_cursor(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let at_tick = (self.range_start_tick / st) * st;
+        let end_tick = at_tick.saturating_add(st);
+        self.push_undo();
+        self.project
+            .events
+            .retain(|e| e.tick < at_tick || e.tick >= end_tick);
+        for ev in &mut self.project.events {
+            if ev.tick >= end_tick {
+                ev.tick -= st;
+            }
+        }
+        self.project.duration_ticks = self.project.duration_ticks.saturating_sub(st).max(st);
+        self.selected_idx = None;
+        self.multi_indices.clear();
+        self.mark_project_mutated();
+        self.status_text = format!("Removed step at tick {at_tick}.");
+    }
+
+    fn action_trim_empty_end(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let max_ev = self
+            .project
+            .events
+            .iter()
+            .map(|e| e.tick.saturating_add(e.duration_ticks.max(1)))
+            .max()
+            .unwrap_or(st);
+        let cols = max_ev.div_ceil(st).max(1);
+        self.action_set_total_columns(cols);
+    }
+
+    fn action_transpose(&mut self) {
+        if self.transpose_semi == 0 {
+            return;
+        }
+        self.push_undo();
+        let mut moved = 0usize;
+        for ev in &mut self.project.events {
+            if self.transpose_in_range
+                && (ev.tick < self.range_start_tick || ev.tick >= self.range_end_tick)
+            {
+                continue;
+            }
+            if ev.cell_type != 0 || ev.key == "drum" || !is_musical_note_id(ev.note_id) {
+                continue;
+            }
+            if self.transpose_key != "ALL" && ev.key != self.transpose_key {
+                continue;
+            }
+            let new_midi = (ev.raw_midi as i32 + self.transpose_semi).clamp(0, 127) as u8;
+            ev.raw_midi = new_midi;
+            let base = self
+                .project
+                .base_midi_by_key
+                .get(&ev.key)
+                .copied()
+                .unwrap_or_else(|| default_base_midi_for_key(&ev.key));
+            let rel = new_midi as i32 - base;
+            if let Some(cand) = instrument_pitch_lookup()
+                .get(ev.key.as_str())
+                .and_then(|m| m.get(&rel))
+                .and_then(|cands| {
+                    gms_core_public::registry::choose_pitch_candidate(cands, new_midi as i32)
+                })
+            {
+                ev.note_id = cand.note_id;
+                ev.row_y = cand.row_y as u8;
+                moved += 1;
+            }
+        }
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+        self.status_text = format!(
+            "Transposed {moved} note(s) by {:+} semitones.",
+            self.transpose_semi
+        );
+    }
+
+    fn action_replace_note_id(&mut self) {
+        let from_id = self.rep_from_id;
+        let to_id = self.rep_to_id;
+        let to_key = note_id_to_instrument_key(to_id).unwrap_or("other");
+        self.push_undo();
+        let mut count = 0usize;
+        for ev in &mut self.project.events {
+            if self.range_end_tick > self.range_start_tick
+                && (ev.tick < self.range_start_tick || ev.tick >= self.range_end_tick)
+            {
+                continue;
+            }
+            if ev.cell_type == 0 && ev.note_id == from_id {
+                ev.note_id = to_id;
+                ev.key = to_key.to_string();
+                count += 1;
+            }
+        }
+        self.mark_project_mutated();
+        self.status_text = format!("Swapped {count} note(s) from ID {from_id} to {to_id}.");
+    }
+
+    fn action_switch_page(&mut self, delta: i32) {
+        let total_pages = self
+            .total_project_cols()
+            .div_ceil(self.vp.page_size_cols.max(1))
+            .max(1);
+        let next = (self.vp.current_page as i32 + delta).clamp(0, total_pages as i32 - 1) as u32;
+        self.vp.current_page = next;
+        let start_col = next * self.vp.page_size_cols;
+        self.vp.scroll_x_units = match self.vp.view_mode {
+            SequencerViewMode::Gmsu => (start_col * self.vp.step_ticks) as f32,
+            SequencerViewMode::Gmsf => start_col as f32,
+        };
+    }
+
+    // ========================================================================
+    // Server API Dispatchers (WASM async -> inbox)
+    // ========================================================================
+
+    fn dispatch_bundle(&mut self, action: BundleAction, push_undo: bool) {
+        if self.busy_api {
+            return;
+        }
+        self.busy_api = true;
+        self.status_text = "Processing Audio Gear...".to_string();
+
+        let sel_indices = if self.multi_indices.is_empty() {
+            self.selected_idx.map(|i| vec![i])
+        } else {
+            Some(self.multi_indices.clone())
+        };
+        let tick_range = if self.range_end_tick > self.range_start_tick {
+            Some((self.range_start_tick, self.range_end_tick))
+        } else {
+            None
+        };
+        let collision_mode = if self.unbundle_lock_inst {
+            Some(if self.unbundle_mode.contains("unsafe") {
+                "strict_unsafe".to_string()
+            } else {
+                "strict_safe".to_string()
+            })
+        } else {
+            Some(self.unbundle_mode.clone())
+        };
+
+        let req = BundleRequest {
+            gmsu_base64: encode_gmsu_b64(&self.project),
+            action,
+            window_ticks: self.bundle_win_ticks,
+            selected_indices: sel_indices,
+            tick_range,
+            normalize_volume: true,
+            dedupe_same_row: true,
+            step_ticks: (self.q_step_ticks > 0).then_some(self.q_step_ticks),
+            quantize_mode: self.q_mode.clone(),
+            collision_mode,
+            allow_instrument_change: !self.unbundle_lock_inst,
+        };
+
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let msg = match api.bundle(&req).await {
+                Ok(resp) => AppAsyncMsg::BundleOk { resp, push_undo },
+                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+            };
+            inbox.borrow_mut().push(msg);
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (api, req, push_undo);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
+                "HTTP API calls require WASM browser build".to_string(),
+            ));
+        }
+    }
+
+    fn dispatch_groove(&mut self) {
+        if self.busy_api {
+            return;
+        }
+        self.busy_api = true;
+        self.status_text = "Applying Timing & Human Feel...".to_string();
+        let req = GrooveRequest {
+            gmsu_base64: encode_gmsu_b64(&self.project),
+            step_ticks: (self.q_step_ticks > 0).then_some(self.q_step_ticks),
+            strength: self.q_groove,
+            swing: self.q_swing,
+            humanize_ticks: self.q_humanize,
+            seed: self.q_seed,
+        };
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let msg = match api.groove(&req).await {
+                Ok(resp) => AppAsyncMsg::GrooveOk(resp),
+                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+            };
+            inbox.borrow_mut().push(msg);
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (api, req);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
+                "HTTP API calls require WASM browser build".to_string(),
+            ));
+        }
+    }
+
+    fn dispatch_compact(&mut self, output_format: &str, download_gmsf: bool) {
+        if self.busy_api {
+            return;
+        }
+        self.busy_api = true;
+        self.status_text = format!("Running Compact 5.1 ({output_format})...");
+        let req = CompactRequest {
+            gmsu_base64: encode_gmsu_b64(&self.project),
+            target: self.c5_target_cols as usize,
+            max_passes: self.c5_max_passes as usize,
+            max_loops: Some(self.c5_max_loops as usize),
+            max_subpasses: self.c5_max_subpasses as usize,
+            balance_bias: self.c5_balance_bias,
+            balance_mode: self.c5_balance_mode.clone(),
+            tempo_mode: self.c5_tempo_mode.clone(),
+            gap_mode: self.c5_gap_mode.clone(),
+            recalibrate_bpm: self.c5_recal_bpm,
+            fallback_compaction: self.c5_fallback,
+            step_ticks: (self.q_step_ticks > 0).then_some(self.q_step_ticks),
+            output_format: output_format.to_string(),
+            groove_strength: self.q_groove,
+            swing: self.q_swing,
+            humanize_ticks: self.q_humanize,
+        };
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let msg = match api.compact(&req).await {
+                Ok(resp) => AppAsyncMsg::CompactOk {
+                    resp,
+                    download_gmsf,
+                },
+                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+            };
+            inbox.borrow_mut().push(msg);
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (api, req, download_gmsf);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
+                "HTTP API calls require WASM browser build".to_string(),
+            ));
+        }
+    }
+
+    fn dispatch_auto_sweep(&mut self, output_format: &str, download_gmsf: bool) {
+        if self.busy_api {
+            return;
+        }
+        self.busy_api = true;
+        self.status_text =
+            format!("Running 6-combo Compact 5.1 Auto-Sweep ({output_format})...");
+        let req = AutoSweepRequest {
+            gmsu_base64: encode_gmsu_b64(&self.project),
+            target: self.c5_target_cols as usize,
+            max_passes: self.c5_max_passes as usize,
+            max_loops: self.c5_max_loops as usize,
+            max_subpasses: self.c5_max_subpasses as usize,
+            balance_bias: self.c5_balance_bias,
+            step_ticks: (self.q_step_ticks > 0).then_some(self.q_step_ticks),
+            output_format: output_format.to_string(),
+            groove_strength: self.q_groove,
+            swing: self.q_swing,
+            humanize_ticks: self.q_humanize,
+            strict_payoff_only: self.c5_strict_payoff,
+            combo_configs: None,
+        };
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let msg = match api.compact_auto_sweep(&req).await {
+                Ok(resp) => AppAsyncMsg::AutoSweepOk {
+                    resp,
+                    download_gmsf,
+                },
+                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+            };
+            inbox.borrow_mut().push(msg);
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (api, req, download_gmsf);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
+                "HTTP API calls require WASM browser build".to_string(),
+            ));
+        }
+    }
+
+    fn process_inbox(&mut self, ctx: &egui::Context) {
+        let msgs: Vec<AppAsyncMsg> = self.inbox.borrow_mut().drain(..).collect();
+        for msg in msgs {
+            match msg {
+                AppAsyncMsg::BundleOk { resp, push_undo } => {
+                    self.busy_api = false;
+                    match decode_gmsu_b64(&resp.gmsu_base64) {
+                        Ok(proj) => {
+                            if push_undo {
+                                self.push_undo();
+                            }
+                            self.project = proj;
+                            self.selected_idx = None;
+                            self.multi_indices.clear();
+                            self.mark_project_mutated();
+                            self.sync_ui_from_project();
+                            self.status_text = resp.message;
+                        }
+                        Err(e) => self.status_text = format!("Bundle decode error: {e}"),
+                    }
+                }
+                AppAsyncMsg::GrooveOk(resp) => {
+                    self.busy_api = false;
+                    match decode_gmsu_b64(&resp.gmsu_base64) {
+                        Ok(proj) => {
+                            self.push_undo();
+                            self.project = proj;
+                            self.mark_project_mutated();
+                            self.sync_ui_from_project();
+                            self.status_text = format!(
+                                "Applied groove ({} boundary crossings, {} events).",
+                                resp.boundary_crossings, resp.events_count
+                            );
+                        }
+                        Err(e) => self.status_text = format!("Groove decode error: {e}"),
+                    }
+                }
+                AppAsyncMsg::CompactOk {
+                    resp,
+                    download_gmsf,
+                } => {
+                    self.busy_api = false;
+                    self.c5_leaderboard = vec![resp.clone()];
+                    self.apply_compact_result(&resp, download_gmsf);
+                }
+                AppAsyncMsg::AutoSweepOk {
+                    resp,
+                    download_gmsf,
+                } => {
+                    self.busy_api = false;
+                    self.c5_leaderboard = resp.leaderboard.clone();
+                    self.apply_compact_result(&resp.best, download_gmsf);
+                }
+                AppAsyncMsg::ApiErr(err) => {
+                    self.busy_api = false;
+                    self.status_text = format!("Server error: {err}");
+                }
+                AppAsyncMsg::FileOpened { filename, bytes } => {
+                    self.handle_opened_bytes(filename, bytes, ctx);
+                }
+                AppAsyncMsg::SampleZipLoaded { filename, bytes } => {
+                    match load_custom_notes_zip(self.audio.clone(), bytes, filename.clone()) {
+                        Ok((cnt, key)) => {
+                            self.status_text =
+                                format!("Loaded {cnt} WAV samples from {filename} (cache {key}).");
+                        }
+                        Err(e) => self.status_text = format!("Sample pack error: {e}"),
+                    }
+                }
+                AppAsyncMsg::AutosaveRestored(Some(rec)) => {
+                    if let Ok(proj) = parse_gmsu_bytes(&rec.gmsu_bytes) {
+                        if self.project.events.is_empty() && !self.is_dirty {
+                            self.project = proj;
+                            self.current_path = rec.filename;
+                            self.gmsf_dirty = true;
+                            self.render_cache = None;
+                            self.sync_ui_from_project();
+                            self.status_text = format!(
+                                "Restored autosaved session ({}) from IndexedDB.",
+                                self.current_path
+                            );
+                        }
+                    }
+                }
+                AppAsyncMsg::AutosaveRestored(None) => {}
+            }
+        }
+    }
+
+    fn apply_compact_result(&mut self, res: &CompactTrackResultDto, download_gmsf: bool) {
+        self.c5_report_text = format!(
+            "Mode: {} / {} | Cols: {} -> {} ({}) | BPM: {} -> {} | Loops: {} macro (-{} cols), {} micro (-{} cols), HComp (-{} cols) | Collisions: {} | Payoff: {:.2}",
+            res.tempo_mode,
+            res.gap_mode,
+            res.orig_cols,
+            res.final_cols,
+            if res.fits_target { "FITS TARGET" } else { "OVER TARGET" },
+            res.orig_bpm,
+            res.final_bpm,
+            res.macro_loops,
+            res.macro_saved,
+            res.micro_loops,
+            res.micro_saved,
+            res.hcomp_saved,
+            res.collisions,
+            res.payoff_score
+        );
+
+        if download_gmsf && res.output_format.eq_ignore_ascii_case("gmsf") {
+            if let Ok(bytes) = crate::api::decode_bytes_b64(&res.output_base64) {
+                let out_name = replace_ext(&self.current_path, "GMSF");
+                let _ = trigger_file_download(&out_name, &bytes, "application/octet-stream");
+                if let Ok(gmsf) = parse_gmsf_bytes(&bytes) {
+                    self.gmsf_cache = Some(gmsf.clone());
+                    self.gmsf_dirty = false;
+                    self.push_undo();
+                    self.project = gmsf_to_gmsu(&gmsf, self.project.ppqn, self.project.legacy_drums);
+                    self.selected_idx = None;
+                    self.multi_indices.clear();
+                    self.render_cache = None;
+                    self.sync_ui_from_project();
+                }
+                self.status_text = format!("Compressed & exported {out_name} ({} cols).", res.final_cols);
+                return;
+            }
+        }
+
+        let gmsu_b64 = res
+            .gmsu_base64
+            .as_deref()
+            .unwrap_or(&res.output_base64);
+        match decode_gmsu_b64(gmsu_b64) {
+            Ok(proj) => {
+                self.push_undo();
+                self.project = proj;
+                self.selected_idx = None;
+                self.multi_indices.clear();
+                self.mark_project_mutated();
+                self.sync_ui_from_project();
+                self.status_text = format!(
+                    "Compact 5.1 complete: {} -> {} cols (payoff {:.2}).",
+                    res.orig_cols, res.final_cols, res.payoff_score
+                );
+            }
+            Err(e) => self.status_text = format!("Compact result decode error: {e}"),
+        }
+    }
+
+    // ========================================================================
+    // File Open / Save / Export / Drag-and-Drop
+    // ========================================================================
+
+    fn handle_opened_bytes(&mut self, filename: String, bytes: Vec<u8>, ctx: &egui::Context) {
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".mid") || lower.ends_with(".midi") {
+            self.midi_import = Some(MidiImportState::open_for_file(
+                filename,
+                bytes,
+                &self.api,
+                ctx,
+            ));
+            return;
+        }
+        if lower.ends_with(".zip") {
+            match load_custom_notes_zip(self.audio.clone(), bytes, filename.clone()) {
+                Ok((cnt, key)) => {
+                    self.status_text = format!("Loaded {cnt} WAVs from {filename} ({key}).");
+                }
+                Err(e) => self.status_text = format!("ZIP load error: {e}"),
+            }
+            return;
+        }
+        if lower.ends_with(".json") {
+            match std::str::from_utf8(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|s| AppSettings::from_json_str(s).map_err(|e| e.to_string()))
+            {
+                Ok(mut s) => {
+                    s.validate();
+                    self.apply_settings(s, ctx);
+                    self.status_text = format!("Imported settings from {filename}.");
+                }
+                Err(e) => self.status_text = format!("Settings JSON error: {e}"),
+            }
+            return;
+        }
+        if lower.ends_with(".gmsf") || (bytes.len() >= 4 && &bytes[..4] == b"GMSF") {
+            match parse_gmsf_bytes(&bytes) {
+                Ok(gmsf) => {
+                    self.stop_playback();
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                    let proj = gmsf_to_gmsu(&gmsf, self.project.ppqn, self.project.legacy_drums);
+                    self.project = proj;
+                    self.gmsf_cache = Some(gmsf);
+                    self.gmsf_dirty = false;
+                    self.current_path = filename.clone();
+                    self.selected_idx = None;
+                    self.multi_indices.clear();
+                    self.vp.view_mode = SequencerViewMode::Gmsf;
+                    self.render_cache = None;
+                    self.sync_ui_from_project();
+                    self.autosave_pending = true;
+                    self.status_text = format!("Opened GMSF sheet: {filename}");
+                }
+                Err(e) => self.status_text = format!("Failed to open GMSF: {e}"),
+            }
+            return;
+        }
+        // Default: try .gmsu
+        match parse_gmsu_bytes(&bytes) {
+            Ok(proj) => {
+                self.stop_playback();
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.project = proj;
+                self.current_path = filename.clone();
+                self.selected_idx = None;
+                self.multi_indices.clear();
+                self.vp.view_mode = SequencerViewMode::Gmsu;
+                self.is_dirty = false;
+                self.gmsf_dirty = true;
+                self.render_cache = None;
+                self.sync_ui_from_project();
+                self.autosave_pending = true;
+                self.status_text = format!("Opened GMSU project: {filename}");
+            }
+            Err(e) => self.status_text = format!("Failed to open {filename}: {e}"),
+        }
+    }
+
+    fn trigger_open_file_dialog(&self, ctx: &egui::Context) {
+        let inbox = self.inbox.clone();
+        let ctx_c = ctx.clone();
+        open_file_picker(".gmsu,.gmsf,.mid,.midi,.zip,.json", move |filename, bytes| {
+            inbox
+                .borrow_mut()
+                .push(AppAsyncMsg::FileOpened { filename, bytes });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn trigger_open_sample_zip_dialog(&self, ctx: &egui::Context) {
+        let inbox = self.inbox.clone();
+        let ctx_c = ctx.clone();
+        open_file_picker(".zip", move |filename, bytes| {
+            inbox
+                .borrow_mut()
+                .push(AppAsyncMsg::SampleZipLoaded { filename, bytes });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn action_save_gmsu(&mut self) {
+        let bytes = serialize_gmsu_bytes(&self.project);
+        let fname = replace_ext(&self.current_path, "gmsu");
+        match trigger_file_download(&fname, &bytes, "application/octet-stream") {
+            Ok(()) => {
+                self.is_dirty = false;
+                self.status_text = format!("Downloaded {fname} ({} bytes).", bytes.len());
+            }
+            Err(e) => self.status_text = e,
+        }
+    }
+
+    fn action_export_gmsf(&mut self) {
+        let gmsf = match self.ensure_gmsf_cache() {
+            Ok(g) => g.clone(),
+            Err(msg) => {
+                self.status_text = format!("GMSF export error: {msg}");
+                return;
+            }
+        };
+        match serialize_gmsf_project(&gmsf) {
+            Ok(bytes) => {
+                let fname = replace_ext(&self.current_path, "GMSF");
+                match trigger_file_download(&fname, &bytes, "application/octet-stream") {
+                    Ok(()) => self.status_text = format!("Exported {fname} ({} cols).", gmsf.columns),
+                    Err(e) => self.status_text = e,
+                }
+            }
+            Err(e) => self.status_text = format!("GMSF export error: {e}"),
+        }
+    }
+
+    fn action_export_midi(&mut self) {
+        let st = self.active_step_ticks();
+        let res = match self.vp.view_mode {
+            SequencerViewMode::Gmsu => gmsu_to_midi_bytes(&self.project, Some(st), true, None),
+            SequencerViewMode::Gmsf => match self.ensure_gmsf_cache() {
+                Ok(gmsf) => {
+                    let gmsf = gmsf.clone();
+                    gmsf_to_midi_bytes(&gmsf, self.project.ppqn, self.project.legacy_drums, true)
+                }
+                Err(msg) => {
+                    self.status_text = format!("MIDI export failed: {msg}");
+                    return;
+                }
+            },
+        };
+        match res {
+            Ok(bytes) => {
+                let fname = replace_ext(&self.current_path, "mid");
+                match trigger_file_download(&fname, &bytes, "audio/midi") {
+                    Ok(()) => {
+                        self.status_text = format!("Exported MIDI {fname} ({} bytes).", bytes.len())
+                    }
+                    Err(e) => self.status_text = e,
+                }
+            }
+            Err(e) => self.status_text = format!("MIDI export failed: {e}"),
+        }
+    }
+
+    fn action_export_audio(&mut self, is_flac: bool) {
+        let st = self.active_step_ticks();
+        let (stereo, sr) = match self.vp.view_mode {
+            SequencerViewMode::Gmsu => {
+                let eng = self.audio.borrow();
+                let r = match try_render_gmsu_events(&self.project, &eng.bank, 0, None, Some(st)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status_text = format!("Audio export failed: {e}");
+                        return;
+                    }
+                };
+                (r.stereo_interleaved, r.sample_rate)
+            }
+            SequencerViewMode::Gmsf => {
+                let gmsf = match self.ensure_gmsf_cache() {
+                    Ok(g) => g.clone(),
+                    Err(msg) => {
+                        self.status_text = format!("Audio export failed: {msg}");
+                        return;
+                    }
+                };
+                let eng = self.audio.borrow();
+                let r = match try_render_gmsf_grid(&gmsf, &eng.bank, 0) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status_text = format!("Audio export failed: {e}");
+                        return;
+                    }
+                };
+                (r.stereo_interleaved, r.sample_rate)
+            }
+        };
+
+        let encoded = if is_flac {
+            encode_flac_stereo_f32(&stereo, sr)
+        } else {
+            encode_wav_stereo_f32(&stereo, sr)
+        };
+        let ext = if is_flac { "flac" } else { "wav" };
+        let mime = if is_flac { "audio/flac" } else { "audio/wav" };
+        match encoded {
+            Ok(bytes) => {
+                let fname = replace_ext(&self.current_path, ext);
+                match trigger_file_download(&fname, &bytes, mime) {
+                    Ok(()) => self.status_text = format!("Exported {fname} ({} bytes).", bytes.len()),
+                    Err(e) => self.status_text = e,
+                }
+            }
+            Err(e) => self.status_text = format!("Audio export failed: {e}"),
+        }
+    }
+
+    fn apply_settings(&mut self, mut s: AppSettings, ctx: &egui::Context) {
+        s.validate();
+        self.settings = s.clone();
+        let _ = save_settings(&self.settings);
+
+        let theme = if s.ui.theme.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.vp.theme = theme;
+        apply_theme(ctx, theme);
+        self.last_theme_applied = Some(theme);
+
+        self.vp.square_grid = s.ui.square_grid;
+        self.vp.row_height = s.ui.row_height as f32;
+        self.vp.pixels_per_col = s.ui.pixels_per_col as f32;
+        self.vp.page_mode_100 = s.ui.page_mode_100;
+        self.vp.show_gpu_hud = s.gpu.overlay;
+        self.snap_to_grid = s.ui.snap_to_grid;
+        self.snap_division = s.ui.snap_division.clone();
+        self.draw_dur_preset = s.ui.draw_dur_preset.clone();
+        self.audition_on_click = s.ui.audition_on_click;
+        self.loop_playback = s.ui.loop_playback;
+        self.world_limit = s.project_defaults.world_limit.clamp(16, 10000);
+
+        self.q_step_ticks = s.quantizer.step_ticks;
+        self.q_groove = s.quantizer.groove_q;
+        self.q_swing = s.quantizer.swing;
+        self.q_humanize = s.quantizer.humanize_ticks as i32;
+        self.q_seed = s.quantizer.seed.max(1) as u32;
+        self.q_mode = s.quantizer.quant_mode.clone();
+        self.q_sustain_roll = s.project_defaults.sustain_roll.clone();
+        self.q_empty_repeats = s.quantizer.compress_empty_repeats;
+        self.unbundle_lock_inst = s.quantizer.unbundle_lock_instrument;
+
+        self.c5_target_cols = s.compact5.target_cols;
+        self.c5_max_passes = s.compact5.max_passes;
+        self.c5_max_loops = s.compact5.max_loops;
+        self.c5_max_subpasses = s.compact5.max_subpasses;
+        self.c5_tempo_mode = s.compact5.tempo_mode.clone();
+        self.c5_gap_mode = s.compact5.gap_mode.clone();
+        self.c5_balance_mode = s.compact5.balance_mode.clone();
+        self.c5_balance_bias = s.compact5.balance_bias;
+        self.c5_recal_bpm = s.compact5.recalibrate_bpm;
+        self.c5_fallback = s.compact5.fallback_compaction;
+        self.c5_strict_payoff = s.compact5.strict_payoff;
+
+        let sr_changed = self.audio.borrow().sample_rate != s.audio.sample_rate;
+        if sr_changed {
+            self.audio.borrow_mut().set_sample_rate(s.audio.sample_rate);
+            spawn_load_default_sample_bank(self.audio.clone());
+        }
+
+        self.sync_snap_division();
+        self.sync_draw_duration_preset();
+        self.render_cache = None;
+        self.status_text = "Preferences saved & applied.".to_string();
+    }
+
+    // ========================================================================
+    // Keyboard Shortcuts & Viewport Pointer Interaction
+    // ========================================================================
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.midi_import.as_ref().is_some_and(|m| m.open) {
+            return;
+        }
+        if self.dialogs.prefs.open
+            || self.dialogs.new_song.open
+            || self.dialogs.health_check_open
+            || self.dialogs.shortcuts_open
+            || self.dialogs.api_config.open
+            || self.dialogs.about_open
+            || self.legal.open
+        {
+            return;
+        }
+
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            else {
+                continue;
+            };
+
+            let ctrl = modifiers.ctrl || modifiers.command;
+            match key {
+                Key::Tab if !ctrl => self.toggle_view_mode(),
+                Key::Space if !ctrl => self.toggle_playback(),
+                Key::L if !ctrl => {
+                    self.loop_playback = !self.loop_playback;
+                    self.status_text = format!(
+                        "Loop playback: {}",
+                        if self.loop_playback { "ON" } else { "OFF" }
+                    );
+                }
+                Key::G if !ctrl => {
+                    self.snap_to_grid = !self.snap_to_grid;
+                    self.sync_snap_division();
+                    self.status_text = format!(
+                        "Grid Snap: {}",
+                        if self.snap_to_grid { "ON" } else { "OFF" }
+                    );
+                }
+                Key::Num1 if !ctrl => self.set_tool(StudioTool::Select),
+                Key::Num2 if !ctrl => self.set_tool(StudioTool::Draw),
+                Key::Num3 if !ctrl => self.set_tool(StudioTool::Range),
+                Key::Num4 if !ctrl => self.set_tool(StudioTool::Erase),
+                Key::Num5 if !ctrl => self.set_tool(StudioTool::Pan),
+                Key::Z if ctrl && !modifiers.shift => self.undo(),
+                Key::Z if ctrl && modifiers.shift => self.redo(),
+                Key::Y if ctrl => self.redo(),
+                Key::X if ctrl => self.action_cut(),
+                Key::C if ctrl => self.action_copy(),
+                Key::V if ctrl => self.action_paste(),
+                Key::D if ctrl => self.action_duplicate(),
+                Key::A if ctrl => self.action_select_all(),
+                Key::S if ctrl && modifiers.shift => self.action_save_gmsu(),
+                Key::S if ctrl => self.action_save_gmsu(),
+                Key::O if ctrl => self.trigger_open_file_dialog(ctx),
+                Key::N if ctrl => {
+                    self.dialogs.new_song.open = true;
+                }
+                Key::Comma if ctrl => {
+                    self.dialogs.prefs.open_with(&self.settings);
+                }
+                Key::B if ctrl && modifiers.shift => self.action_append_columns(16),
+                Key::W if ctrl && modifiers.shift => self.action_append_columns(100),
+                Key::I if ctrl && modifiers.shift => self.action_insert_col_at_cursor(),
+                Key::Delete | Key::Backspace => {
+                    if ctrl {
+                        self.action_ripple_delete_range();
+                    } else if modifiers.shift {
+                        self.action_delete_range();
+                    } else {
+                        self.action_smart_delete();
+                    }
+                }
+                Key::Insert if ctrl => self.action_insert_silence_range(),
+                Key::ArrowLeft if modifiers.alt => {
+                    self.action_adjust_duration(-1, modifiers.shift);
+                }
+                Key::ArrowRight if modifiers.alt => {
+                    self.action_adjust_duration(1, modifiers.shift);
+                }
+                Key::ArrowLeft => self.action_nudge_horizontal(-1, modifiers.shift),
+                Key::ArrowRight => self.action_nudge_horizontal(1, modifiers.shift),
+                Key::ArrowUp => self.action_nudge_vertical(-1),
+                Key::ArrowDown => self.action_nudge_vertical(1),
+                Key::OpenBracket | Key::PageUp => self.action_switch_page(-1),
+                Key::CloseBracket | Key::PageDown => self.action_switch_page(1),
+                Key::Plus | Key::Equals => {
+                    self.vp.zoom(1.25);
+                    self.render_cache = None;
+                }
+                Key::Minus => {
+                    self.vp.zoom(0.80);
+                    self.render_cache = None;
+                }
+                Key::F1 | Key::Questionmark => {
+                    self.dialogs.shortcuts_open = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_tool(&mut self, tool: StudioTool) {
+        self.tool = tool;
+        self.vp.tool_mode = match tool {
+            StudioTool::Draw => SequencerToolMode::Draw,
+            StudioTool::Erase => SequencerToolMode::Erase,
+            StudioTool::Select | StudioTool::Pan | StudioTool::Range => SequencerToolMode::Select,
+        };
+    }
+
+    fn toggle_view_mode(&mut self) {
+        self.vp.view_mode = match self.vp.view_mode {
+            SequencerViewMode::Gmsu => {
+                self.vp.scroll_x_units /= self.vp.step_ticks.max(1) as f32;
+                SequencerViewMode::Gmsf
+            }
+            SequencerViewMode::Gmsf => {
+                self.vp.scroll_x_units *= self.vp.step_ticks.max(1) as f32;
+                SequencerViewMode::Gmsu
+            }
+        };
+        self.render_cache = None;
+        self.status_text = match self.vp.view_mode {
+            SequencerViewMode::Gmsu => "Switched to Unquantized Piano Roll (.GMSU)".to_string(),
+            SequencerViewMode::Gmsf => "Switched to 14-Row Quantized Sheet (.GMSF)".to_string(),
+        };
+    }
+
+    fn hit_test_event(&self, local_pos: Pos2, touch_slop: f32) -> Option<(usize, bool)> {
+        let lw = self.vp.sidebar_width;
+        let hh = self.vp.header_height;
+        if local_pos.x < lw || local_pos.y < hh || local_pos.y > self.vp.grid_bottom() {
+            return None;
+        }
+        let target_row = self.vp.y_to_row(local_pos.y);
+        let st = self.vp.step_ticks.max(1);
+        let x_pad = 2.0 + touch_slop;
+
+        // Search in reverse so topmost drawn item matches first
+        for (idx, ev) in self.project.events.iter().enumerate().rev() {
+            if ev.row_y != target_row {
+                continue;
+            }
+            let (x0, x1) = match self.vp.view_mode {
+                SequencerViewMode::Gmsu => {
+                    let x0 = self.vp.tick_to_x(ev.tick as f32);
+                    let x1 = self
+                        .vp
+                        .tick_to_x((ev.tick + ev.duration_ticks.max(1)) as f32)
+                        .max(x0 + 6.0);
+                    (x0, x1)
+                }
+                SequencerViewMode::Gmsf => {
+                    let c = (ev.tick as f64 / st as f64).round() as f32;
+                    let x0 = self.vp.col_to_x(c);
+                    (x0, x0 + self.vp.pixels_per_col)
+                }
+            };
+            if local_pos.x >= x0 - x_pad && local_pos.x <= x1 + x_pad + 2.0 {
+                let resize_zone = 6.0 + touch_slop * 0.5;
+                let near_right_edge = (x1 - local_pos.x).abs() <= resize_zone && (x1 - x0) >= 12.0;
+                return Some((idx, near_right_edge));
+            }
+        }
+        None
+    }
+
+    fn cancel_accidental_touch_drag(&mut self, time_now: f64) {
+        self.pending_drag_undo = None;
+        self.vp.marquee_rect = None;
+        match std::mem::replace(&mut self.drag_op, DragOperation::None) {
+            DragOperation::DrawNote { event_idx, .. }
+                if (time_now - self.last_primary_press_time) < 0.25 =>
+            {
+                if event_idx + 1 == self.project.events.len() {
+                    self.project.events.pop();
+                    self.undo_stack.pop();
+                    self.selected_idx = None;
+                    self.multi_indices.clear();
+                    self.mark_project_mutated();
+                }
+            }
+            DragOperation::MoveNotes { .. } | DragOperation::ResizeNotes { .. } => {
+                // Nothing committed yet because pending_drag_undo wasn't pushed; restore if needed
+            }
+            _ => {}
+        }
+    }
+
+    fn place_gmsf_cell_if_absent(&mut self, tick: u32, row: u8) -> bool {
+        let st = self.vp.step_ticks.max(1);
+        let col = tick / st;
+        let nid = self.active_note_id;
+        let already_exists = self.project.events.iter().any(|ev| {
+            ev.row_y == row && ((ev.tick as f64 / st as f64).round() as u32) == col && ev.note_id == nid
+        });
+        if already_exists {
+            return false;
+        }
+        let cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
+            2
+        } else if nid == ID_AUDIO_GEAR {
+            1
+        } else {
+            0
+        };
+        let ikey = note_id_to_instrument_key(nid).unwrap_or("other");
+        let raw_midi = self.project.compute_raw_midi_for_cell(nid, row as usize);
+        let dur = st;
+        let raw_vel = ((self.draw_vol_pct as f64 * 127.0) / 100.0).round() as i32;
+        let ev = GMSUEvent::new(
+            (col * st) as i64,
+            dur as i64,
+            cell_type,
+            nid as i32,
+            row as i32,
+            self.draw_vol_pct as i32,
+            raw_midi as i32,
+            raw_vel,
+            Some(ikey),
+            None,
+        );
+        self.audition_event(&ev);
+        let idx = self.project.events.len();
+        self.project.events.push(ev);
+        let end_t = col.saturating_mul(st).saturating_add(dur);
+        if end_t > self.project.duration_ticks {
+            self.project.duration_ticks = end_t;
+        }
+        self.selected_idx = Some(idx);
+        self.multi_indices = vec![idx];
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+        true
+    }
+
+    fn erase_event_at(&mut self, local: Pos2, touch_slop: f32) -> bool {
+        if let Some((idx, _)) = self.hit_test_event(local, touch_slop) {
+            self.project.events.remove(idx);
+            self.selected_idx = None;
+            self.multi_indices.clear();
+            self.mark_project_mutated();
+            self.status_text = "Erased note.".to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_viewport_input(&mut self, rect: Rect, response: &egui::Response, ui: &egui::Ui) {
+        let lw = self.vp.sidebar_width;
+        let hh = self.vp.header_height;
+        let grid_bottom = self.vp.grid_bottom();
+        let (multi_touch, any_touches, time_now) =
+            ui.input(|i| (i.multi_touch(), i.any_touches(), i.time));
+        let touch_slop = if any_touches { 8.0 } else { 2.0 };
+
+        if !any_touches {
+            self.multi_touch_active = false;
+        }
+
+        // Two-finger pan & pinch-zoom (works in any tool mode on touchscreens)
+        if let Some(mt) = multi_touch {
+            if rect.contains(mt.center_pos) || self.multi_touch_active {
+                if !self.multi_touch_active {
+                    self.cancel_accidental_touch_drag(time_now);
+                    self.multi_touch_active = true;
+                }
+                let px_per_unit = match self.vp.view_mode {
+                    SequencerViewMode::Gmsu => self.vp.pixels_per_tick.max(0.01),
+                    SequencerViewMode::Gmsf => self.vp.pixels_per_col.max(1.0),
+                };
+                self.vp.scroll_x_units =
+                    (self.vp.scroll_x_units - mt.translation_delta.x / px_per_unit).max(0.0);
+                self.vp.scroll_y_px -= mt.translation_delta.y;
+                self.vp.clamp_scroll_y(rect.height());
+
+                if (mt.zoom_delta - 1.0).abs() > 0.001 {
+                    let center_local_x = (mt.center_pos.x - rect.min.x).max(lw);
+                    let anchor_unit = self.vp.scroll_x_units + (center_local_x - lw) / px_per_unit;
+                    self.vp.zoom_continuous(mt.zoom_delta);
+                    let new_px_per_unit = match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => self.vp.pixels_per_tick.max(0.01),
+                        SequencerViewMode::Gmsf => self.vp.pixels_per_col.max(1.0),
+                    };
+                    self.vp.scroll_x_units =
+                        (anchor_unit - (center_local_x - lw) / new_px_per_unit).max(0.0);
+                    self.vp.clamp_scroll_y(rect.height());
+                    self.render_cache = None;
+                }
+                return;
+            }
+        }
+
+        if self.multi_touch_active {
+            return;
+        }
+
+        if let Some(hover) = response.hover_pos() {
+            let local = hover - rect.min;
+            if local.y >= hh && local.y <= grid_bottom {
+                let row = self.vp.y_to_row(local.y);
+                self.vp.hover_row = Some(row);
+                if local.x >= lw {
+                    let st = self.vp.step_ticks.max(1);
+                    match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => {
+                            let raw_t = self.vp.x_to_tick(local.x);
+                            let snapped = self.snap_tick(raw_t);
+                            self.vp.hover_tick = Some(snapped);
+                            self.vp.hover_col = Some(snapped / st);
+                        }
+                        SequencerViewMode::Gmsf => {
+                            let col = self.vp.x_to_col(local.x);
+                            self.vp.hover_col = Some(col);
+                            self.vp.hover_tick = Some(col * st);
+                        }
+                    }
+                } else {
+                    self.vp.hover_col = None;
+                    self.vp.hover_tick = None;
+                }
+            } else {
+                self.vp.hover_row = None;
+                self.vp.hover_col = None;
+                self.vp.hover_tick = None;
+            }
+        } else {
+            self.vp.hover_row = None;
+            self.vp.hover_col = None;
+            self.vp.hover_tick = None;
+        }
+
+        // Scroll Wheel handling (Zoom, Volume, Duration, Pan)
+        if response.hovered() {
+            let (scroll_delta, modifiers) =
+                ui.input(|i| (i.raw_scroll_delta, i.modifiers));
+            let wheel = if scroll_delta.y.abs() > 0.01 {
+                scroll_delta.y
+            } else {
+                scroll_delta.x
+            };
+            if wheel.abs() > 0.01 {
+                if modifiers.ctrl || modifiers.command {
+                    let factor = if wheel > 0.0 { 1.15 } else { 0.87 };
+                    self.vp.zoom(factor);
+                    self.vp.clamp_scroll_y(rect.height());
+                    self.render_cache = None;
+                } else if modifiers.alt {
+                    let dv = if wheel > 0.0 { 5 } else { -5 };
+                    let targets = self.active_selection_indices();
+                    if !targets.is_empty() {
+                        self.push_undo();
+                        for idx in targets {
+                            if let Some(ev) = self.project.events.get_mut(idx) {
+                                ev.vol_pct = (ev.vol_pct as i32 + dv).clamp(1, 100) as u8;
+                            }
+                        }
+                        self.mark_project_mutated();
+                        self.sync_selected_inspector();
+                    } else {
+                        self.draw_vol_pct = (self.draw_vol_pct as i32 + dv).clamp(1, 100) as u8;
+                    }
+                } else if modifiers.shift && !self.active_selection_indices().is_empty() {
+                    let dir = if wheel > 0.0 { 1 } else { -1 };
+                    self.action_adjust_duration(dir, false);
+                } else {
+                    let pan_units = match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => {
+                            -(wheel / self.vp.pixels_per_tick.max(0.01)) * 0.65
+                        }
+                        SequencerViewMode::Gmsf => -(wheel / self.vp.pixels_per_col.max(1.0)) * 0.65,
+                    };
+                    self.vp.scroll_x_units = (self.vp.scroll_x_units + pan_units).max(0.0);
+                }
+            }
+        }
+
+        // Middle mouse drag pan
+        if response.drag_started_by(PointerButton::Middle) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.drag_op = DragOperation::Pan {
+                    start_x: pos.x,
+                    start_y: pos.y,
+                    orig_scroll_x: self.vp.scroll_x_units,
+                    orig_scroll_y: self.vp.scroll_y_px,
+                };
+            }
+        }
+
+        // Right click deletes note under pointer
+        if response.secondary_clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let local = pos - rect.min;
+                if let Some((idx, _)) = self.hit_test_event(Pos2::new(local.x, local.y), 2.0) {
+                    self.push_undo();
+                    self.project.events.remove(idx);
+                    self.selected_idx = None;
+                    self.multi_indices.clear();
+                    self.mark_project_mutated();
+                    self.status_text = "Removed note.".to_string();
+                }
+            }
+        }
+
+        // Primary pointer down
+        if response.drag_started_by(PointerButton::Primary) || response.clicked_by(PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.last_primary_press_time = time_now;
+                let local = Pos2::new(pos.x - rect.min.x, pos.y - rect.min.y);
+                if local.x < lw && local.y >= hh && local.y <= grid_bottom {
+                    // Sticky sidebar click -> audition active note on that staff row
+                    let row = self.vp.y_to_row(local.y);
+                    let nid = self.active_note_id;
+                    let mut eng = self.audio.borrow_mut();
+                    eng.resume_on_gesture();
+                    eng.audition_cell(nid, row, self.draw_vol_pct, None, None, None, None);
+                    return;
+                }
+
+                if local.x >= lw && local.y < hh {
+                    // Ruler click -> set range start cursor
+                    let st = self.vp.step_ticks.max(1);
+                    let tick = match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => self.snap_tick(self.vp.x_to_tick(local.x)),
+                        SequencerViewMode::Gmsf => self.vp.x_to_col(local.x) * st,
+                    };
+                    let span = self.range_end_tick.saturating_sub(self.range_start_tick).max(st);
+                    self.range_start_tick = tick;
+                    self.range_end_tick = tick.saturating_add(span);
+                    self.render_cache = None;
+                    return;
+                }
+
+                if local.x >= lw && local.y >= hh && local.y <= grid_bottom {
+                    let row = self.vp.y_to_row(local.y);
+                    let st = self.vp.step_ticks.max(1);
+                    let tick = match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => self.snap_tick(self.vp.x_to_tick(local.x)),
+                        SequencerViewMode::Gmsf => self.vp.x_to_col(local.x) * st,
+                    };
+
+                    if response.drag_started_by(PointerButton::Primary) {
+                        self.handle_primary_press(
+                            pos,
+                            local,
+                            tick,
+                            row,
+                            ui.input(|i| i.modifiers),
+                            touch_slop,
+                        );
+                    } else if matches!(self.drag_op, DragOperation::None) {
+                        // Single click / tap without drag
+                        self.handle_primary_press(
+                            pos,
+                            local,
+                            tick,
+                            row,
+                            ui.input(|i| i.modifiers),
+                            touch_slop,
+                        );
+                        self.finish_drag_op();
+                    }
+                }
+            }
+        }
+
+        // Ongoing middle-mouse or Pan-tool drag
+        if response.dragged_by(PointerButton::Middle) {
+            if let (
+                Some(pos),
+                DragOperation::Pan {
+                    start_x,
+                    start_y,
+                    orig_scroll_x,
+                    orig_scroll_y,
+                },
+            ) = (response.interact_pointer_pos(), &self.drag_op)
+            {
+                let dx = pos.x - *start_x;
+                let dy = pos.y - *start_y;
+                let units = match self.vp.view_mode {
+                    SequencerViewMode::Gmsu => dx / self.vp.pixels_per_tick.max(0.01),
+                    SequencerViewMode::Gmsf => dx / self.vp.pixels_per_col.max(1.0),
+                };
+                self.vp.scroll_x_units = (*orig_scroll_x - units).max(0.0);
+                self.vp.scroll_y_px = *orig_scroll_y - dy;
+                self.vp.clamp_scroll_y(rect.height());
+            }
+        }
+
+        if response.dragged_by(PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let local = Pos2::new(pos.x - rect.min.x, pos.y - rect.min.y);
+                self.handle_primary_drag(pos, local, rect.height(), touch_slop);
+            }
+        }
+
+        if response.drag_stopped_by(PointerButton::Primary)
+            || response.drag_stopped_by(PointerButton::Middle)
+        {
+            self.finish_drag_op();
+        }
+    }
+
+    fn handle_primary_press(
+        &mut self,
+        screen_pos: Pos2,
+        local: Pos2,
+        tick: u32,
+        row: u8,
+        modifiers: Modifiers,
+        touch_slop: f32,
+    ) {
+        let st = self.vp.step_ticks.max(1);
+        match self.tool {
+            StudioTool::Pan => {
+                self.drag_op = DragOperation::Pan {
+                    start_x: screen_pos.x,
+                    start_y: screen_pos.y,
+                    orig_scroll_x: self.vp.scroll_x_units,
+                    orig_scroll_y: self.vp.scroll_y_px,
+                };
+            }
+            StudioTool::Erase => {
+                self.pending_drag_undo = Some(UndoSnapshot {
+                    project: self.project.clone(),
+                    selected_idx: self.selected_idx,
+                    multi_indices: self.multi_indices.clone(),
+                    range_start_tick: self.range_start_tick,
+                    range_end_tick: self.range_end_tick,
+                });
+                let erased = self.erase_event_at(local, touch_slop);
+                self.drag_op = DragOperation::EraseNotes { erased_any: erased };
+            }
+            StudioTool::Draw => {
+                self.push_undo();
+                if self.vp.view_mode == SequencerViewMode::Gmsf {
+                    let col = tick / st;
+                    let _ = self.place_gmsf_cell_if_absent(tick, row);
+                    self.drag_op = DragOperation::DrawGmsfPaint {
+                        last_cell: Some((row, col)),
+                    };
+                } else {
+                    let nid = self.active_note_id;
+                    let cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
+                        2
+                    } else if nid == ID_AUDIO_GEAR {
+                        1
+                    } else {
+                        0
+                    };
+                    let ikey = note_id_to_instrument_key(nid).unwrap_or("other");
+                    let raw_midi = self.project.compute_raw_midi_for_cell(nid, row as usize);
+                    let dur = self.vp.draw_duration_ticks.max(1);
+                    let raw_vel = ((self.draw_vol_pct as f64 * 127.0) / 100.0).round() as i32;
+                    let ev = GMSUEvent::new(
+                        tick as i64,
+                        dur as i64,
+                        cell_type,
+                        nid as i32,
+                        row as i32,
+                        self.draw_vol_pct as i32,
+                        raw_midi as i32,
+                        raw_vel,
+                        Some(ikey),
+                        None,
+                    );
+                    self.audition_event(&ev);
+                    let idx = self.project.events.len();
+                    self.project.events.push(ev);
+                    if tick.saturating_add(dur) > self.project.duration_ticks {
+                        self.project.duration_ticks = tick.saturating_add(dur);
+                    }
+                    self.selected_idx = Some(idx);
+                    self.multi_indices = vec![idx];
+                    self.mark_project_mutated();
+                    self.sync_selected_inspector();
+                    self.drag_op = DragOperation::DrawNote {
+                        event_idx: idx,
+                        anchor_tick: tick,
+                    };
+                }
+            }
+            StudioTool::Select => {
+                if let Some((idx, near_right)) = self.hit_test_event(local, touch_slop) {
+                    if modifiers.shift {
+                        if let Some(pos) = self.multi_indices.iter().position(|&x| x == idx) {
+                            self.multi_indices.remove(pos);
+                        } else {
+                            self.multi_indices.push(idx);
+                        }
+                        self.selected_idx = Some(idx);
+                    } else if !self.multi_indices.contains(&idx) {
+                        self.selected_idx = Some(idx);
+                        self.multi_indices = vec![idx];
+                    } else {
+                        self.selected_idx = Some(idx);
+                    }
+                    if let Some(ev) = self.project.events.get(idx).cloned() {
+                        self.audition_event(&ev);
+                    }
+                    self.sync_selected_inspector();
+                    self.render_cache = None;
+
+                    let cur_tick = match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => self.vp.x_to_tick(local.x),
+                        SequencerViewMode::Gmsf => (self.vp.x_to_col(local.x) * st) as i64,
+                    };
+                    self.pending_drag_undo = Some(UndoSnapshot {
+                        project: self.project.clone(),
+                        selected_idx: self.selected_idx,
+                        multi_indices: self.multi_indices.clone(),
+                        range_start_tick: self.range_start_tick,
+                        range_end_tick: self.range_end_tick,
+                    });
+
+                    if near_right && self.vp.view_mode == SequencerViewMode::Gmsu {
+                        let orig_durs = self
+                            .multi_indices
+                            .iter()
+                            .filter_map(|&i| {
+                                self.project
+                                    .events
+                                    .get(i)
+                                    .map(|e| (i, e.duration_ticks))
+                            })
+                            .collect();
+                        self.drag_op = DragOperation::ResizeNotes {
+                            orig_durs,
+                            start_tick: cur_tick,
+                            resized: false,
+                        };
+                    } else {
+                        let orig_positions = self
+                            .multi_indices
+                            .iter()
+                            .filter_map(|&i| {
+                                self.project
+                                    .events
+                                    .get(i)
+                                    .map(|e| (i, e.tick, e.row_y))
+                            })
+                            .collect();
+                        self.drag_op = DragOperation::MoveNotes {
+                            orig_positions,
+                            start_tick: cur_tick,
+                            start_row: row as i32,
+                            moved: false,
+                        };
+                    }
+                } else {
+                    if !modifiers.shift {
+                        self.selected_idx = None;
+                        self.multi_indices.clear();
+                    }
+                    self.selected_gmsf_cell = Some((row, tick / st));
+                    self.render_cache = None;
+                    self.drag_op = DragOperation::Marquee {
+                        origin_local: local,
+                        current_local: local,
+                    };
+                    self.vp.marquee_rect = Some([local.x, local.y, local.x, local.y]);
+                }
+            }
+            StudioTool::Range => {
+                self.range_start_tick = tick;
+                self.range_end_tick = tick.saturating_add(st);
+                self.render_cache = None;
+                self.drag_op = DragOperation::RangeSelect { anchor_tick: tick };
+            }
+        }
+    }
+
+    fn handle_primary_drag(
+        &mut self,
+        screen_pos: Pos2,
+        local: Pos2,
+        vp_height_pt: f32,
+        touch_slop: f32,
+    ) {
+        let st = self.vp.step_ticks.max(1);
+        let cur_raw_tick = match self.vp.view_mode {
+            SequencerViewMode::Gmsu => self.vp.x_to_tick(local.x),
+            SequencerViewMode::Gmsf => (self.vp.x_to_col(local.x) * st) as i64,
+        };
+        let cur_snapped_tick = self.snap_tick(cur_raw_tick);
+        let snap_div = if self.snap_to_grid {
+            self.vp.snap_step_ticks.max(1) as i64
+        } else {
+            1
+        };
+        let cur_row = self.vp.y_to_row(local.y) as i32;
+
+        if matches!(self.drag_op, DragOperation::EraseNotes { .. }) {
+            let erased = self.erase_event_at(local, touch_slop);
+            if erased {
+                if let DragOperation::EraseNotes { erased_any } = &mut self.drag_op {
+                    *erased_any = true;
+                }
+            }
+            return;
+        }
+        if let DragOperation::DrawGmsfPaint { last_cell } = self.drag_op {
+            if local.x >= self.vp.sidebar_width && local.y >= self.vp.header_height {
+                let row = self.vp.y_to_row(local.y);
+                let col = self.vp.x_to_col(local.x);
+                if last_cell != Some((row, col)) {
+                    if let DragOperation::DrawGmsfPaint { last_cell: lc } = &mut self.drag_op {
+                        *lc = Some((row, col));
+                    }
+                    let _ = self.place_gmsf_cell_if_absent(col * st, row);
+                }
+            }
+            return;
+        }
+
+        match &mut self.drag_op {
+            DragOperation::Pan {
+                start_x,
+                start_y,
+                orig_scroll_x,
+                orig_scroll_y,
+            } => {
+                let dx = screen_pos.x - *start_x;
+                let dy = screen_pos.y - *start_y;
+                let units = match self.vp.view_mode {
+                    SequencerViewMode::Gmsu => dx / self.vp.pixels_per_tick.max(0.01),
+                    SequencerViewMode::Gmsf => dx / self.vp.pixels_per_col.max(1.0),
+                };
+                self.vp.scroll_x_units = (*orig_scroll_x - units).max(0.0);
+                self.vp.scroll_y_px = *orig_scroll_y - dy;
+                self.vp.clamp_scroll_y(vp_height_pt);
+            }
+            DragOperation::DrawNote {
+                event_idx,
+                anchor_tick,
+            } => {
+                let end_t = cur_snapped_tick.max(*anchor_tick + 1);
+                let new_dur = end_t.saturating_sub(*anchor_tick).max(1);
+                if let Some(ev) = self.project.events.get_mut(*event_idx) {
+                    ev.duration_ticks = new_dur;
+                }
+                self.mark_project_mutated();
+            }
+            DragOperation::MoveNotes {
+                orig_positions,
+                start_tick,
+                start_row,
+                moved,
+            } => {
+                let dt = cur_raw_tick - *start_tick;
+                let dr = cur_row - *start_row;
+                let snapped_dt = ((dt as f64 / snap_div as f64).round() as i64) * snap_div;
+                if snapped_dt != 0 || dr != 0 {
+                    *moved = true;
+                }
+                let positions = orig_positions.clone();
+                for (idx, ot, orow) in positions {
+                    let ny = (orow as i32 + dr).clamp(0, (STAFF_ROWS - 1) as i32) as u8;
+                    let Some(nid) = self.project.events.get(idx).map(|e| e.note_id) else {
+                        continue;
+                    };
+                    let raw_midi = self.project.compute_raw_midi_for_cell(nid, ny as usize);
+                    if let Some(ev) = self.project.events.get_mut(idx) {
+                        ev.tick = (ot as i64 + snapped_dt).max(0) as u32;
+                        ev.row_y = ny;
+                        ev.raw_midi = raw_midi;
+                    }
+                }
+                self.mark_project_mutated();
+            }
+            DragOperation::ResizeNotes {
+                orig_durs,
+                start_tick,
+                resized,
+            } => {
+                let dt = cur_raw_tick - *start_tick;
+                if dt != 0 {
+                    *resized = true;
+                }
+                let durs = orig_durs.clone();
+                for (idx, od) in durs {
+                    if let Some(ev) = self.project.events.get_mut(idx) {
+                        ev.duration_ticks = (od as i64 + dt).max(1) as u32;
+                    }
+                }
+                self.mark_project_mutated();
+            }
+            DragOperation::Marquee {
+                origin_local,
+                current_local,
+            } => {
+                *current_local = local;
+                let r = [
+                    origin_local.x,
+                    origin_local.y,
+                    current_local.x,
+                    current_local.y,
+                ];
+                self.vp.marquee_rect = Some(r);
+                let x0 = r[0].min(r[2]);
+                let x1 = r[0].max(r[2]);
+                let y0 = r[1].min(r[3]);
+                let y1 = r[1].max(r[3]);
+
+                let mut hits = Vec::new();
+                for (idx, ev) in self.project.events.iter().enumerate() {
+                    let ey0 = self.vp.row_to_y(ev.row_y);
+                    let ey1 = ey0 + self.vp.row_height;
+                    let (ex0, ex1) = match self.vp.view_mode {
+                        SequencerViewMode::Gmsu => (
+                            self.vp.tick_to_x(ev.tick as f32),
+                            self.vp.tick_to_x((ev.tick + ev.duration_ticks) as f32),
+                        ),
+                        SequencerViewMode::Gmsf => {
+                            let c = (ev.tick as f64 / st as f64).round() as f32;
+                            let cx = self.vp.col_to_x(c);
+                            (cx, cx + self.vp.pixels_per_col)
+                        }
+                    };
+                    if ex1 >= x0 && ex0 <= x1 && ey1 >= y0 && ey0 <= y1 {
+                        hits.push(idx);
+                    }
+                }
+                self.multi_indices = hits;
+                self.selected_idx = self.multi_indices.first().copied();
+                self.render_cache = None;
+            }
+            DragOperation::RangeSelect { anchor_tick } => {
+                let t = cur_snapped_tick;
+                let (a, b) = if t >= *anchor_tick {
+                    (*anchor_tick, t.max(*anchor_tick + st))
+                } else {
+                    (t, *anchor_tick + st)
+                };
+                self.range_start_tick = a;
+                self.range_end_tick = b;
+                self.render_cache = None;
+            }
+            DragOperation::None
+            | DragOperation::EraseNotes { .. }
+            | DragOperation::DrawGmsfPaint { .. } => {}
+        }
+    }
+
+    fn finish_drag_op(&mut self) {
+        match std::mem::replace(&mut self.drag_op, DragOperation::None) {
+            DragOperation::MoveNotes { moved: true, .. }
+            | DragOperation::ResizeNotes { resized: true, .. }
+            | DragOperation::EraseNotes { erased_any: true } => {
+                if let Some(snap) = self.pending_drag_undo.take() {
+                    self.undo_stack.push(snap);
+                    if self.undo_stack.len() > MAX_UNDO_DEPTH {
+                        self.undo_stack.remove(0);
+                    }
+                    self.redo_stack.clear();
+                }
+                self.sync_selected_inspector();
+            }
+            _ => {
+                self.pending_drag_undo = None;
+            }
+        }
+        self.vp.marquee_rect = None;
+        self.render_cache = None;
+    }
+
+    // ========================================================================
+    // UI Panels
+    // ========================================================================
+
+    fn show_menu_bar(&mut self, ctx: &egui::Context) {
+        let is_narrow = ctx.screen_rect().width() < 600.0;
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            if is_narrow {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(5.0, 3.0);
+                ui.horizontal_wrapped(|ui| self.show_menu_bar_items(ctx, ui, true));
+            } else {
+                egui::menu::bar(ui, |ui| self.show_menu_bar_items(ctx, ui, false));
+            }
+        });
+    }
+
+    fn show_menu_bar_items(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, is_narrow: bool) {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New Song / Sheet... (Ctrl+N)").clicked() {
+                        self.dialogs.new_song.open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Open (.gmsu / .gmsf / .mid)... (Ctrl+O)").clicked() {
+                        self.trigger_open_file_dialog(ctx);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Save .gmsu (Ctrl+S)").clicked() {
+                        self.action_save_gmsu();
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Quantized Sheet (.GMSF)").clicked() {
+                        self.action_export_gmsf();
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Standard MIDI (.mid)").clicked() {
+                        self.action_export_midi();
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Audio (.wav)").clicked() {
+                        self.action_export_audio(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Audio (.flac)").clicked() {
+                        self.action_export_audio(true);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Load Sound Pack (notes.zip)...").clicked() {
+                        self.trigger_open_sample_zip_dialog(ctx);
+                        ui.close_menu();
+                    }
+                    if ui.button("Server Settings...").clicked() {
+                        self.dialogs.api_config.base_url_input = self.api.base_url.clone();
+                        self.dialogs.api_config.open = true;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Edit", |ui| {
+                    if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked() {
+                        self.undo();
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl+Y)")).clicked() {
+                        self.redo();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Cut (Ctrl+X)").clicked() {
+                        self.action_cut();
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy (Ctrl+C)").clicked() {
+                        self.action_copy();
+                        ui.close_menu();
+                    }
+                    if ui.button("Paste (Ctrl+V)").clicked() {
+                        self.action_paste();
+                        ui.close_menu();
+                    }
+                    if ui.button("Duplicate (Ctrl+D)").clicked() {
+                        self.action_duplicate();
+                        ui.close_menu();
+                    }
+                    if ui.button("Select All (Ctrl+A)").clicked() {
+                        self.action_select_all();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Delete Selected (Del)").clicked() {
+                        self.action_smart_delete();
+                        ui.close_menu();
+                    }
+                    if ui.button("Clear Range (Shift+Del)").clicked() {
+                        self.action_delete_range();
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete & Close Gap (Ctrl+Del)").clicked() {
+                        self.action_ripple_delete_range();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Preferences... (Ctrl+,)").clicked() {
+                        self.dialogs.prefs.open_with(&self.settings);
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("View", |ui| {
+                    if ui.button("Toggle GMSU <-> GMSF (Tab)").clicked() {
+                        self.toggle_view_mode();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Tool: Select [1]").clicked() {
+                        self.set_tool(StudioTool::Select);
+                        ui.close_menu();
+                    }
+                    if ui.button("Tool: Draw [2]").clicked() {
+                        self.set_tool(StudioTool::Draw);
+                        ui.close_menu();
+                    }
+                    if ui.button("Tool: Range [3]").clicked() {
+                        self.set_tool(StudioTool::Range);
+                        ui.close_menu();
+                    }
+                    if ui.button("Tool: Erase [4]").clicked() {
+                        self.set_tool(StudioTool::Erase);
+                        ui.close_menu();
+                    }
+                    if ui.button("Tool: Pan [5]").clicked() {
+                        self.set_tool(StudioTool::Pan);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.checkbox(&mut self.snap_to_grid, "Snap to Grid [G]").changed() {
+                        self.sync_snap_division();
+                    }
+                    if ui.checkbox(&mut self.vp.square_grid, "Square Grid (1:1)").changed() {
+                        self.vp.sync_square_grid();
+                    }
+                    ui.checkbox(&mut self.vp.page_mode_100, "100-Step World Pages");
+                    ui.checkbox(&mut self.vp.show_gpu_hud, "GPU FPS / Latency HUD");
+                    ui.separator();
+                    if ui.button("Switch Theme (Dark / Light)").clicked() {
+                        let next = match self.vp.theme {
+                            ThemeMode::Dark => ThemeMode::Light,
+                            ThemeMode::Light => ThemeMode::Dark,
+                        };
+                        self.vp.theme = next;
+                        apply_theme(ctx, next);
+                        self.last_theme_applied = Some(next);
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button(if is_narrow { "Play" } else { "Playback" }, |ui| {
+                    if ui.button("Play / Stop (Space)").clicked() {
+                        self.toggle_playback();
+                        ui.close_menu();
+                    }
+                    if ui.button("Play Selected Range").clicked() {
+                        self.start_playback(true);
+                        ui.close_menu();
+                    }
+                    if ui.button("Stop").clicked() {
+                        self.stop_playback();
+                        ui.close_menu();
+                    }
+                    ui.checkbox(&mut self.loop_playback, "Loop Playback [L]");
+                    ui.checkbox(&mut self.auto_scroll_playback, "Auto-Scroll Playhead");
+                    ui.checkbox(&mut self.audition_on_click, "Hear Clicks");
+                });
+
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Song Health Check...").clicked() {
+                        self.dialogs.health_check_open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Shortcuts & Touch Guide (F1)").clicked() {
+                        self.dialogs.shortcuts_open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Legal Notice, Credits & License...").clicked() {
+                        self.legal.open_tab(LegalTab::Notice);
+                        ui.close_menu();
+                    }
+                    if ui.button("About GMSU Web Studio").clicked() {
+                        self.dialogs.about_open = true;
+                        ui.close_menu();
+                    }
+                });
+
+                if is_narrow {
+                    if ui.button("Legal").clicked() {
+                        self.legal.open_tab(LegalTab::Notice);
+                    }
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("About / License").clicked() {
+                            self.legal.open_tab(LegalTab::Notice);
+                        }
+                    });
+                }
+    }
+
+    fn is_compact_layout(ctx: &egui::Context) -> bool {
+        let screen = ctx.screen_rect();
+        screen.width() < 900.0 || screen.height() < 540.0
+    }
+
+    fn show_toolbar(&mut self, ctx: &egui::Context) {
+        let is_compact = Self::is_compact_layout(ctx);
+        egui::TopBottomPanel::top("main_toolbar").show(ctx, |ui| {
+            if is_compact {
+                ui.spacing_mut().button_padding = Vec2::new(7.0, 5.0);
+                ui.spacing_mut().interact_size.y = 30.0;
+                ui.horizontal_wrapped(|ui| {
+                    let playing = self.audio.borrow().is_playing();
+                    if ui
+                        .button(if playing { "|| Stop" } else { "|> Play" })
+                        .clicked()
+                    {
+                        self.toggle_playback();
+                    }
+                    if ui
+                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                    if ui
+                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+                    ui.separator();
+
+                    for (tool, label) in [
+                        (StudioTool::Draw, "Draw"),
+                        (StudioTool::Erase, "Erase"),
+                        (StudioTool::Pan, "Pan"),
+                        (StudioTool::Select, "Select"),
+                        (StudioTool::Range, "Range"),
+                    ] {
+                        if ui.selectable_label(self.tool == tool, label).clicked() {
+                            self.set_tool(tool);
+                        }
+                    }
+                    ui.separator();
+
+                    let is_gmsu = self.vp.view_mode == SequencerViewMode::Gmsu;
+                    if ui
+                        .button(if is_gmsu { "GMSU" } else { "GMSF" })
+                        .on_hover_text("Switch between GMSU Piano Roll and GMSF 14-Row Sheet")
+                        .clicked()
+                    {
+                        self.toggle_view_mode();
+                    }
+                    if ui.button("-").on_hover_text("Zoom Out").clicked() {
+                        self.vp.zoom(0.80);
+                        self.vp.clamp_scroll_y(self.last_viewport_height);
+                        self.render_cache = None;
+                    }
+                    if ui.button("+").on_hover_text("Zoom In").clicked() {
+                        self.vp.zoom(1.25);
+                        self.vp.clamp_scroll_y(self.last_viewport_height);
+                        self.render_cache = None;
+                    }
+                    ui.separator();
+
+                    ui.toggle_value(&mut self.mobile_edit_bar_open, "Edit/Len");
+                    ui.toggle_value(&mut self.mobile_inspector_open, "Inspector");
+                });
+                return;
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("New").clicked() {
+                    self.dialogs.new_song.open = true;
+                }
+                if ui.button("Open").clicked() {
+                    self.trigger_open_file_dialog(ctx);
+                }
+                if ui.button("Save").clicked() {
+                    self.action_save_gmsu();
+                }
+                ui.menu_button("Export", |ui| {
+                    if ui.button("Sheet (.GMSF)").clicked() {
+                        self.action_export_gmsf();
+                        ui.close_menu();
+                    }
+                    if ui.button("MIDI (.mid)").clicked() {
+                        self.action_export_midi();
+                        ui.close_menu();
+                    }
+                    if ui.button("Audio (.wav)").clicked() {
+                        self.action_export_audio(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Audio (.flac)").clicked() {
+                        self.action_export_audio(true);
+                        ui.close_menu();
+                    }
+                });
+                ui.separator();
+
+                if ui
+                    .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.redo();
+                }
+                ui.separator();
+
+                let is_gmsu = self.vp.view_mode == SequencerViewMode::Gmsu;
+                if ui.selectable_label(is_gmsu, "GMSU").clicked() && !is_gmsu {
+                    self.toggle_view_mode();
+                }
+                if ui.selectable_label(!is_gmsu, "GMSF").clicked() && is_gmsu {
+                    self.toggle_view_mode();
+                }
+                ui.separator();
+
+                if ui
+                    .selectable_label(self.tool == StudioTool::Select, "Select [1]")
+                    .clicked()
+                {
+                    self.set_tool(StudioTool::Select);
+                }
+                if ui
+                    .selectable_label(self.tool == StudioTool::Draw, "Draw [2]")
+                    .clicked()
+                {
+                    self.set_tool(StudioTool::Draw);
+                }
+                if ui
+                    .selectable_label(self.tool == StudioTool::Range, "Range [3]")
+                    .clicked()
+                {
+                    self.set_tool(StudioTool::Range);
+                }
+                if ui
+                    .selectable_label(self.tool == StudioTool::Erase, "Erase [4]")
+                    .clicked()
+                {
+                    self.set_tool(StudioTool::Erase);
+                }
+                if ui
+                    .selectable_label(self.tool == StudioTool::Pan, "Pan [5]")
+                    .clicked()
+                {
+                    self.set_tool(StudioTool::Pan);
+                }
+                ui.separator();
+
+                if ui.checkbox(&mut self.snap_to_grid, "Snap [G]").changed() {
+                    self.sync_snap_division();
+                }
+                let prev_snap = self.snap_division.clone();
+                egui::ComboBox::from_id_salt("tb_snap_div")
+                    .selected_text(&self.snap_division)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for opt in [
+                            "Free (Off-Grid)",
+                            "1/64 (1/4 Col)",
+                            "1/32 (1/2 Col)",
+                            "1/24 (Triplet)",
+                            "1/16 (1 Col)",
+                            "1/8 (2 Cols)",
+                            "1/4 (1 Beat)",
+                        ] {
+                            ui.selectable_value(&mut self.snap_division, opt.to_string(), opt);
+                        }
+                    });
+                if prev_snap != self.snap_division {
+                    self.sync_snap_division();
+                }
+
+                if ui.checkbox(&mut self.vp.square_grid, "Square Grid").changed() {
+                    self.vp.sync_square_grid();
+                }
+                ui.checkbox(&mut self.audition_on_click, "Hear Clicks");
+                ui.separator();
+
+                let playing = self.audio.borrow().is_playing();
+                if ui
+                    .button(if playing { "|| Pause/Stop" } else { "|> Play" })
+                    .clicked()
+                {
+                    self.toggle_playback();
+                }
+                if ui.button("|> Range").clicked() {
+                    self.start_playback(true);
+                }
+                if ui.button("[] Stop").clicked() {
+                    self.stop_playback();
+                }
+                ui.checkbox(&mut self.loop_playback, "Loop [L]");
+                ui.checkbox(&mut self.auto_scroll_playback, "Auto-Scroll");
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Help [F1]").clicked() {
+                        self.dialogs.shortcuts_open = true;
+                    }
+                    if ui.button("Settings...").clicked() {
+                        self.dialogs.prefs.open_with(&self.settings);
+                    }
+                    let theme_lbl = match self.vp.theme {
+                        ThemeMode::Dark => "Theme: Dark",
+                        ThemeMode::Light => "Theme: Light",
+                    };
+                    if ui.button(theme_lbl).clicked() {
+                        let next = match self.vp.theme {
+                            ThemeMode::Dark => ThemeMode::Light,
+                            ThemeMode::Light => ThemeMode::Dark,
+                        };
+                        self.vp.theme = next;
+                        apply_theme(ctx, next);
+                        self.last_theme_applied = Some(next);
+                    }
+                    if ui.button("Sounds...").clicked() {
+                        self.trigger_open_sample_zip_dialog(ctx);
+                    }
+                    if ui.button("1:1").clicked() {
+                        self.vp.row_height = 28.0;
+                        self.vp.square_grid = true;
+                        self.vp.sync_square_grid();
+                        self.vp.clamp_scroll_y(self.last_viewport_height);
+                        self.render_cache = None;
+                    }
+                    if ui.button("Zoom +").clicked() {
+                        self.vp.zoom(1.25);
+                        self.vp.clamp_scroll_y(self.last_viewport_height);
+                        self.render_cache = None;
+                    }
+                    if ui.button("Zoom -").clicked() {
+                        self.vp.zoom(0.80);
+                        self.vp.clamp_scroll_y(self.last_viewport_height);
+                        self.render_cache = None;
+                    }
+                });
+            });
+        });
+    }
+
+    fn show_status_bar(&mut self, ctx: &egui::Context) {
+        let is_compact = Self::is_compact_layout(ctx);
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            if is_compact {
+                ui.horizontal_wrapped(|ui| {
+                    if self.busy_api {
+                        ui.spinner();
+                    }
+                    let cols = self.total_project_cols();
+                    let fits = cols <= self.world_limit;
+                    let ok_col = if ui.visuals().dark_mode { hex("#00ff88") } else { hex("#006622") };
+                    let err_col = ui.visuals().error_fg_color;
+                    ui.colored_label(
+                        if fits { ok_col } else { err_col },
+                        format!("{cols}/{} cols", self.world_limit),
+                    );
+                    ui.separator();
+                    let sample_badge = self.audio.borrow().status.badge_text();
+                    ui.colored_label(ui.visuals().hyperlink_color, sample_badge);
+                    ui.separator();
+                    show_disclaimer_strip(ui, &mut self.legal);
+                });
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                if self.busy_api {
+                    ui.spinner();
+                }
+                ui.label(&self.status_text);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    show_disclaimer_strip(ui, &mut self.legal);
+                    ui.separator();
+
+                    if ui
+                        .small_button("Server")
+                        .on_hover_text("Configure server connection settings")
+                        .clicked()
+                    {
+                        self.dialogs.api_config.base_url_input = self.api.base_url.clone();
+                        self.dialogs.api_config.open = true;
+                    }
+                    ui.separator();
+
+                    let fps_clamped = self.telemetry_fps.clamp(0.0, 999.0).round() as u32;
+                    let hud_lbl = egui::RichText::new(format!(
+                        "GPU: {} ({fps_clamped:>3} FPS)",
+                        self.adapter_name
+                    ))
+                    .monospace();
+                    if ui.small_button(hud_lbl).clicked() {
+                        self.vp.show_gpu_hud = !self.vp.show_gpu_hud;
+                        self.render_cache = None;
+                    }
+                    ui.separator();
+
+                    let sample_badge = self.audio.borrow().status.badge_text();
+                    let accent = ui.visuals().hyperlink_color;
+                    ui.colored_label(accent, sample_badge);
+                    ui.separator();
+
+                    let cols = self.total_project_cols();
+                    let fits = cols <= self.world_limit;
+                    let ok_col = if ui.visuals().dark_mode { hex("#00ff88") } else { hex("#006622") };
+                    let err_col = ui.visuals().error_fg_color;
+                    ui.colored_label(
+                        if fits { ok_col } else { err_col },
+                        if fits {
+                            format!("Fits World ({cols}/{})", self.world_limit)
+                        } else {
+                            format!("Over Limit ({cols}/{})", self.world_limit)
+                        },
+                    );
+                });
+            });
+        });
+    }
+
+    fn show_notebook_tabs_content(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(
+                &mut self.right_tab,
+                RightTab::NoteAndSong,
+                "Note & Song",
+            );
+            ui.selectable_value(
+                &mut self.right_tab,
+                RightTab::TransposeAndGear,
+                "Transpose & Audio Gear",
+            );
+            ui.selectable_value(
+                &mut self.right_tab,
+                RightTab::TimingAndGrid,
+                "Timing & Sheet Grid",
+            );
+            ui.selectable_value(
+                &mut self.right_tab,
+                RightTab::CompressSheet,
+                "Compress Sheet",
+            );
+        });
+        ui.separator();
+
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.right_tab {
+                RightTab::NoteAndSong => self.show_tab_note_and_song(ui),
+                RightTab::TransposeAndGear => self.show_tab_transpose_and_gear(ui),
+                RightTab::TimingAndGrid => self.show_tab_timing_and_grid(ui),
+                RightTab::CompressSheet => self.show_tab_compress_sheet(ui),
+            });
+    }
+
+    fn show_right_notebook(&mut self, ctx: &egui::Context) {
+        if Self::is_compact_layout(ctx) {
+            if !self.mobile_inspector_open {
+                return;
+            }
+            let screen = ctx.screen_rect();
+            let max_w = (screen.width() - 16.0).max(260.0);
+            let max_h = (screen.height() - 28.0).max(220.0);
+            let win_w = max_w.min(460.0);
+            let win_h = max_h.min(620.0);
+            let mut open = self.mobile_inspector_open;
+            let mut close_clicked = false;
+            egui::Window::new("Studio Inspector")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .constrain(true)
+                .default_size([win_w, win_h])
+                .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+                .max_size([max_w, max_h])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width((max_w - 16.0).max(240.0));
+                    ui.set_max_height((max_h - 40.0).max(160.0));
+                    let body_h = (ui.available_height() - 36.0).max(120.0);
+                    ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
+                        self.show_notebook_tabs_content(ui);
+                    });
+                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            if !open || close_clicked {
+                self.mobile_inspector_open = false;
+            }
+            return;
+        }
+
+        egui::SidePanel::right("right_notebook")
+            .resizable(true)
+            .default_width(420.0)
+            .width_range(330.0..=580.0)
+            .show(ctx, |ui| {
+                self.show_notebook_tabs_content(ui);
+            });
+    }
+
+    fn show_tab_note_and_song(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Song Settings").strong());
+            egui::Grid::new("song_settings_grid")
+                .num_columns(4)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Tempo (BPM):");
+                    ui.add(egui::DragValue::new(&mut self.ui_bpm).range(1..=1000));
+                    ui.label("PPQN:");
+                    ui.add(egui::DragValue::new(&mut self.ui_ppqn).range(24..=1920));
+                    ui.end_row();
+
+                    ui.label("Vel Tol %:");
+                    ui.add(egui::DragValue::new(&mut self.ui_vel_tol).range(0..=50));
+                    ui.label("Song Steps:");
+                    ui.add(egui::DragValue::new(&mut self.ui_total_cols).range(1..=10000));
+                    ui.end_row();
+                });
+            ui.checkbox(&mut self.ui_fold_oct, "Fit Notes to 2-Octave Range");
+            ui.checkbox(
+                &mut self.ui_legacy_drums,
+                "Classic Inverted Drum Rows [13..7]",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Apply Song Settings").clicked() {
+                    self.push_undo();
+                    self.project.bpm = self.ui_bpm.clamp(1, 1000);
+                    self.project.ppqn = self.ui_ppqn.clamp(24, 1920);
+                    self.project.vel_tolerance = self.ui_vel_tol.min(50);
+                    self.project.fold_octave = self.ui_fold_oct;
+                    self.project.legacy_drums = self.ui_legacy_drums;
+                    let st = self.active_step_ticks();
+                    self.project.duration_ticks = self.ui_total_cols.max(1).saturating_mul(st);
+                    self.project.remap_all_pitches("keep");
+                    self.mark_project_mutated();
+                    self.sync_snap_division();
+                    self.status_text = "Updated song settings & remapped notes.".to_string();
+                }
+                if ui.button("Song Health Check...").clicked() {
+                    self.dialogs.health_check_open = true;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Selected Note").strong());
+            egui::Grid::new("sel_ev_grid")
+                .num_columns(4)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Start (Ticks):");
+                    ui.add(egui::DragValue::new(&mut self.ev_tick).range(0..=9_999_999));
+                    ui.label("Length (Ticks):");
+                    ui.add(egui::DragValue::new(&mut self.ev_dur).range(1..=999_999));
+                    ui.end_row();
+
+                    ui.label("Inst ID (1..35):");
+                    ui.add(egui::DragValue::new(&mut self.ev_nid).range(1..=35));
+                    ui.label("Row (0..13):");
+                    ui.add(egui::DragValue::new(&mut self.ev_row).range(0..=13));
+                    ui.end_row();
+
+                    ui.label("Volume %:");
+                    ui.add(egui::DragValue::new(&mut self.ev_vol).range(1..=100));
+                    ui.label("MIDI (0..127):");
+                    ui.add(egui::DragValue::new(&mut self.ev_midi).range(0..=127));
+                    ui.end_row();
+                });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.selected_idx.is_some(), egui::Button::new("Apply to Selected"))
+                    .clicked()
+                {
+                    if let Some(idx) = self.selected_idx {
+                        self.push_undo();
+                        let nid = self.ev_nid;
+                        let row = self.ev_row.min(13);
+                        let raw_midi = self.project.compute_raw_midi_for_cell(nid, row as usize);
+                        if let Some(ev) = self.project.events.get_mut(idx) {
+                            ev.tick = self.ev_tick;
+                            ev.duration_ticks = self.ev_dur.max(1);
+                            ev.note_id = nid;
+                            ev.row_y = row;
+                            ev.vol_pct = self.ev_vol.clamp(1, 100);
+                            ev.raw_midi = raw_midi;
+                            ev.cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
+                                2
+                            } else if nid == ID_AUDIO_GEAR {
+                                1
+                            } else {
+                                0
+                            };
+                            ev.key = note_id_to_instrument_key(nid)
+                                .unwrap_or("other")
+                                .to_string();
+                        }
+                        self.mark_project_mutated();
+                        self.status_text = "Updated selected event.".to_string();
+                    }
+                }
+                if ui
+                    .add_enabled(self.selected_idx.is_some(), egui::Button::new("Delete Selected"))
+                    .clicked()
+                {
+                    self.action_smart_delete();
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Audio Gear (5-Slot Combo)").strong());
+            egui::Grid::new("gear_slots_grid")
+                .num_columns(4)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    for (s, slot) in self.gear_slots.iter_mut().enumerate().take(MAX_GEAR_SLOTS) {
+                        ui.label(format!("Slot {} ID:", s + 1));
+                        ui.add(egui::DragValue::new(&mut slot.0).range(0..=34));
+                        ui.label("Row (0..13):");
+                        ui.add(egui::DragValue::new(&mut slot.1).range(0..=13));
+                        ui.end_row();
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.label("Gear Vol %:");
+                ui.add(egui::DragValue::new(&mut self.gear_vol).range(1..=100));
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.selected_idx.is_some(),
+                        egui::Button::new("Save Slots to Selected"),
+                    )
+                    .clicked()
+                {
+                    if let Some(idx) = self.selected_idx {
+                        self.push_undo();
+                        let mut gd = [0u8; 10];
+                        for s in 0..MAX_GEAR_SLOTS {
+                            gd[s * 2] = self.gear_slots[s].0;
+                            gd[s * 2 + 1] = self.gear_slots[s].1.min(13);
+                        }
+                        if let Some(ev) = self.project.events.get_mut(idx) {
+                            ev.cell_type = 1;
+                            ev.note_id = ID_AUDIO_GEAR;
+                            ev.gear_data = gd;
+                            ev.vol_pct = self.gear_vol.clamp(1, 100);
+                        }
+                        self.mark_project_mutated();
+                        self.status_text = "Saved 5-slot AudioGear rack.".to_string();
+                    }
+                }
+                if ui.button("Unpack Gears").clicked() {
+                    self.dispatch_bundle(BundleAction::Unbundle, true);
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Song Notes / Metadata").strong());
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut self.project.metadata)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                self.is_dirty = true;
+                self.autosave_pending = true;
+            }
+        });
+    }
+
+    fn show_tab_transpose_and_gear(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Pitch Shift & Tuning").strong());
+            ui.horizontal(|ui| {
+                ui.label("Shift (Semitones):");
+                ui.add(egui::DragValue::new(&mut self.transpose_semi).range(-48..=48));
+                ui.label("Inst:");
+                egui::ComboBox::from_id_salt("tr_inst_key")
+                    .selected_text(&self.transpose_key)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.transpose_key, "ALL".to_string(), "ALL");
+                        for &k in &INSTRUMENT_KEYS {
+                            ui.selectable_value(&mut self.transpose_key, k.to_string(), k);
+                        }
+                    });
+            });
+            ui.checkbox(
+                &mut self.transpose_in_range,
+                "Only Shift Notes Inside Selected Range",
+            );
+            if ui.button("Shift Pitch Now").clicked() {
+                self.action_transpose();
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Reset Default Tuning").clicked() {
+                    self.push_undo();
+                    self.project.base_midi_by_key = default_base_midi_map();
+                    let moved = self.project.remap_all_pitches("default");
+                    self.mark_project_mutated();
+                    self.status_text = format!("Reset default tuning ({moved} notes updated).");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Root MIDI (0..127):");
+                ui.add(egui::DragValue::new(&mut self.manual_base_midi).range(0..=127));
+                if ui.button("Set Root Note").clicked() {
+                    self.push_undo();
+                    let target = self.manual_base_midi.clamp(0, 127);
+                    for k in &INSTRUMENT_KEYS {
+                        if self.transpose_key == "ALL" || *k == self.transpose_key {
+                            self.project.base_midi_by_key.insert((*k).to_string(), target);
+                        }
+                    }
+                    let moved = self.project.remap_all_pitches("keep");
+                    self.mark_project_mutated();
+                    self.status_text = format!("Set root MIDI to {target} ({moved} notes updated).");
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Swap Instrument").strong());
+            ui.horizontal(|ui| {
+                ui.label("From ID:");
+                ui.add(egui::DragValue::new(&mut self.rep_from_id).range(1..=34));
+                ui.label("To ID:");
+                ui.add(egui::DragValue::new(&mut self.rep_to_id).range(1..=34));
+                if ui.button("Swap").clicked() {
+                    self.action_replace_note_id();
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Audio Gear Packing").strong());
+            ui.horizontal(|ui| {
+                ui.label("Chord Window (Ticks):");
+                ui.add(egui::DragValue::new(&mut self.bundle_win_ticks).range(0..=240));
+            });
+            if ui.button("Pack into Audio Gear").clicked() {
+                self.dispatch_bundle(BundleAction::Bundle, true);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Unpack Mode:");
+                egui::ComboBox::from_id_salt("unbundle_mode_cb")
+                    .selected_text(&self.unbundle_mode)
+                    .show_ui(ui, |ui| {
+                        for m in ["safe", "unsafe", "strict_safe", "strict_unsafe"] {
+                            ui.selectable_value(&mut self.unbundle_mode, m.to_string(), m);
+                        }
+                    });
+            });
+            ui.checkbox(
+                &mut self.unbundle_lock_inst,
+                "Keep Original Instruments When Unpacking",
+            );
+            if ui.button("Unpack Audio Gear into Single Notes").clicked() {
+                self.dispatch_bundle(BundleAction::Unbundle, true);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Always Pack:");
+                egui::ComboBox::from_id_salt("force_key_cb")
+                    .selected_text(&self.force_gear_key)
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for &k in &INSTRUMENT_KEYS {
+                            ui.selectable_value(&mut self.force_gear_key, k.to_string(), k);
+                        }
+                    });
+                if ui.button("Toggle").clicked() {
+                    if self.project.force_gear_keys.contains(&self.force_gear_key) {
+                        self.project.force_gear_keys.remove(&self.force_gear_key);
+                    } else {
+                        self.project
+                            .force_gear_keys
+                            .insert(self.force_gear_key.clone());
+                    }
+                    self.mark_project_mutated();
+                }
+            });
+            if !self.project.force_gear_keys.is_empty() {
+                let list: Vec<&str> = self
+                    .project
+                    .force_gear_keys
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                ui.small(format!("Force Gear: {}", list.join(", ")));
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Trim & Clean Up").strong());
+            ui.horizontal(|ui| {
+                ui.label("Delete Inst:");
+                egui::ComboBox::from_id_salt("del_inst_cb")
+                    .selected_text(&self.delete_inst_key)
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for &k in &INSTRUMENT_KEYS {
+                            ui.selectable_value(&mut self.delete_inst_key, k.to_string(), k);
+                        }
+                    });
+                if ui.button("Delete All").clicked() {
+                    self.push_undo();
+                    let k = self.delete_inst_key.clone();
+                    let before = self.project.events.len();
+                    self.project.events.retain(|e| e.key != k);
+                    let removed = before - self.project.events.len();
+                    self.selected_idx = None;
+                    self.multi_indices.clear();
+                    self.mark_project_mutated();
+                    self.status_text = format!("Deleted {removed} '{k}' note(s).");
+                }
+            });
+            if ui.button("Keep Selected Range (Trim Outside)").clicked()
+                && self.range_end_tick > self.range_start_tick
+            {
+                let (r0, r1) = (self.range_start_tick, self.range_end_tick);
+                self.push_undo();
+                self.project.events.retain(|e| e.tick >= r0 && e.tick < r1);
+                for ev in &mut self.project.events {
+                    ev.tick -= r0;
+                }
+                self.project.duration_ticks = (r1 - r0).max(1);
+                self.range_start_tick = 0;
+                self.range_end_tick = self.project.duration_ticks;
+                self.selected_idx = None;
+                self.multi_indices.clear();
+                self.mark_project_mutated();
+                self.sync_ui_from_project();
+                self.status_text = format!("Trimmed song to range [{r0}..{r1}].");
+            }
+        });
+    }
+
+    fn show_tab_timing_and_grid(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Swing & Human Feel").strong());
+            egui::Grid::new("groove_grid")
+                .num_columns(2)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label("Grid Step (0 = Auto):");
+                    ui.add(egui::DragValue::new(&mut self.q_step_ticks).range(0..=1920));
+                    ui.end_row();
+
+                    ui.label("Snap Tightness (0..1):");
+                    ui.add(
+                        egui::DragValue::new(&mut self.q_groove)
+                            .speed(0.05)
+                            .range(0.0..=1.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Swing Feel (0.25..0.75):");
+                    ui.add(
+                        egui::DragValue::new(&mut self.q_swing)
+                            .speed(0.01)
+                            .range(0.25..=0.75),
+                    );
+                    ui.end_row();
+
+                    ui.label("Humanize (+/- Ticks):");
+                    ui.add(egui::DragValue::new(&mut self.q_humanize).range(0..=120));
+                    ui.end_row();
+
+                    ui.label("Pattern Seed:");
+                    ui.add(egui::DragValue::new(&mut self.q_seed).range(1..=999999));
+                    ui.end_row();
+                });
+
+            if ui.button("Apply Timing & Human Feel (.GMSU)").clicked() {
+                self.dispatch_groove();
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("14-Row Sheet (GMSF) Settings").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Step:");
+                for (lbl, div) in [("1/16", 4), ("1/8", 2), ("1/32", 8), ("1/12 Triplet", 3)] {
+                    if ui.button(lbl).clicked() {
+                        self.q_step_ticks = (self.project.ppqn as u32 / div).max(1);
+                        self.gmsf_dirty = true;
+                        self.render_cache = None;
+                        self.sync_snap_division();
+                    }
+                }
+            });
+
+            egui::Grid::new("gmsf_grid_opts")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Snap Direction:");
+                    egui::ComboBox::from_id_salt("tab_qmode")
+                        .selected_text(&self.q_mode)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.q_mode, "round".to_string(), "round");
+                            ui.selectable_value(&mut self.q_mode, "floor".to_string(), "floor");
+                        });
+                    ui.end_row();
+
+                    ui.label("Held Notes in Sheet:");
+                    egui::ComboBox::from_id_salt("tab_sustain_roll")
+                        .selected_text(&self.q_sustain_roll)
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                "Off (Onset Only)",
+                                "Hold 1 (Flat Sustain)",
+                                "Decay 1 (Fade Out)",
+                                "Hold 2 (Slow Pulse)",
+                            ] {
+                                ui.selectable_value(&mut self.q_sustain_roll, opt.to_string(), opt);
+                            }
+                        });
+                    ui.end_row();
+                });
+
+            ui.checkbox(
+                &mut self.q_empty_repeats,
+                "Compress Long Rests Using Repeat Blocks",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Compress Rests").clicked() {
+                    self.dispatch_bundle(BundleAction::CompressEmptyRepeats, true);
+                }
+                if ui.button("Refresh 14-Row Sheet Preview").clicked() {
+                    self.gmsf_dirty = true;
+                    self.render_cache = None;
+                }
+            });
+        });
+    }
+
+    fn show_tab_compress_sheet(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Compress Sheet to Fit World (Compact 5.1)").strong());
+            egui::Grid::new("c5_grid")
+                .num_columns(4)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Target Steps:");
+                    ui.add(egui::DragValue::new(&mut self.c5_target_cols).range(16..=5000));
+                    ui.label("Passes:");
+                    ui.add(egui::DragValue::new(&mut self.c5_max_passes).range(1..=20));
+                    ui.end_row();
+
+                    ui.label("Max Loops:");
+                    ui.add(egui::DragValue::new(&mut self.c5_max_loops).range(1..=14));
+                    ui.label("Fine Passes:");
+                    ui.add(egui::DragValue::new(&mut self.c5_max_subpasses).range(1..=6));
+                    ui.end_row();
+
+                    ui.label("Tempo Style:");
+                    let prev_tm = self.c5_tempo_mode.clone();
+                    egui::ComboBox::from_id_salt("c5_tm")
+                        .selected_text(&self.c5_tempo_mode)
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for tm in ["uniform", "segmented", "elastic"] {
+                                ui.selectable_value(&mut self.c5_tempo_mode, tm.to_string(), tm);
+                            }
+                        });
+                    if prev_tm != self.c5_tempo_mode {
+                        match self.c5_tempo_mode.as_str() {
+                            "elastic" => {
+                                self.c5_gap_mode = "sliding".to_string();
+                                self.c5_recal_bpm = false;
+                                self.c5_fallback = true;
+                            }
+                            "segmented" => {
+                                self.c5_gap_mode = "rhythm_safe".to_string();
+                                self.c5_recal_bpm = true;
+                                self.c5_fallback = false;
+                            }
+                            _ => {
+                                self.c5_gap_mode = "rhythm_safe".to_string();
+                                self.c5_recal_bpm = false;
+                                self.c5_fallback = false;
+                            }
+                        }
+                    }
+
+                    ui.label("Rest Mode:");
+                    egui::ComboBox::from_id_salt("c5_gm")
+                        .selected_text(&self.c5_gap_mode)
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for gm in ["rhythm_safe", "sliding", "horizontal"] {
+                                ui.selectable_value(&mut self.c5_gap_mode, gm.to_string(), gm);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Priority:");
+                    egui::ComboBox::from_id_salt("c5_bm")
+                        .selected_text(&self.c5_balance_mode)
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for bm in ["dynamic", "manual"] {
+                                ui.selectable_value(&mut self.c5_balance_mode, bm.to_string(), bm);
+                            }
+                        });
+                    ui.label("Bias:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.c5_balance_bias)
+                            .speed(0.05)
+                            .range(0.0..=1.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("World Limit:");
+                    ui.add(egui::DragValue::new(&mut self.world_limit).range(16..=10000));
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                });
+
+            ui.checkbox(
+                &mut self.c5_recal_bpm,
+                "Adjust Song BPM to Match Compressed Length",
+            );
+            ui.checkbox(
+                &mut self.c5_fallback,
+                "Use Extra Rest Packing if Still Too Long",
+            );
+            ui.checkbox(
+                &mut self.c5_strict_payoff,
+                "Rank by Best Quality Score (Even if Over Limit)",
+            );
+
+            ui.add_space(4.0);
+            if ui
+                .button(RichText::new("Compress Song (.GMSU)").strong())
+                .clicked()
+            {
+                self.dispatch_compact("gmsu", false);
+            }
+            if ui.button("Compress & Export Sheet (.GMSF)...").clicked() {
+                self.dispatch_compact("gmsf", true);
+            }
+            ui.separator();
+            if ui
+                .button(RichText::new(">> Auto-Fit Sheet (6-Combo Sweep)").strong())
+                .clicked()
+            {
+                self.dispatch_auto_sweep("gmsu", false);
+            }
+            if ui.button(">> Auto-Fit & Export Sheet (.GMSF)...").clicked() {
+                self.dispatch_auto_sweep("gmsf", true);
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Compression Results").strong());
+            ui.monospace(&self.c5_report_text);
+
+            if !self.c5_leaderboard.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("6-Combo Auto-Sweep Leaderboard").strong());
+                egui::Grid::new("c5_leaderboard_grid")
+                    .striped(true)
+                    .spacing([8.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.strong("#");
+                        ui.strong("Tempo");
+                        ui.strong("Gap");
+                        ui.strong("Cols");
+                        ui.strong("Loops");
+                        ui.strong("Coll");
+                        ui.strong("Payoff");
+                        ui.end_row();
+                        for (i, row) in self.c5_leaderboard.iter().enumerate() {
+                            let col = if row.fits_target {
+                                hex("#00ff88")
+                            } else {
+                                hex("#ffcc00")
+                            };
+                            ui.label(format!("{}", i + 1));
+                            ui.label(&row.tempo_mode);
+                            ui.label(&row.gap_mode);
+                            ui.colored_label(col, format!("{}", row.final_cols));
+                            ui.label(format!("{}+{}", row.macro_loops, row.micro_loops));
+                            ui.label(format!("{}", row.collisions));
+                            ui.label(format!("{:.1}", row.payoff_score));
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+    }
+
+    fn show_central_sequencer(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let target_format = frame
+            .wgpu_render_state()
+            .map(|rs| rs.target_format)
+            .unwrap_or(egui_wgpu::wgpu::TextureFormat::Bgra8UnormSrgb);
+
+        let screen = ctx.screen_rect();
+        let is_compact = Self::is_compact_layout(ctx);
+        let is_narrow = screen.width() < 600.0;
+        self.vp.sidebar_width = if is_narrow {
+            82.0
+        } else {
+            gms_renderer::sequencer::DEFAULT_SIDEBAR_WIDTH
+        };
+        self.vp.header_height = if screen.height() < 500.0 {
+            26.0
+        } else {
+            gms_renderer::sequencer::DEFAULT_HEADER_HEIGHT
+        };
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if is_compact {
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+            }
+
+            // Palette / Page Bar (compact on mobile, full on desktop)
+            ui.horizontal_wrapped(|ui| {
+                if !is_narrow {
+                    ui.label("Instrument:");
+                }
+                let swatch_col = instrument_color(note_instrument_key(self.active_note_id));
+                let (swatch_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                ui.painter().rect_filled(swatch_rect, CornerRadius::same(2), swatch_col);
+
+                let cur_label = format_note_label(self.active_note_id);
+                let inst_cb_w = if is_narrow {
+                    (ui.available_width() * 0.48).clamp(110.0, 175.0)
+                } else {
+                    205.0
+                };
+                egui::ComboBox::from_id_salt("palette_nid")
+                    .selected_text(cur_label)
+                    .width(inst_cb_w)
+                    .show_ui(ui, |ui| {
+                        for nid in 1u8..=34u8 {
+                            if nid == ID_EMPTY || nid == ID_BLANK {
+                                continue;
+                            }
+                            ui.selectable_value(
+                                &mut self.active_note_id,
+                                nid,
+                                format_note_label(nid),
+                            );
+                        }
+                    });
+
+                ui.label("Vol%:");
+                ui.add(egui::DragValue::new(&mut self.draw_vol_pct).range(1..=100));
+                if !is_compact && ui.button("Apply Vol").clicked() {
+                    let targets = self.active_selection_indices();
+                    if !targets.is_empty() {
+                        self.push_undo();
+                        let v = self.draw_vol_pct.clamp(1, 100);
+                        for i in targets {
+                            if let Some(ev) = self.project.events.get_mut(i) {
+                                ev.vol_pct = v;
+                            }
+                        }
+                        self.mark_project_mutated();
+                        self.sync_selected_inspector();
+                    }
+                }
+
+                if !is_compact {
+                    ui.separator();
+                    ui.label("Len:");
+                    ui.add(egui::DragValue::new(&mut self.vp.draw_duration_ticks).range(1..=99999));
+                }
+                let prev_dp = self.draw_dur_preset.clone();
+                let dur_cb_w = if is_narrow { 96.0 } else { 120.0 };
+                egui::ComboBox::from_id_salt("dur_preset_cb")
+                    .selected_text(&self.draw_dur_preset)
+                    .width(dur_cb_w)
+                    .show_ui(ui, |ui| {
+                        for opt in [
+                            "1/64 (Staccato)",
+                            "1/32 (Short)",
+                            "1/16 (1 Col)",
+                            "1/8 (Half Beat)",
+                            "1/4 (1 Beat)",
+                            "1/2 (Half Bar)",
+                            "1 Bar (16 Cols)",
+                            "2 Bars (32 Cols)",
+                        ] {
+                            ui.selectable_value(&mut self.draw_dur_preset, opt.to_string(), opt);
+                        }
+                    });
+                if prev_dp != self.draw_dur_preset {
+                    self.sync_draw_duration_preset();
+                }
+                if !is_compact && ui.button("Apply Len").clicked() {
+                    let targets = self.active_selection_indices();
+                    if !targets.is_empty() {
+                        self.push_undo();
+                        let d = self.vp.draw_duration_ticks.max(1);
+                        for i in targets {
+                            if let Some(ev) = self.project.events.get_mut(i) {
+                                ev.duration_ticks = d;
+                            }
+                        }
+                        self.mark_project_mutated();
+                        self.sync_selected_inspector();
+                    }
+                }
+
+                if !is_compact || self.vp.page_mode_100 {
+                    ui.separator();
+                    ui.checkbox(&mut self.vp.page_mode_100, if is_narrow { "100-Step" } else { "100-Step Pages" });
+                    if ui.button("<<").clicked() {
+                        self.action_switch_page(-1);
+                    }
+                    let (p0, p1) = self.vp.page_col_bounds();
+                    let step_col = if ui.visuals().dark_mode { hex("#00ff00") } else { hex("#006622") };
+                    ui.colored_label(step_col, format!("{}..{}", p0 + 1, p1));
+                    if ui.button(">>").clicked() {
+                        self.action_switch_page(1);
+                    }
+                    if !is_compact && ui.button("Fit 100").clicked() {
+                        self.vp.square_grid = false;
+                        self.vp.fit_100_page_width(ui.available_width());
+                        self.render_cache = None;
+                    }
+                }
+
+                if !is_compact {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cursor_txt = match (self.vp.hover_row, self.vp.hover_col) {
+                            (Some(r), Some(c)) => {
+                                let note_l = GT_ROW_NOTE_LETTERS.get(r as usize).copied().unwrap_or("?");
+                                let drum_l = if r >= 7 {
+                                    DRUM_NAMES[(r - 7) as usize]
+                                } else {
+                                    "-"
+                                };
+                                format!("Cursor: Step {} | Row {r} ({note_l}/{drum_l})", c + 1)
+                            }
+                            _ => "Cursor: ---".to_string(),
+                        };
+                        let cursor_col = if ui.visuals().dark_mode { hex("#00ffff") } else { hex("#000080") };
+                        ui.colored_label(cursor_col, cursor_txt);
+                        ui.separator();
+                        let st = self.active_step_ticks();
+                        let s0 = (self.range_start_tick / st) + 1;
+                        let s1 = self.range_end_tick.div_ceil(st).max(s0);
+                        let range_col = if ui.visuals().dark_mode { hex("#ffcc00") } else { hex("#7a4a00") };
+                        ui.colored_label(
+                            range_col,
+                            format!(
+                                "Range: [{}..{}]t (Steps {}..{})",
+                                self.range_start_tick, self.range_end_tick, s0, s1
+                            ),
+                        );
+                    });
+                }
+            });
+
+            // Edit Action Bar + Song Length Bar (always visible on desktop, collapsible drawer on mobile)
+            if !is_compact || self.mobile_edit_bar_open {
+                let show_edit_and_len = |app: &mut Self, ui: &mut egui::Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Edit:").strong());
+                        if ui.button("Delete [Del]").clicked() {
+                            app.action_smart_delete();
+                        }
+                        if ui.button("Clear Range").clicked() {
+                            app.action_delete_range();
+                        }
+                        if ui.button("Delete & Close Gap").clicked() {
+                            app.action_ripple_delete_range();
+                        }
+                        if ui.button("+Insert Space").clicked() {
+                            app.action_insert_silence_range();
+                        }
+                        ui.separator();
+                        if ui.button("Cut").clicked() {
+                            app.action_cut();
+                        }
+                        if ui.button("Copy").clicked() {
+                            app.action_copy();
+                        }
+                        if ui.button("Paste").clicked() {
+                            app.action_paste();
+                        }
+                        if ui.button("Dup [Ctrl+D]").clicked() {
+                            app.action_duplicate();
+                        }
+                        ui.separator();
+                        if ui.button("Select All").clicked() {
+                            app.action_select_all();
+                        }
+                        if ui.button("Clear All").clicked() {
+                            app.action_clear_all_notes();
+                        }
+                        ui.separator();
+                        if ui.button("< Step").clicked() {
+                            app.action_nudge_horizontal(-1, false);
+                        }
+                        if ui.button("Step >").clicked() {
+                            app.action_nudge_horizontal(1, false);
+                        }
+                        if ui.button("Row Up").clicked() {
+                            app.action_nudge_vertical(-1);
+                        }
+                        if ui.button("Row Dn").clicked() {
+                            app.action_nudge_vertical(1);
+                        }
+                        ui.separator();
+                        if ui.button("-Shorter").clicked() {
+                            app.action_adjust_duration(-1, false);
+                        }
+                        if ui.button("+Longer").clicked() {
+                            app.action_adjust_duration(1, false);
+                        }
+                        if ui.button("Slice to Grid").clicked() {
+                            app.action_slice_long_notes_to_steps();
+                        }
+                        ui.separator();
+                        if ui.button("+Octave").clicked() {
+                            app.action_stack_chord("octave");
+                        }
+                        if ui.button("+5th").clicked() {
+                            app.action_stack_chord("fifth");
+                        }
+                        if ui.button("+Chord").clicked() {
+                            app.action_stack_chord("triad");
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Song Length:").strong());
+                        ui.add(egui::DragValue::new(&mut app.ui_total_cols).range(1..=10000));
+                        if ui.button("Apply").clicked() {
+                            app.action_set_total_columns(app.ui_total_cols);
+                        }
+                        ui.separator();
+                        if ui.button("+1 Step").clicked() {
+                            app.action_append_columns(1);
+                        }
+                        if ui.button("+1 Beat (4)").clicked() {
+                            app.action_append_columns(4);
+                        }
+                        if ui.button("+1 Bar (16)").clicked() {
+                            app.action_append_columns(16);
+                        }
+                        if ui.button("+1 World (100)").clicked() {
+                            app.action_append_columns(100);
+                        }
+                        ui.separator();
+                        if ui.button("+Insert Step").clicked() {
+                            app.action_insert_col_at_cursor();
+                        }
+                        if ui.button("-Remove Step").clicked() {
+                            app.action_remove_col_at_cursor();
+                        }
+                        if ui.button("Trim Empty End").clicked() {
+                            app.action_trim_empty_end();
+                        }
+                        if ui.button("Apply Vol Sel").clicked() {
+                            let targets = app.active_selection_indices();
+                            if !targets.is_empty() {
+                                app.push_undo();
+                                let v = app.draw_vol_pct.clamp(1, 100);
+                                for i in targets {
+                                    if let Some(ev) = app.project.events.get_mut(i) {
+                                        ev.vol_pct = v;
+                                    }
+                                }
+                                app.mark_project_mutated();
+                                app.sync_selected_inspector();
+                            }
+                        }
+
+                        let cols = app.total_project_cols();
+                        let len_col = if ui.visuals().dark_mode { hex("#00ff00") } else { hex("#006622") };
+                        let len_txt = format!("LEN: {} Cols ({:.2} Worlds)", cols, cols as f64 / 100.0);
+                        if is_compact {
+                            ui.colored_label(len_col, len_txt);
+                        } else {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.colored_label(len_col, len_txt);
+                            });
+                        }
+                    });
+                };
+
+                if is_compact {
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() * 0.35).clamp(80.0, 160.0))
+                        .show(ui, |ui| show_edit_and_len(self, ui));
+                } else {
+                    show_edit_and_len(self, ui);
+                }
+            }
+
+            ui.separator();
+
+            // Sequencer WGPU Viewport + Horizontal Scrollbar
+            let scrollbar_h = if is_compact { 26.0 } else { 22.0 };
+            let min_vp_h = if is_compact { 120.0 } else { 200.0 };
+            let avail_w = ui.available_width().max(200.0);
+            let avail_h = (ui.available_height() - scrollbar_h - 4.0).max(min_vp_h);
+
+            let (vp_rect, vp_response) =
+                ui.allocate_exact_size(Vec2::new(avail_w, avail_h), Sense::click_and_drag());
+            self.last_viewport_width = vp_rect.width();
+            self.last_viewport_height = vp_rect.height();
+            self.vp.clamp_scroll_y(vp_rect.height());
+
+            self.handle_viewport_input(vp_rect, &vp_response, ui);
+
+            let render_data = self.build_render_data();
+            let shape = SequencerWgpuCallback::paint_shape(
+                vp_rect,
+                target_format,
+                self.vp.clone(),
+                render_data,
+            );
+            ui.painter().add(shape);
+
+            // Horizontal Scroll Scrub Bar
+            let st = self.active_step_ticks().max(1);
+            let max_units = match self.vp.view_mode {
+                SequencerViewMode::Gmsu => {
+                    (self.total_project_cols().saturating_add(16)) as f32 * st as f32
+                }
+                SequencerViewMode::Gmsf => (self.total_project_cols().saturating_add(16)) as f32,
+            };
+            ui.horizontal(|ui| {
+                ui.label("Scroll:");
+                let step_speed = match self.vp.view_mode {
+                    SequencerViewMode::Gmsu => st as f32,
+                    SequencerViewMode::Gmsf => 1.0,
+                };
+                ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(80.0);
+                ui.add(
+                    egui::Slider::new(&mut self.vp.scroll_x_units, 0.0..=max_units)
+                        .step_by(step_speed as f64)
+                        .show_value(false),
+                );
+            });
+        });
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(bytes) = file.bytes {
+                let name = if file.name.is_empty() {
+                    "dropped_file".to_string()
+                } else {
+                    file.name
+                };
+                self.handle_opened_bytes(name, bytes.to_vec(), ctx);
+            }
+        }
+    }
+}
+
+impl eframe::App for GmsWebStudioApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        if self.last_frame_time > 0.0 && now > self.last_frame_time {
+            let dt = (now - self.last_frame_time).clamp(0.0001, 0.5);
+            self.telemetry_frame_ms = (dt * 1000.0) as f32;
+            self.telemetry_fps = (1.0 / dt) as f32;
+        }
+        self.last_frame_time = now;
+
+        if self.last_theme_applied != Some(self.vp.theme) {
+            apply_theme(ctx, self.vp.theme);
+            self.last_theme_applied = Some(self.vp.theme);
+        }
+
+        self.process_inbox(ctx);
+        self.handle_dropped_files(ctx);
+        self.update_playhead(ctx);
+        self.handle_keyboard_shortcuts(ctx);
+
+        // Periodic IndexedDB autosave (~2s debounce)
+        if self.autosave_pending && (now - self.last_autosave_check_sec) >= 2.0 {
+            self.autosave_pending = false;
+            self.last_autosave_check_sec = now;
+            let bytes = serialize_gmsu_bytes(&self.project);
+            let fname = self.current_path.clone();
+            #[cfg(target_arch = "wasm32")]
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = save_autosave(&fname, &bytes).await;
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = (save_autosave, fname, bytes);
+        }
+
+        self.show_menu_bar(ctx);
+        self.show_toolbar(ctx);
+        self.show_status_bar(ctx);
+        self.show_right_notebook(ctx);
+        self.show_central_sequencer(ctx, frame);
+
+        // Modals
+        if let Some(ref mut imp_state) = self.midi_import {
+            if let Some((fname, imported_proj)) =
+                show_midi_import_dialog(ctx, imp_state, &self.api, &self.audio)
+            {
+                self.stop_playback();
+                self.push_undo();
+                self.project = imported_proj;
+                self.current_path = replace_ext(&fname, "gmsu");
+                self.selected_idx = None;
+                self.multi_indices.clear();
+                self.mark_project_mutated();
+                self.sync_ui_from_project();
+                self.status_text = format!(
+                    "Imported {} ({} events @ {} BPM).",
+                    fname,
+                    self.project.events.len(),
+                    self.project.bpm
+                );
+            }
+        }
+        if self.midi_import.as_ref().is_some_and(|m| !m.open) {
+            self.midi_import = None;
+        }
+
+        let sample_status_text = self.audio.borrow().status.badge_text();
+        let actions = show_dialogs(
+            ctx,
+            &mut self.dialogs,
+            &self.project,
+            &self.current_path,
+            self.world_limit,
+            &sample_status_text,
+            &self.adapter_name,
+            &self.imported_settings_slot,
+        );
+        for act in actions {
+            match act {
+                DialogAction::ApplySettings(s) | DialogAction::ImportSettingsJson(s) => {
+                    self.apply_settings(s, ctx);
+                }
+                DialogAction::ApplySettingsAndReload(s) => {
+                    self.apply_settings(s, ctx);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        if let Some(win) = web_sys::window() {
+                            let _ = win.location().reload();
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.status_text =
+                            "GPU preference saved. Restart the application to switch adapters."
+                                .to_string();
+                    }
+                }
+                DialogAction::CreateNewSong { cols, bpm, ppqn } => {
+                    self.stop_playback();
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                    let st = (ppqn as u32 / 4).max(1);
+                    let mut proj = GMSUProject::new(ppqn, bpm as f64);
+                    proj.duration_ticks = cols.saturating_mul(st);
+                    proj.fold_octave = self.ui_fold_oct;
+                    proj.legacy_drums = self.ui_legacy_drums;
+                    proj.vel_tolerance = self.ui_vel_tol;
+                    proj.metadata = format!("Created in GMSU Web Studio ({cols} cols @ {bpm} BPM)");
+                    self.project = proj;
+                    self.current_path = "untitled.gmsu".to_string();
+                    self.selected_idx = None;
+                    self.multi_indices.clear();
+                    self.range_start_tick = 0;
+                    self.range_end_tick = cols.saturating_mul(st).min(st.saturating_mul(16));
+                    self.vp.current_page = 0;
+                    self.vp.scroll_x_units = 0.0;
+                    self.is_dirty = false;
+                    self.gmsf_dirty = true;
+                    self.render_cache = None;
+                    self.sync_ui_from_project();
+                    self.autosave_pending = true;
+                    self.status_text = format!("New blank song ({cols} cols @ {bpm} BPM).");
+                }
+                DialogAction::SaveApiBaseUrl(url) => match ApiClient::try_new(url) {
+                    Ok(client) => {
+                        self.api = client;
+                        save_api_base_url(&self.api.base_url);
+                        self.status_text = "Server connection URL updated.".to_string();
+                    }
+                    Err(e) => {
+                        self.status_text = format!("Invalid server URL: {e}");
+                    }
+                },
+                DialogAction::TriggerLoadSampleZip => {
+                    self.trigger_open_sample_zip_dialog(ctx);
+                }
+                DialogAction::OpenLegalModal => {
+                    self.legal.open_tab(LegalTab::Notice);
+                }
+            }
+        }
+
+        show_legal_modal(ctx, &mut self.legal);
+    }
+}
+
+fn build_gmsf_grid_from_project(
+    project: &GMSUProject,
+    step_ticks: u32,
+    cols_u32: u32,
+) -> Result<GMSFProject, String> {
+    let st = step_ticks.max(1);
+    let cols = cols_u32 as usize;
+    if cols > MAX_GMSF_CACHE_COLS {
+        return Err(format!(
+            "Project has {cols} step columns, exceeding maximum {MAX_GMSF_CACHE_COLS} columns for 14-row GMSF grid"
+        ));
+    }
+    let mut grid = vec![vec![Cell::Note(0); cols]; STAFF_ROWS];
+
+    for ev in &project.events {
+        let c = ((ev.tick as f64 / st as f64).round() as usize).min(cols.saturating_sub(1));
+        let r = (ev.row_y as usize).min(STAFF_ROWS - 1);
+        if ev.cell_type == 2 || ev.note_id == ID_REPEAT_START || ev.note_id == ID_REPEAT_END {
+            grid[r][c] = Cell::Note(ev.note_id);
+        } else if ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR {
+            grid[r][c] = Cell::AudioGear(AudioGearCell::new(
+                project.audio_gear_id,
+                &ev.gear_data,
+                ev.vol_pct as i32,
+            ));
+        } else if is_musical_note_id(ev.note_id) {
+            if let Cell::Note(0) = grid[r][c] {
+                if ev.vol_pct < 100 || project.force_gear_keys.contains(&ev.key) {
+                    let mut gd = [0u8; 10];
+                    gd[0] = ev.note_id;
+                    gd[1] = r as u8;
+                    grid[r][c] = Cell::AudioGear(AudioGearCell::new(
+                        project.audio_gear_id,
+                        &gd,
+                        ev.vol_pct as i32,
+                    ));
+                } else {
+                    grid[r][c] = Cell::Note(ev.note_id);
+                }
+            } else {
+                let mut existing_gd = match grid[r][c] {
+                    Cell::AudioGear(g) => g.gear_data,
+                    Cell::Note(prev_id) => {
+                        let mut gd = [0u8; 10];
+                        gd[0] = prev_id;
+                        gd[1] = r as u8;
+                        gd
+                    }
+                };
+                for slot in 0..MAX_GEAR_SLOTS {
+                    if existing_gd[slot * 2] == 0 {
+                        existing_gd[slot * 2] = ev.note_id;
+                        existing_gd[slot * 2 + 1] = r as u8;
+                        break;
+                    }
+                }
+                grid[r][c] = Cell::AudioGear(AudioGearCell::new(
+                    project.audio_gear_id,
+                    &existing_gd,
+                    ev.vol_pct as i32,
+                ));
+            }
+        }
+    }
+
+    Ok(GMSFProject {
+        ver: 1,
+        magic: 0x0500,
+        audio_gear_id: project.audio_gear_id,
+        bpm: project.bpm,
+        columns: cols,
+        rows: STAFF_ROWS,
+        grid,
+        metadata: project.metadata.clone(),
+    })
+}
+
+fn format_note_label(nid: u8) -> String {
+    if let Some(info) = get_note_info(nid) {
+        match (info.letter, info.accidental) {
+            (Some(l), Some(a)) => format!("[{nid:02}] {} ({l}{a})", info.name),
+            (Some(l), None) => format!("[{nid:02}] {} ({l})", info.name),
+            _ => format!("[{nid:02}] {}", info.name),
+        }
+    } else {
+        format!("[{nid:02}] Note {nid}")
+    }
+}
+
+fn replace_ext(path: &str, new_ext: &str) -> String {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("untitled");
+    let stem = base
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(base);
+    format!("{stem}.{new_ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gmsf_cache_rejects_oversized_column_count_without_oom() {
+        let mut proj = GMSUProject::new(4, 120.0);
+        proj.duration_ticks = u32::MAX;
+        let err = build_gmsf_grid_from_project(&proj, 1, u32::MAX).unwrap_err();
+        assert!(err.contains("exceeding maximum"));
+
+        let ok = build_gmsf_grid_from_project(&proj, 1, 16).unwrap();
+        assert_eq!(ok.columns, 16);
+        assert_eq!(ok.grid.len(), STAFF_ROWS);
+    }
+}

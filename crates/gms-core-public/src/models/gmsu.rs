@@ -1,0 +1,446 @@
+//! Unquantized `GMSUEvent` and `GMSUProject` container models.
+//! Exact port of `gms_studio/models/gmsu.py`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::models::cells::is_musical_note_id;
+use crate::registry::{
+    choose_pitch_candidate, default_base_midi_for_key, default_base_midi_map,
+    instrument_pitch_lookup, note_id_to_instrument_key, PitchCandidate, DEFAULT_BASE_MIDI,
+    DRUM_MIDI_NOTES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_REGISTRY, ID_AUDIO_GEAR,
+    ID_REPEAT_END, ID_REPEAT_START, NATURAL_PITCHES, STAFF_ROWS,
+};
+
+/// Represents an unquantized Growtopia musical event in tick-space.
+/// `cell_type`: `0` = Note, `1` = Unquantized AudioGear bundle, `2` = Repeat Marker (`12` or `13`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GMSUEvent {
+    pub tick: u32,
+    pub duration_ticks: u32,
+    pub cell_type: u8,
+    pub note_id: u8,
+    pub row_y: u8,
+    pub vol_pct: u8,
+    pub raw_midi: u8,
+    pub raw_eff_vel: u8,
+    pub key: String,
+    pub gear_data: [u8; 10],
+    #[serde(default)]
+    pub source_track_idx: u32,
+    #[serde(default)]
+    pub force_gear: bool,
+}
+
+impl GMSUEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tick: i64,
+        duration_ticks: i64,
+        cell_type: i32,
+        note_id: i32,
+        row_y: i32,
+        vol_pct: i32,
+        raw_midi: i32,
+        raw_eff_vel: i32,
+        key: Option<&str>,
+        gear_data: Option<&[u8]>,
+    ) -> Self {
+        let mut gd = [0u8; 10];
+        if let Some(src) = gear_data {
+            let n = src.len().min(10);
+            gd[..n].copy_from_slice(&src[..n]);
+        }
+        Self {
+            tick: tick.clamp(0, u32::MAX as i64) as u32,
+            duration_ticks: duration_ticks.clamp(1, u32::MAX as i64) as u32,
+            cell_type: cell_type.clamp(0, 2) as u8,
+            note_id: note_id.clamp(0, 255) as u8,
+            row_y: row_y.clamp(0, (STAFF_ROWS - 1) as i32) as u8,
+            vol_pct: vol_pct.clamp(1, 100) as u8,
+            raw_midi: raw_midi.clamp(0, 127) as u8,
+            raw_eff_vel: raw_eff_vel.clamp(1, 127) as u8,
+            key: key.unwrap_or("other").to_string(),
+            gear_data: gd,
+            source_track_idx: 0,
+            force_gear: false,
+        }
+    }
+}
+
+/// Piecewise-linear tempo segment `(start_tick, start_sec, us_per_qn)`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct TempoSegment {
+    pub start_tick: u32,
+    pub start_sec: f64,
+    pub us_per_qn: u32,
+}
+
+/// Unquantized Growtopia Music container (`.GMSU`).
+/// Preserves exact MIDI PPQN, tempo map, and tick timings while binding every event
+/// to Growtopia's 14-row staff and 34 Note IDs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GMSUProject {
+    pub ver: u8,
+    pub ppqn: u16,
+    pub bpm: u16,
+    pub audio_gear_id: u8,
+    pub rows: u8,
+    pub fold_octave: bool,
+    pub legacy_drums: bool,
+    pub vel_tolerance: u8,
+    pub duration_ticks: u32,
+    pub tempo_map: Vec<(u32, u32)>,
+    pub base_midi_by_key: BTreeMap<String, i32>,
+    pub force_gear_keys: BTreeSet<String>,
+    pub events: Vec<GMSUEvent>,
+    pub metadata: String,
+    pub mapping_stats: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_quantize_params: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl Default for GMSUProject {
+    fn default() -> Self {
+        Self::new(480, 120.0)
+    }
+}
+
+impl GMSUProject {
+    pub fn new(ppqn: u16, bpm: f64) -> Self {
+        let ppqn_clamped = ppqn.max(1);
+        let bpm_clamped = (bpm.round_ties_even() as i64).clamp(1, 1000) as u16;
+        let us_per_qn = (60_000_000.0 / bpm_clamped as f64).round_ties_even().max(1.0) as u32;
+        Self {
+            ver: 1,
+            ppqn: ppqn_clamped,
+            bpm: bpm_clamped,
+            audio_gear_id: ID_AUDIO_GEAR,
+            rows: STAFF_ROWS as u8,
+            fold_octave: false,
+            legacy_drums: false,
+            vel_tolerance: 5,
+            duration_ticks: 0,
+            tempo_map: vec![(0, us_per_qn)],
+            base_midi_by_key: default_base_midi_map(),
+            force_gear_keys: BTreeSet::new(),
+            events: Vec::new(),
+            metadata: String::new(),
+            mapping_stats: BTreeMap::new(),
+            import_quantize_params: None,
+        }
+    }
+
+    /// Returns sorted piecewise-linear tempo segments, coalescing duplicate ticks (last wins).
+    pub fn build_tempo_segments(&self) -> Vec<TempoSegment> {
+        let default_us = (60_000_000.0 / self.bpm.max(1) as f64)
+            .round_ties_even()
+            .max(1.0) as u32;
+
+        if self.tempo_map.is_empty() {
+            return vec![TempoSegment {
+                start_tick: 0,
+                start_sec: 0.0,
+                us_per_qn: default_us,
+            }];
+        }
+
+        let mut entries: Vec<(u32, u32)> = self
+            .tempo_map
+            .iter()
+            .map(|&(t_tick, us_qn)| (t_tick, if us_qn > 0 { us_qn } else { default_us }))
+            .collect();
+
+        // Stable sort by tick so the last event at a given tick remains last.
+        entries.sort_by_key(|&(t_tick, _)| t_tick);
+
+        let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+        for (t_tick, us_qn) in entries {
+            if let Some(last) = coalesced.last_mut() {
+                if last.0 == t_tick {
+                    last.1 = us_qn;
+                    continue;
+                }
+            }
+            coalesced.push((t_tick, us_qn));
+        }
+
+        let mut segments = Vec::with_capacity(coalesced.len() + 1);
+        let mut cur_tick = 0u32;
+        let mut cur_sec = 0.0f64;
+        let mut cur_us = default_us;
+        let ppqn_f = self.ppqn.max(1) as f64;
+
+        let mut idx = 0usize;
+        if coalesced[0].0 == 0 {
+            cur_us = coalesced[0].1;
+            idx = 1;
+        }
+
+        segments.push(TempoSegment {
+            start_tick: cur_tick,
+            start_sec: cur_sec,
+            us_per_qn: cur_us,
+        });
+
+        for &(t_tick, us_qn) in &coalesced[idx..] {
+            if t_tick > cur_tick {
+                cur_sec += ((t_tick - cur_tick) as f64 / ppqn_f) * (cur_us as f64 / 1_000_000.0);
+                cur_tick = t_tick;
+            }
+            cur_us = us_qn;
+            segments.push(TempoSegment {
+                start_tick: cur_tick,
+                start_sec: cur_sec,
+                us_per_qn: cur_us,
+            });
+        }
+
+        segments
+    }
+
+    /// Converts an unrolled or timeline tick position to seconds using `tempo_map`.
+    pub fn tick_to_seconds(&self, tick: f64) -> f64 {
+        let t_val = tick.max(0.0);
+        if self.bpm == 0 || self.ppqn == 0 || t_val <= 0.0 {
+            return 0.0;
+        }
+        let segments = self.build_tempo_segments();
+        let idx = segments
+            .partition_point(|s| (s.start_tick as f64) <= t_val)
+            .saturating_sub(1);
+        let seg = segments[idx];
+        seg.start_sec
+            + ((t_val - seg.start_tick as f64) / self.ppqn as f64)
+                * (seg.us_per_qn as f64 / 1_000_000.0)
+    }
+
+    /// Converts elapsed playback seconds back to timeline ticks using `tempo_map`.
+    pub fn seconds_to_tick(&self, seconds: f64) -> f64 {
+        let sec_val = seconds.max(0.0);
+        if self.bpm == 0 || self.ppqn == 0 || sec_val <= 0.0 {
+            return 0.0;
+        }
+        let segments = self.build_tempo_segments();
+        let idx = segments
+            .partition_point(|s| s.start_sec <= sec_val)
+            .saturating_sub(1);
+        let seg = segments[idx];
+        seg.start_tick as f64
+            + ((sec_val - seg.start_sec) * 1_000_000.0 / seg.us_per_qn as f64)
+                * (self.ppqn as f64)
+    }
+
+    /// Returns total project duration in seconds.
+    pub fn duration_seconds(&self) -> f64 {
+        if self.bpm == 0 || self.ppqn == 0 {
+            return 0.0;
+        }
+        let max_ev_t = self
+            .events
+            .iter()
+            .map(|e| e.tick as u64 + e.duration_ticks as u64)
+            .max()
+            .unwrap_or(0);
+        let max_t = (self.duration_ticks as u64).max(max_ev_t);
+        if max_t == 0 {
+            return 0.0;
+        }
+        self.tick_to_seconds(max_t as f64)
+    }
+
+    /// Computes the lossless MIDI note number for a `(note_id, row_y)` cell using project settings.
+    pub fn compute_raw_midi_for_cell(&self, note_id: u8, row_y: usize) -> u8 {
+        let max_row = (self.rows as usize).min(STAFF_ROWS).saturating_sub(1);
+        let r = row_y.min(max_row);
+        let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
+        if ikey == "drum" || note_id == 7 {
+            let drum_rows = if self.legacy_drums {
+                &DRUM_ROWS_LEGACY_BUGGY
+            } else {
+                &DRUM_ROWS_FIXED
+            };
+            let d_idx = drum_rows
+                .iter()
+                .position(|&dr| dr == r)
+                .unwrap_or(r % DRUM_MIDI_NOTES.len());
+            return DRUM_MIDI_NOTES[d_idx];
+        }
+        let pitches = GT_REGISTRY
+            .notes
+            .get(note_id as usize)
+            .and_then(|n| n.pitches)
+            .unwrap_or(NATURAL_PITCHES);
+        let semi = pitches.get(r).copied().unwrap_or(0) as i32;
+        let lookup_key = if ikey == "other" { "piano" } else { ikey };
+        let base_m = self
+            .base_midi_by_key
+            .get(ikey)
+            .or_else(|| self.base_midi_by_key.get(lookup_key))
+            .copied()
+            .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
+        base_m.saturating_add(semi).clamp(0, 127) as u8
+    }
+
+    /// Re-evaluates `(note_id, row_y, vol_pct)` for all plain note events from their
+    /// lossless `(raw_midi, raw_eff_vel, key)` attributes using current GMSU settings.
+    /// Returns the number of events dropped due to being out of pitch range.
+    pub fn remap_all_pitches(&mut self, base_midi_mode: &str) -> usize {
+        self.remap_all_pitches_with(
+            base_midi_mode,
+            |raw_midi| raw_midi,
+            |_key, _midis, _pmap, default_base| default_base,
+        )
+    }
+
+    /// Re-evaluates `(note_id, row_y, vol_pct)` for all plain note events using caller-supplied
+    /// drum-remapping and auto-BaseMIDI solver callbacks (provided by an optional remote backend).
+    pub fn remap_all_pitches_with<FDrum, FSolver>(
+        &mut self,
+        base_midi_mode: &str,
+        mut drum_mapper: FDrum,
+        mut auto_solver: FSolver,
+    ) -> usize
+    where
+        FDrum: FnMut(u8) -> u8,
+        FSolver: FnMut(&str, &[i32], &BTreeMap<i32, Vec<PitchCandidate>>, i32) -> i32,
+    {
+        let lookup = instrument_pitch_lookup();
+
+        if base_midi_mode == "auto" {
+            let mut by_key: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+            for ev in &self.events {
+                if ev.cell_type == 0 && ev.key != "drum" && is_musical_note_id(ev.note_id) {
+                    by_key
+                        .entry(ev.key.clone())
+                        .or_default()
+                        .push(ev.raw_midi as i32);
+                }
+            }
+            for (&k, pmap) in lookup {
+                if k == "drum" {
+                    continue;
+                }
+                if let Some(evs_for_k) = by_key.get(k) {
+                    let inst_default = default_base_midi_for_key(k);
+                    self.base_midi_by_key.insert(
+                        k.to_string(),
+                        auto_solver(k, evs_for_k, pmap, inst_default),
+                    );
+                }
+            }
+            if let Some(other_evs) = by_key.get("other") {
+                if let Some(piano_pmap) = lookup.get("piano") {
+                    let def = default_base_midi_for_key("other");
+                    self.base_midi_by_key.insert(
+                        "other".to_string(),
+                        auto_solver("other", other_evs, piano_pmap, def),
+                    );
+                }
+            } else if !self.base_midi_by_key.contains_key("other") {
+                let p_base = self
+                    .base_midi_by_key
+                    .get("piano")
+                    .copied()
+                    .unwrap_or(DEFAULT_BASE_MIDI);
+                self.base_midi_by_key.insert("other".to_string(), p_base);
+            }
+        } else if base_midi_mode == "default" {
+            self.base_midi_by_key = default_base_midi_map();
+        }
+
+        let mut pmap_bounds: BTreeMap<&'static str, (i32, i32)> = BTreeMap::new();
+        for (&k, pm) in lookup {
+            if let (Some(&min_s), Some(&max_s)) = (pm.keys().next(), pm.keys().next_back()) {
+                pmap_bounds.insert(k, (min_s, max_s));
+            }
+        }
+
+        let mut kept = Vec::with_capacity(self.events.len());
+        let mut dropped_range = 0usize;
+        let old_events = std::mem::take(&mut self.events);
+
+        for mut ev in old_events {
+            if ev.cell_type == 1
+                || ev.cell_type == 2
+                || ev.note_id == ID_REPEAT_START
+                || ev.note_id == ID_REPEAT_END
+            {
+                kept.push(ev);
+                continue;
+            }
+
+            let mut vol_pct = ((ev.raw_eff_vel as f64 * 100.0) / 127.0)
+                .round_ties_even()
+                .clamp(1.0, 100.0) as u8;
+            if vol_pct >= 100u8.saturating_sub(self.vel_tolerance) {
+                vol_pct = 100;
+            }
+            ev.vol_pct = vol_pct;
+
+            if ev.key == "drum" {
+                let target_drum = drum_mapper(ev.raw_midi);
+                let Some(d_idx) = DRUM_MIDI_NOTES.iter().position(|&d| d == target_drum) else {
+                    dropped_range += 1;
+                    continue;
+                };
+                ev.note_id = 7;
+                ev.row_y = if self.legacy_drums {
+                    DRUM_ROWS_LEGACY_BUGGY[d_idx] as u8
+                } else {
+                    DRUM_ROWS_FIXED[d_idx] as u8
+                };
+                kept.push(ev);
+            } else {
+                let lookup_key = if ev.key == "other" {
+                    "piano"
+                } else {
+                    ev.key.as_str()
+                };
+                let pmap = lookup
+                    .get(lookup_key)
+                    .or_else(|| lookup.get("piano"))
+                    .expect("piano pitch map always present");
+                let base_m = self
+                    .base_midi_by_key
+                    .get(&ev.key)
+                    .or_else(|| self.base_midi_by_key.get(lookup_key))
+                    .copied()
+                    .unwrap_or(DEFAULT_BASE_MIDI);
+
+                let mut rel = (ev.raw_midi as i32).saturating_sub(base_m);
+                if self.fold_octave && !pmap.contains_key(&rel) {
+                    if let Some(&(min_s, max_s)) = pmap_bounds
+                        .get(lookup_key)
+                        .or_else(|| pmap_bounds.get("piano"))
+                    {
+                        if rel < min_s {
+                            let steps = (min_s as i64 - rel as i64 + 11) / 12;
+                            rel = (rel as i64 + steps * 12) as i32;
+                        }
+                        if rel > max_s {
+                            let steps = (rel as i64 - max_s as i64 + 11) / 12;
+                            rel = (rel as i64 - steps * 12) as i32;
+                        }
+                    }
+                }
+
+                let Some(cands) = pmap.get(&rel) else {
+                    dropped_range += 1;
+                    continue;
+                };
+                if let Some(chosen) = choose_pitch_candidate(cands, ev.raw_midi as i32) {
+                    ev.note_id = chosen.note_id;
+                    ev.row_y = chosen.row_y as u8;
+                    kept.push(ev);
+                } else {
+                    dropped_range += 1;
+                }
+            }
+        }
+
+        self.events = kept;
+        dropped_range
+    }
+}

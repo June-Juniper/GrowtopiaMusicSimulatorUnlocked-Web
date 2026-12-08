@@ -1,0 +1,211 @@
+//! GMSU Unlocked Studio — 100%-Rust WASM SPA (`eframe`/`egui` + `egui-wgpu` + Web Audio).
+
+mod api;
+mod app;
+mod dialogs;
+mod legal;
+mod midi_import;
+mod storage;
+mod web_audio;
+
+use app::GmsWebStudioApp;
+
+fn parse_gpu_preference(pref: &str) -> (wgpu::Backends, wgpu::PowerPreference) {
+    let norm = pref.trim().to_ascii_lowercase();
+    let backends = if norm.starts_with("webgpu") {
+        wgpu::Backends::BROWSER_WEBGPU
+    } else if norm.starts_with("webgl") {
+        wgpu::Backends::GL
+    } else {
+        wgpu::Backends::all()
+    };
+
+    let power_preference = if norm.contains("high_performance") || norm.contains("high") {
+        wgpu::PowerPreference::HighPerformance
+    } else if norm.contains("low_power") || norm.contains("low") {
+        wgpu::PowerPreference::LowPower
+    } else {
+        wgpu::PowerPreference::None
+    };
+
+    (backends, power_preference)
+}
+
+fn build_wgpu_options(pref: &str) -> egui_wgpu::WgpuConfiguration {
+    let (backends, power_preference) = parse_gpu_preference(pref);
+    let mut create_new = egui_wgpu::WgpuSetupCreateNew::default();
+    create_new.instance_descriptor.backends = backends;
+    create_new.power_preference = power_preference;
+    // Clamp requested texture dimension to the adapter's actual limit so mobile WebGL2
+    // GPUs with MAX_TEXTURE_SIZE=4096 don't fail device creation.
+    create_new.device_descriptor = std::sync::Arc::new(|adapter| {
+        let adapter_limits = adapter.limits();
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        wgpu::DeviceDescriptor {
+            label: Some("gmsu wgpu device"),
+            required_features: wgpu::Features::default(),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(8192).max(2048),
+                ..base_limits
+            },
+            memory_hints: wgpu::MemoryHints::default(),
+        }
+    });
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(create_new),
+        ..Default::default()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_browser_shortcut_guards() {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast as _;
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+
+    // Prevent browser defaults on Tab, Space (when canvas focused), Ctrl+S/O/D/N/W
+    let doc_for_kd = window.document();
+    let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+        move |ev: web_sys::KeyboardEvent| {
+            let key = ev.key();
+            let ctrl = ev.ctrl_key() || ev.meta_key();
+            let lower = key.to_ascii_lowercase();
+
+            let is_ctrl_reserved =
+                ctrl && matches!(lower.as_str(), "s" | "o" | "d" | "n" | "w");
+            let is_tab = key == "Tab";
+            let is_space_on_canvas = key == " "
+                && doc_for_kd
+                    .as_ref()
+                    .and_then(|d| d.active_element())
+                    .map(|el| {
+                        let tag = el.tag_name();
+                        tag != "INPUT" && tag != "TEXTAREA"
+                    })
+                    .unwrap_or(true);
+
+            if is_tab || is_ctrl_reserved || is_space_on_canvas {
+                ev.prevent_default();
+            }
+        },
+    );
+    let _ = window
+        .add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref());
+    on_keydown.forget();
+
+    // Prevent browser page zoom on Ctrl+Wheel (requires passive: false)
+    let on_wheel = Closure::<dyn FnMut(web_sys::WheelEvent)>::new(|ev: web_sys::WheelEvent| {
+        if ev.ctrl_key() || ev.meta_key() {
+            ev.prevent_default();
+        }
+    });
+    let opts = web_sys::AddEventListenerOptions::new();
+    opts.set_passive(false);
+    let _ = window.add_event_listener_with_callback_and_add_event_listener_options(
+        "wheel",
+        on_wheel.as_ref().unchecked_ref(),
+        &opts,
+    );
+    on_wheel.forget();
+
+    // Reset any stray viewport scroll offset after orientation changes or virtual keyboard dismissal on mobile.
+    let win_for_reset = window.clone();
+    let on_reset_scroll = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+        win_for_reset.scroll_to_with_x_and_y(0.0, 0.0);
+    });
+    let _ = window.add_event_listener_with_callback(
+        "orientationchange",
+        on_reset_scroll.as_ref().unchecked_ref(),
+    );
+    let _ = window.add_event_listener_with_callback(
+        "focusout",
+        on_reset_scroll.as_ref().unchecked_ref(),
+    );
+    on_reset_scroll.forget();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast as _;
+
+    install_browser_shortcut_guards();
+
+    wasm_bindgen_futures::spawn_local(async {
+        let Some(window) = web_sys::window() else {
+            web_sys::console::error_1(&"No browser window".into());
+            return;
+        };
+        let Some(document) = window.document() else {
+            web_sys::console::error_1(&"No browser document".into());
+            return;
+        };
+        let Some(el) = document.get_element_by_id("gmsu_canvas") else {
+            web_sys::console::error_1(&"Canvas #gmsu_canvas not found".into());
+            return;
+        };
+        let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
+            web_sys::console::error_1(&"#gmsu_canvas is not an HtmlCanvasElement".into());
+            return;
+        };
+
+        let set_status = |doc: &web_sys::Document, msg: Option<&str>| {
+            if let Some(status_el) = doc.get_element_by_id("gmsu_status") {
+                match msg {
+                    Some(text) => status_el.set_text_content(Some(text)),
+                    None => status_el.remove(),
+                }
+            }
+        };
+
+        let settings = storage::load_settings();
+        let web_options = eframe::WebOptions {
+            wgpu_options: build_wgpu_options(&settings.gpu.preferred_gpu),
+            ..Default::default()
+        };
+        let runner = eframe::WebRunner::new();
+        match runner
+            .start(
+                canvas,
+                web_options,
+                Box::new(|cc| Ok(Box::new(GmsWebStudioApp::new(cc)))),
+            )
+            .await
+        {
+            Ok(()) => {
+                set_status(&document, None);
+            }
+            Err(err) => {
+                web_sys::console::error_2(&"eframe::WebRunner::start failed:".into(), &err);
+                let msg = format!(
+                    "Failed to start GMSU Studio renderer (WebGPU/WebGL2):\n{:?}\n\nCheck browser DevTools console for details.",
+                    err
+                );
+                set_status(&document, Some(&msg));
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> eframe::Result<()> {
+    let settings = storage::load_settings();
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1480.0, 920.0])
+            .with_title("GMSU Unlocked Studio — Compact 5.1"),
+        wgpu_options: build_wgpu_options(&settings.gpu.preferred_gpu),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "GMSU Unlocked Studio — Compact 5.1",
+        native_options,
+        Box::new(|cc| Ok(Box::new(GmsWebStudioApp::new(cc)))),
+    )
+}

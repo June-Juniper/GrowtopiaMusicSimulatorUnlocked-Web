@@ -1,0 +1,72 @@
+[package]
+name = "gms-web"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gms-core-public.workspace = true
+gms-audio.workspace = true
+gms-renderer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+sha2.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "persistence"] }
+egui = "0.31"
+egui-wgpu = "0.31"
+wgpu = { version = "24", features = ["webgpu", "webgl"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-net = "0.6"
+gloo-storage = "0.3"
+gloo-timers = { version = "0.3", features = ["futures"] }
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Location",
+    "Document",
+    "Element",
+    "EventTarget",
+    "AddEventListenerOptions",
+    "HtmlElement",
+    "HtmlCanvasElement",
+    "HtmlInputElement",
+    "HtmlAnchorElement",
+    "AudioContext",
+    "AudioContextOptions",
+    "AudioDestinationNode",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioNode",
+    "GainNode",
+    "AudioParam",
+    "AudioWorklet",
+    "AudioWorkletNode",
+    "MessagePort",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "File",
+    "FileList",
+    "Event",
+    "DragEvent",
+    "DataTransfer",
+    "KeyboardEvent",
+    "WheelEvent",
+    "IdbFactory",
+    "IdbOpenDbRequest",
+    "IdbDatabase",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbObjectStore",
+    "IdbRequest",
+    "DomStringList",
+    "console",
+] }

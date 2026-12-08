@@ -1,0 +1,1377 @@
+//! Photoshop-style Interactive MIDI Import Studio modal (`MidiImportDialog`),
+//! porting `gms_studio/ui/midi_import_dialog.py`.
+//!
+//! Features:
+//! - 5 built-in presets (`MIDI_IMPORT_PRESETS`)
+//! - Per-track enable/mute/solo/instrument/octave/semitone/volume/force_gear/base_midi controls
+//! - 350ms debounced `POST /api/import/stage` (via `gloo-timers` on WASM)
+//! - 3 `gms_renderer::import_canvases` diagnostic strips (`mini`, `pitch`, `heatmap`) + 14-row sheet preview
+//! - 4-bar slice auditioning (`gms_audio::render::render_gmsu_slice_pcm`)
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use gms_audio::render::SliceRenderOptions;
+use gms_core_public::codecs::gmsf_io::GMSFProject;
+use gms_core_public::codecs::unroll::resolve_project_step_ticks;
+use gms_core_public::models::cells::Cell;
+use gms_core_public::models::gmsu::GMSUProject;
+use gms_core_public::registry::{
+    GT_ROW_NOTE_LETTERS, ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, STAFF_ROWS,
+};
+use gms_renderer::import_canvases::{
+    show_collision_heatmap, show_mini_roll, show_pitch_matrix, HeatmapData, MiniRollData,
+    MiniRollLane, MiniRollNote, PitchMatrixData, IMPORT_COL_WIDTH, IMPORT_HEADER_WIDTH,
+};
+use gms_renderer::sequencer::{note_instrument_key, note_letter_and_accidental, DRUM_NAMES};
+use gms_renderer::theme::{hex, instrument_color};
+
+#[cfg(target_arch = "wasm32")]
+use crate::api::AnalyzeMidiRequest;
+use crate::api::{
+    decode_gmsf_b64, decode_gmsu_b64, encode_bytes_b64, AnalyzeTracksResponse, ApiClient,
+    GridQuantizeConfigDto, ImportPresetDef, ImportStageRequest, ImportStageResponse,
+    PreImportDiagnosticDto, TrackAnalysisDto, TrackImportConfigDto, DEFAULT_IMPORT_PRESET_NAME,
+    MIDI_IMPORT_PRESETS,
+};
+use crate::web_audio::WebAudioEngine;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportPreviewTab {
+    SheetMatrix,
+    PitchMatrix,
+    Hotspots,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportInspectorTab {
+    Tracks,
+    GridAndSustain,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackImportRow {
+    pub analysis: TrackAnalysisDto,
+    pub config: TrackImportConfigDto,
+    pub solo: bool,
+    pub muted: bool,
+    pub use_auto_base_midi: bool,
+    pub fixed_base_midi: i32,
+}
+
+/// Async result messages delivered into the modal state.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub enum MidiImportAsyncMsg {
+    AnalyzeOk(AnalyzeTracksResponse),
+    AnalyzeErr(String),
+    StageOk { gen: u64, resp: ImportStageResponse },
+    StageErr { gen: u64, err: String },
+}
+
+pub struct MidiImportState {
+    pub open: bool,
+    pub filename: String,
+    pub midi_b64: String,
+
+    pub preset_name: String,
+    pub prefer_sideband: bool,
+    pub fold_octave: bool,
+    pub legacy_drums: bool,
+    pub vel_tolerance: u8,
+    pub smart_synths: bool,
+    pub smart_drums: bool,
+    pub global_base_midi_auto: bool,
+    pub global_base_midi_val: i32,
+
+    pub quantize: GridQuantizeConfigDto,
+    pub tracks: Vec<TrackImportRow>,
+    pub selected_track_row: Option<usize>,
+
+    pub preview_tab: ImportPreviewTab,
+    pub inspector_tab: ImportInspectorTab,
+    pub viewport_col_start: u32,
+    pub is_analyzing: bool,
+    pub is_staging: bool,
+    pub status_text: String,
+    pub error_text: Option<String>,
+
+    pub ppqn: u16,
+    pub bpm: u16,
+    pub duration_ticks: u32,
+    pub has_sideband: bool,
+
+    pub staged_project: Option<GMSUProject>,
+    pub staged_gmsf: Option<GMSFProject>,
+    pub diagnostic: Option<PreImportDiagnosticDto>,
+    pub mini_notes: Vec<MiniRollNote>,
+    pub pitch_counts: HashMap<(u8, String), u32>,
+    pub active_instruments: Vec<String>,
+
+    pub stage_generation: u64,
+    pub inbox: Rc<RefCell<Vec<MidiImportAsyncMsg>>>,
+    pub auditioning_slice: bool,
+}
+
+impl MidiImportState {
+    pub fn open_for_file(
+        filename: String,
+        midi_bytes: Vec<u8>,
+        api: &ApiClient,
+        ctx: &egui::Context,
+    ) -> Self {
+        let midi_b64 = encode_bytes_b64(&midi_bytes);
+        let inbox = Rc::new(RefCell::new(Vec::new()));
+        let mut st = Self {
+            open: true,
+            filename: filename.clone(),
+            midi_b64: midi_b64.clone(),
+            preset_name: DEFAULT_IMPORT_PRESET_NAME.to_string(),
+            prefer_sideband: true,
+            fold_octave: false,
+            legacy_drums: false,
+            vel_tolerance: 5,
+            smart_synths: true,
+            smart_drums: true,
+            global_base_midi_auto: true,
+            global_base_midi_val: 50,
+            quantize: GridQuantizeConfigDto::default(),
+            tracks: Vec::new(),
+            selected_track_row: None,
+            preview_tab: ImportPreviewTab::SheetMatrix,
+            inspector_tab: ImportInspectorTab::Tracks,
+            viewport_col_start: 0,
+            is_analyzing: true,
+            is_staging: false,
+            status_text: format!("Analyzing {filename}..."),
+            error_text: None,
+            ppqn: 480,
+            bpm: 120,
+            duration_ticks: 0,
+            has_sideband: false,
+            staged_project: None,
+            staged_gmsf: None,
+            diagnostic: None,
+            mini_notes: Vec::new(),
+            pitch_counts: HashMap::new(),
+            active_instruments: Vec::new(),
+            stage_generation: 0,
+            inbox: inbox.clone(),
+            auditioning_slice: false,
+        };
+        st.apply_preset(&MIDI_IMPORT_PRESETS[0], false);
+        spawn_analyze(api.clone(), filename, midi_b64, inbox, ctx.clone());
+        st
+    }
+
+    pub fn apply_preset(&mut self, p: &ImportPresetDef, trigger_stage: bool) {
+        self.preset_name = p.name.to_string();
+        self.quantize.subdivision = p.subdivision.to_string();
+        self.quantize.time_scale = p.time_scale;
+        self.quantize.velocity_cluster_step = p.vel_cluster;
+        self.quantize.normalize_lead_velocity = p.norm_lead;
+        self.quantize.sustain_roll_mode = p.sustain_roll.to_string();
+        self.quantize.compress_empty_repeats = p.compress_repeats;
+        self.fold_octave = p.fold_octave;
+        self.smart_drums = p.smart_drums;
+        self.smart_synths = p.smart_synths;
+        self.legacy_drums = p.legacy_drums;
+        if trigger_stage {
+            self.stage_generation = self.stage_generation.wrapping_add(1);
+        }
+    }
+
+    fn build_stage_request(&self) -> ImportStageRequest {
+        let any_solo = self.tracks.iter().any(|t| t.solo);
+        let track_configs: Vec<TrackImportConfigDto> = self
+            .tracks
+            .iter()
+            .map(|t| {
+                let mut cfg = t.config.clone();
+                cfg.enabled = if any_solo {
+                    t.solo && !t.muted && t.config.enabled
+                } else {
+                    !t.muted && t.config.enabled
+                };
+                cfg.base_midi = if t.use_auto_base_midi {
+                    None
+                } else {
+                    Some(t.fixed_base_midi)
+                };
+                cfg
+            })
+            .collect();
+
+        ImportStageRequest {
+            midi_base64: self.midi_b64.clone(),
+            filename: Some(self.filename.clone()),
+            base_midi: if self.global_base_midi_auto {
+                None
+            } else {
+                Some(self.global_base_midi_val)
+            },
+            fold_octave: self.fold_octave,
+            legacy_drums: self.legacy_drums,
+            vel_tolerance: self.vel_tolerance,
+            prefer_sideband: self.prefer_sideband,
+            smart_synths: self.smart_synths,
+            smart_drums: self.smart_drums,
+            muted_keys: Vec::new(),
+            force_gear_keys: Vec::new(),
+            track_configs,
+            quantize: self.quantize.clone(),
+        }
+    }
+
+    pub fn trigger_debounced_stage(&mut self, api: &ApiClient, ctx: &egui::Context) {
+        self.stage_generation = self.stage_generation.wrapping_add(1);
+        let gen = self.stage_generation;
+        self.is_staging = true;
+        self.error_text = None;
+        self.status_text = "Staging preview (350ms debounce)...".to_string();
+
+        let req = self.build_stage_request();
+        let api_c = api.clone();
+        let inbox = self.inbox.clone();
+        let ctx_c = ctx.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(350).await;
+            let msg = match api_c.stage_midi(&req).await {
+                Ok(resp) => MidiImportAsyncMsg::StageOk { gen, resp },
+                Err(e) => MidiImportAsyncMsg::StageErr {
+                    gen,
+                    err: e.to_string(),
+                },
+            };
+            inbox.borrow_mut().push(msg);
+            ctx_c.request_repaint();
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (api_c, req, inbox, ctx_c, gen);
+            self.is_staging = false;
+            self.status_text = "MIDI staging is available in the web browser build.".to_string();
+        }
+    }
+
+    pub fn trigger_immediate_stage(&mut self, api: &ApiClient, ctx: &egui::Context) {
+        self.stage_generation = self.stage_generation.wrapping_add(1);
+        let gen = self.stage_generation;
+        self.is_staging = true;
+        self.error_text = None;
+        self.status_text = "Staging preview...".to_string();
+
+        let req = self.build_stage_request();
+        let api_c = api.clone();
+        let inbox = self.inbox.clone();
+        let ctx_c = ctx.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let msg = match api_c.stage_midi(&req).await {
+                Ok(resp) => MidiImportAsyncMsg::StageOk { gen, resp },
+                Err(e) => MidiImportAsyncMsg::StageErr {
+                    gen,
+                    err: e.to_string(),
+                },
+            };
+            inbox.borrow_mut().push(msg);
+            ctx_c.request_repaint();
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (api_c, req, inbox, ctx_c, gen);
+            self.is_staging = false;
+        }
+    }
+
+    fn process_inbox(&mut self, api: &ApiClient, ctx: &egui::Context) {
+        let msgs: Vec<MidiImportAsyncMsg> = self.inbox.borrow_mut().drain(..).collect();
+        for msg in msgs {
+            match msg {
+                MidiImportAsyncMsg::AnalyzeOk(resp) => {
+                    self.is_analyzing = false;
+                    self.ppqn = resp.ppqn;
+                    self.bpm = resp.bpm;
+                    self.duration_ticks = resp.duration_ticks;
+                    self.has_sideband = resp.has_gmsf_sideband;
+                    self.tracks = resp
+                        .tracks
+                        .into_iter()
+                        .map(|a| {
+                            let cfg = TrackImportConfigDto {
+                                track_idx: a.track_idx,
+                                enabled: a.note_count > 0,
+                                gt_instrument: a.suggested_gt_instrument.clone(),
+                                base_midi: None,
+                                octave_shift: 0,
+                                semitone_shift: 0,
+                                force_gear: false,
+                                volume_scale: 1.0,
+                                normalize_velocity: false,
+                            };
+                            let fixed = a.suggested_base_midi;
+                            TrackImportRow {
+                                analysis: a,
+                                config: cfg,
+                                solo: false,
+                                muted: false,
+                                use_auto_base_midi: true,
+                                fixed_base_midi: fixed,
+                            }
+                        })
+                        .collect();
+                    if !self.tracks.is_empty() {
+                        self.selected_track_row = Some(0);
+                    }
+                    self.trigger_immediate_stage(api, ctx);
+                }
+                MidiImportAsyncMsg::AnalyzeErr(err) => {
+                    self.is_analyzing = false;
+                    self.error_text = Some(err.clone());
+                    self.status_text = format!("Analyze failed: {err}");
+                }
+                MidiImportAsyncMsg::StageOk { gen, resp } => {
+                    if gen != self.stage_generation {
+                        continue;
+                    }
+                    self.is_staging = false;
+                    self.error_text = None;
+                    match decode_gmsu_b64(&resp.gmsu_base64) {
+                        Ok(proj) => self.staged_project = Some(proj),
+                        Err(e) => self.error_text = Some(e.to_string()),
+                    }
+                    match decode_gmsf_b64(&resp.gmsf_base64) {
+                        Ok(gmsf) => self.staged_gmsf = Some(gmsf),
+                        Err(e) => {
+                            if self.error_text.is_none() {
+                                self.error_text = Some(e.to_string());
+                            }
+                        }
+                    }
+                    self.mini_notes = resp
+                        .mini_notes
+                        .into_iter()
+                        .map(|m| MiniRollNote {
+                            tick: m.tick,
+                            source_track_idx: m.source_track_idx,
+                            instrument_key: m.instrument_key,
+                            raw_midi: m.raw_midi,
+                        })
+                        .collect();
+                    self.pitch_counts.clear();
+                    for p in resp.pitch_counts {
+                        self.pitch_counts
+                            .insert((p.pitch_class, p.instrument_key), p.count);
+                    }
+                    self.active_instruments = resp.active_instruments;
+                    self.status_text = format!(
+                        "Staged: {} plain, {} gear notes ({} cols / {} worlds)",
+                        resp.diagnostic.mapped_plain_notes,
+                        resp.diagnostic.mapped_gear_notes,
+                        resp.diagnostic.total_columns,
+                        resp.diagnostic.worlds_required
+                    );
+                    self.diagnostic = Some(resp.diagnostic);
+                }
+                MidiImportAsyncMsg::StageErr { gen, err } => {
+                    if gen != self.stage_generation {
+                        continue;
+                    }
+                    self.is_staging = false;
+                    self.error_text = Some(err.clone());
+                    self.status_text = format!("Staging failed: {err}");
+                }
+            }
+        }
+    }
+}
+
+fn spawn_analyze(
+    api: ApiClient,
+    filename: String,
+    midi_b64: String,
+    inbox: Rc<RefCell<Vec<MidiImportAsyncMsg>>>,
+    ctx: egui::Context,
+) {
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let req = AnalyzeMidiRequest {
+            midi_base64: midi_b64,
+            filename: Some(filename),
+        };
+        let msg = match api.analyze_midi(&req).await {
+            Ok(resp) => MidiImportAsyncMsg::AnalyzeOk(resp),
+            Err(e) => MidiImportAsyncMsg::AnalyzeErr(e.to_string()),
+        };
+        inbox.borrow_mut().push(msg);
+        ctx.request_repaint();
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (api, filename, midi_b64);
+        inbox.borrow_mut().push(MidiImportAsyncMsg::AnalyzeErr(
+            "MIDI analysis is available in the web browser build.".to_string(),
+        ));
+        ctx.request_repaint();
+    }
+}
+
+/// Renders the `MidiImportDialog` modal and returns `Some((filename, GMSUProject))` when imported.
+pub fn show_midi_import_dialog(
+    ctx: &egui::Context,
+    state: &mut MidiImportState,
+    api: &ApiClient,
+    audio: &Rc<RefCell<WebAudioEngine>>,
+) -> Option<(String, GMSUProject)> {
+    if !state.open {
+        return None;
+    }
+
+    state.process_inbox(api, ctx);
+
+    let mut imported: Option<(String, GMSUProject)> = None;
+    let mut should_close = false;
+    let mut trigger_stage = false;
+    let mut immediate_stage = false;
+
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 16.0).max(260.0);
+    let max_h = (screen.height() - 24.0).max(220.0);
+    let stacked_mobile = screen.width() < 740.0 || screen.height() < 500.0;
+    let win_w = if stacked_mobile {
+        max_w
+    } else {
+        (screen.width() * 0.78).min(1020.0).min(max_w)
+    };
+    let win_h = if stacked_mobile {
+        max_h
+    } else {
+        (screen.height() * 0.78).min(640.0).min(max_h)
+    };
+
+    let mut open_flag = state.open;
+    egui::Window::new(format!("MIDI Import Studio — {}", state.filename))
+        .open(&mut open_flag)
+        .collapsible(false)
+        .resizable(true)
+        .constrain(true)
+        .default_size([win_w, win_h])
+        .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+        .max_size([max_w, max_h])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_max_width((max_w - 16.0).max(240.0));
+            ui.set_max_height((max_h - 36.0).max(180.0));
+            // 1. Header Bar: Preset selector + global routing toggles
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Import Preset:").strong());
+                let prev_preset = state.preset_name.clone();
+                let preset_cb_w = ui.available_width().clamp(140.0, 270.0);
+                egui::ComboBox::from_id_salt("midi_import_preset")
+                    .selected_text(&state.preset_name)
+                    .width(preset_cb_w)
+                    .show_ui(ui, |ui| {
+                        for p in &MIDI_IMPORT_PRESETS {
+                            if ui
+                                .selectable_value(&mut state.preset_name, p.name.to_string(), p.name)
+                                .clicked()
+                                && prev_preset != p.name
+                            {
+                                state.apply_preset(p, false);
+                                trigger_stage = true;
+                            }
+                        }
+                    });
+
+                if ui
+                    .checkbox(&mut state.prefer_sideband, "GMSF Sideband")
+                    .changed()
+                {
+                    trigger_stage = true;
+                }
+                if ui
+                    .checkbox(&mut state.fold_octave, "2-Octave Fold")
+                    .changed()
+                {
+                    trigger_stage = true;
+                }
+                if ui
+                    .checkbox(&mut state.legacy_drums, "Legacy Drums")
+                    .changed()
+                {
+                    trigger_stage = true;
+                }
+                if ui
+                    .checkbox(&mut state.smart_synths, "Smart Synths")
+                    .changed()
+                {
+                    trigger_stage = true;
+                }
+                if ui
+                    .checkbox(&mut state.smart_drums, "Smart Drums")
+                    .changed()
+                {
+                    trigger_stage = true;
+                }
+                if ui
+                    .checkbox(&mut state.global_base_midi_auto, "Auto BaseMIDI")
+                    .changed()
+                {
+                    trigger_stage = true;
+                }
+                if !state.global_base_midi_auto
+                    && ui
+                        .add(
+                            egui::DragValue::new(&mut state.global_base_midi_val)
+                                .range(0..=127)
+                                .prefix("Root "),
+                        )
+                        .changed()
+                {
+                    trigger_stage = true;
+                }
+            });
+
+            ui.separator();
+
+            // 2. Main Split Body: Side-by-side on desktop, vertically stacked inside ScrollArea on mobile
+            let body_h = (ui.available_height() - 46.0).max(140.0);
+            let total_w = ui.available_width().min(win_w - 16.0).max(240.0);
+
+            if stacked_mobile {
+                egui::ScrollArea::vertical()
+                    .max_height(body_h)
+                    .show(ui, |ui| {
+                        let vp_w = ui.available_width().max(240.0);
+                        show_import_viewport_column(ui, state, audio, vp_w, 340.0);
+                        ui.separator();
+                        show_import_inspector_column(ui, state, &mut trigger_stage, false);
+                    });
+            } else {
+                let insp_w = (total_w * 0.34).clamp(220.0, 360.0).min((total_w * 0.42).max(160.0));
+                let vp_w = (total_w - insp_w - 14.0).max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(vp_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            show_import_viewport_column(ui, state, audio, vp_w, body_h);
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(insp_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            show_import_inspector_column(ui, state, &mut trigger_stage, true);
+                        },
+                    );
+                });
+            }
+
+            ui.separator();
+
+            // 3. Footer Bar: Status + 4-Bar Slice Audition + Import / Cancel
+            ui.horizontal_wrapped(|ui| {
+                if let Some(err) = &state.error_text {
+                    ui.add(
+                        egui::Label::new(RichText::new(err).color(ui.visuals().error_fg_color))
+                            .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&state.status_text).color(ui.visuals().hyperlink_color),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_import = state.staged_project.is_some() && !state.is_analyzing;
+                    if ui
+                        .add_enabled(
+                            can_import,
+                            egui::Button::new(RichText::new("Import Into Studio").strong()),
+                        )
+                        .clicked()
+                    {
+                        if let Some(proj) = state.staged_project.clone() {
+                            imported = Some((state.filename.clone(), proj));
+                            should_close = true;
+                        }
+                    }
+
+                    if ui.button("Cancel").clicked() {
+                        should_close = true;
+                    }
+
+                    if ui.button("Stage Now").clicked() {
+                        immediate_stage = true;
+                    }
+
+                    let is_playing = audio.borrow().is_playing() && state.auditioning_slice;
+                    if is_playing {
+                        if ui.button("[] Stop Slice").clicked() {
+                            audio.borrow_mut().stop();
+                            state.auditioning_slice = false;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            state.staged_project.is_some(),
+                            egui::Button::new("|> Audition 4-Bar Slice"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(ref proj) = state.staged_project {
+                            let st = resolve_project_step_ticks(proj, None).max(1);
+                            let start_tick = state.viewport_col_start.saturating_mul(st);
+                            let opts = SliceRenderOptions {
+                                start_tick,
+                                duration_ticks: None, // 4 bars = 16 * ppqn
+                                step_ticks: Some(st),
+                                ..Default::default()
+                            };
+                            let mut eng = audio.borrow_mut();
+                            eng.resume_on_gesture();
+                            match eng.audition_gmsu_slice(proj, opts, true) {
+                                Ok(slice) => {
+                                    state.auditioning_slice = true;
+                                    state.status_text = format!(
+                                        "Auditioning 4-bar slice from step {} ({:.2}s, {} notes)",
+                                        state.viewport_col_start + 1,
+                                        slice.duration_seconds,
+                                        slice.events_count
+                                    );
+                                }
+                                Err(e) => {
+                                    state.status_text = format!("Slice audition: {e}");
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+    if !open_flag || should_close {
+        if state.auditioning_slice {
+            audio.borrow_mut().stop();
+            state.auditioning_slice = false;
+        }
+        state.open = false;
+    } else if immediate_stage {
+        state.trigger_immediate_stage(api, ctx);
+    } else if trigger_stage {
+        state.trigger_debounced_stage(api, ctx);
+    }
+
+    imported
+}
+
+fn show_import_viewport_column(
+    ui: &mut Ui,
+    state: &mut MidiImportState,
+    audio: &Rc<RefCell<WebAudioEngine>>,
+    vp_w: f32,
+    body_h: f32,
+) {
+    let total_cols = state
+        .diagnostic
+        .as_ref()
+        .map(|d| d.total_columns as u32)
+        .or_else(|| state.staged_gmsf.as_ref().map(|g| g.columns as u32))
+        .unwrap_or(100)
+        .max(1);
+    let visible_cols = ((vp_w - IMPORT_HEADER_WIDTH).max(120.0) / IMPORT_COL_WIDTH).floor() as u32;
+    let lanes: Vec<MiniRollLane> = state
+        .tracks
+        .iter()
+        .map(|t| MiniRollLane {
+            track_idx: t.analysis.track_idx,
+            instrument_key: t.config.gt_instrument.clone(),
+            enabled: t.config.enabled && !t.muted,
+        })
+        .collect();
+
+    let mini_res = show_mini_roll(
+        ui,
+        &MiniRollData {
+            lanes: &lanes,
+            notes: &state.mini_notes,
+            duration_ticks: state
+                .staged_project
+                .as_ref()
+                .map(|p| p.duration_ticks)
+                .unwrap_or(state.duration_ticks)
+                .max(1),
+            total_cols,
+            viewport_col_start: state.viewport_col_start,
+            viewport_col_span: visible_cols.max(8),
+            is_staging: state.is_staging || state.is_analyzing,
+            staging_error: state.error_text.as_deref(),
+        },
+    );
+    if let Some(seek_col) = mini_res.seek_col {
+        state.viewport_col_start = seek_col;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(
+            &mut state.preview_tab,
+            ImportPreviewTab::SheetMatrix,
+            "14-Row Sheet Preview",
+        );
+        ui.selectable_value(
+            &mut state.preview_tab,
+            ImportPreviewTab::PitchMatrix,
+            "Pitch & Instrument Map",
+        );
+        ui.selectable_value(
+            &mut state.preview_tab,
+            ImportPreviewTab::Hotspots,
+            "Collision Hotspots",
+        );
+        if ui.button("<< Start").clicked() {
+            state.viewport_col_start = 0;
+        }
+        if ui.button("< Prev -16").clicked() {
+            state.viewport_col_start = state.viewport_col_start.saturating_sub(16);
+        }
+        if ui.button("Next +16 >").clicked() {
+            state.viewport_col_start =
+                (state.viewport_col_start + 16).min(total_cols.saturating_sub(1));
+        }
+        if ui.button("End >>").clicked() {
+            state.viewport_col_start = total_cols.saturating_sub(visible_cols.max(8));
+        }
+    });
+
+    let middle_h = (body_h - 148.0).clamp(140.0, 280.0);
+    ui.allocate_ui(Vec2::new(vp_w, middle_h), |ui| match state.preview_tab {
+        ImportPreviewTab::SheetMatrix => {
+            show_import_sheet_preview(ui, state, audio);
+        }
+        ImportPreviewTab::PitchMatrix => {
+            if let Some(hit) = show_pitch_matrix(
+                ui,
+                &PitchMatrixData {
+                    active_instruments: &state.active_instruments,
+                    pitch_counts: &state.pitch_counts,
+                    is_staging: state.is_staging,
+                    has_project: state.staged_project.is_some(),
+                },
+            ) {
+                let row_y = match hit.pitch_class {
+                    0 | 1 => 6,
+                    2 | 3 => 5,
+                    4 => 4,
+                    5 | 6 => 3,
+                    7 | 8 => 2,
+                    9 | 10 => 1,
+                    _ => 0,
+                };
+                let nid = instrument_key_to_default_note_id(&hit.instrument_key, hit.pitch_class);
+                let mut eng = audio.borrow_mut();
+                eng.resume_on_gesture();
+                eng.audition_cell(nid, row_y, 100, None, None, None, None);
+            }
+        }
+        ImportPreviewTab::Hotspots => {
+            show_import_hotspots_tab(ui, state);
+        }
+    });
+
+    ui.add_space(4.0);
+    let empty_heat: [u32; 0] = [];
+    let heat_slice = state
+        .diagnostic
+        .as_ref()
+        .map(|d| d.collision_heatmap.as_slice())
+        .unwrap_or(&empty_heat);
+    let heat_res = show_collision_heatmap(
+        ui,
+        &HeatmapData {
+            collision_heatmap: heat_slice,
+            viewport_col_start: state.viewport_col_start,
+            is_staging: state.is_staging,
+            staging_error: state.error_text.as_deref(),
+        },
+    );
+    if let Some(col) = heat_res.clicked_col {
+        state.viewport_col_start = col;
+    }
+    if let Some((col, density)) = heat_res.hovered_col_density {
+        state.status_text = format!(
+            "Step {}: {} notes stacked (max 14 rows without AudioGear)",
+            col + 1,
+            density
+        );
+    }
+}
+
+fn show_import_inspector_column(
+    ui: &mut Ui,
+    state: &mut MidiImportState,
+    trigger_stage: &mut bool,
+    use_scroll: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(
+            &mut state.inspector_tab,
+            ImportInspectorTab::Tracks,
+            "Tracks & Instruments",
+        );
+        ui.selectable_value(
+            &mut state.inspector_tab,
+            ImportInspectorTab::GridAndSustain,
+            "Grid & Sustain",
+        );
+    });
+    ui.separator();
+
+    let mut render_inner = |ui: &mut Ui| match state.inspector_tab {
+        ImportInspectorTab::Tracks => {
+            if show_tracks_inspector(ui, state) {
+                *trigger_stage = true;
+            }
+        }
+        ImportInspectorTab::GridAndSustain => {
+            if show_grid_inspector(ui, state) {
+                *trigger_stage = true;
+            }
+        }
+    };
+
+    if use_scroll {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| render_inner(ui));
+    } else {
+        render_inner(ui);
+    }
+}
+
+fn show_import_sheet_preview(
+    ui: &mut Ui,
+    state: &MidiImportState,
+    audio: &Rc<RefCell<WebAudioEngine>>,
+) {
+    let avail = ui.available_size();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(avail.x.max(240.0), avail.y.max(180.0)), Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, hex("#080b0e"));
+
+    let header_w = IMPORT_HEADER_WIDTH;
+    let header_h = 22.0;
+    let col_w = IMPORT_COL_WIDTH;
+    let row_h = ((rect.height() - header_h - 4.0) / STAFF_ROWS as f32).clamp(12.0, 26.0);
+
+    // Row labels
+    for r in 0..STAFF_ROWS {
+        let y0 = rect.top() + header_h + r as f32 * row_h;
+        let lbl_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), y0),
+            Pos2::new(rect.left() + header_w, y0 + row_h),
+        );
+        let bg = if r % 2 == 0 {
+            hex("#0d1217")
+        } else {
+            hex("#141c24")
+        };
+        painter.rect_filled(lbl_rect, 0.0, bg);
+        painter.rect_stroke(
+            lbl_rect,
+            0.0,
+            Stroke::new(1.0_f32, hex("#1a242d")),
+            StrokeKind::Inside,
+        );
+        let label = if r >= 7 {
+            format!("{} / {}", GT_ROW_NOTE_LETTERS[r], DRUM_NAMES[r - 7])
+        } else {
+            GT_ROW_NOTE_LETTERS[r].to_string()
+        };
+        painter.text(
+            lbl_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::monospace(9.0),
+            hex("#d0e0e0"),
+        );
+    }
+
+    let Some(ref gmsf) = state.staged_gmsf else {
+        let msg = if state.is_analyzing {
+            "[ ANALYZING MIDI TRACKS... ]"
+        } else if state.is_staging {
+            "[ STAGING 14-ROW SHEET PREVIEW... ]"
+        } else {
+            "[ NO STAGED SHEET PREVIEW ]"
+        };
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::monospace(11.0),
+            hex("#00ffcc"),
+        );
+        return;
+    };
+
+    let visible_cols = ((rect.width() - header_w).max(0.0) / col_w) as u32 + 1;
+    let col_start = state.viewport_col_start as usize;
+    let col_end = gmsf.columns.min(col_start + visible_cols as usize);
+
+    for c in col_start..col_end {
+        let x0 = rect.left() + header_w + (c - col_start) as f32 * col_w;
+        let x1 = x0 + col_w;
+
+        // Column header
+        let hdr_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.top() + header_h));
+        painter.rect_filled(
+            hdr_rect,
+            0.0,
+            if c % 4 == 0 { hex("#1b2530") } else { hex("#121820") },
+        );
+        if c % 4 == 0 {
+            painter.text(
+                hdr_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("{}", c + 1),
+                FontId::monospace(9.0),
+                hex("#00ffff"),
+            );
+        }
+
+        for (r, row_slice) in gmsf.grid.iter().enumerate().take(STAFF_ROWS.min(gmsf.rows)) {
+            let y0 = rect.top() + header_h + r as f32 * row_h;
+            let cell_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y0 + row_h));
+            painter.rect_stroke(
+                cell_rect,
+                0.0,
+                Stroke::new(1.0_f32, hex("#15202a")),
+                StrokeKind::Inside,
+            );
+            let cell = row_slice[c];
+            match cell {
+                Cell::Note(0) => {}
+                Cell::Note(nid) => {
+                    let (fill, text, text_col) = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
+                        (
+                            hex("#ffcc00"),
+                            if nid == ID_REPEAT_START { "|:" } else { ":|" }.to_string(),
+                            Color32::BLACK,
+                        )
+                    } else {
+                        let (l, a) = note_letter_and_accidental(nid);
+                        let ikey = note_instrument_key(nid);
+                        (instrument_color(ikey), format!("{l}{a}"), Color32::WHITE)
+                    };
+                    painter.rect_filled(cell_rect.shrink(1.0), 1.0, fill);
+                    painter.text(
+                        cell_rect.center(),
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::monospace(9.0),
+                        text_col,
+                    );
+                }
+                Cell::AudioGear(gear) => {
+                    let slots = (0..5).filter(|&s| gear.gear_data[s * 2] != 0).count();
+                    painter.rect_filled(cell_rect.shrink(1.0), 1.0, hex("#d4a017"));
+                    painter.text(
+                        cell_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("G{slots}"),
+                        FontId::monospace(8.5),
+                        Color32::BLACK,
+                    );
+                }
+            }
+        }
+    }
+
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let lx = pos.x - (rect.left() + header_w);
+            let ly = pos.y - (rect.top() + header_h);
+            if lx >= 0.0 && ly >= 0.0 {
+                let c = col_start + (lx / col_w) as usize;
+                let r = (ly / row_h) as usize;
+                if c < gmsf.columns && r < gmsf.rows {
+                    match gmsf.grid[r][c] {
+                        Cell::Note(nid) if nid > 0 => {
+                            let mut eng = audio.borrow_mut();
+                            eng.resume_on_gesture();
+                            eng.audition_cell(nid, r as u8, 100, None, None, None, None);
+                        }
+                        Cell::AudioGear(gear) => {
+                            let mut eng = audio.borrow_mut();
+                            eng.resume_on_gesture();
+                            eng.audition_cell(
+                                15,
+                                r as u8,
+                                gear.volume,
+                                Some(&gear.gear_data),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn show_import_hotspots_tab(ui: &mut Ui, state: &mut MidiImportState) {
+    let Some(ref diag) = state.diagnostic else {
+        ui.label("Run staging to inspect collision hotspots and world fit metrics.");
+        return;
+    };
+
+    ui.group(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Total Notes: {}", diag.total_notes));
+            ui.separator();
+            ui.label(format!("Plain Notes: {}", diag.mapped_plain_notes));
+            ui.separator();
+            ui.label(format!("AudioGear Notes: {}", diag.mapped_gear_notes));
+            ui.separator();
+            ui.label(format!("AudioGear Cells: {}", diag.gear_cells_required));
+            ui.separator();
+            ui.label(format!(
+                "Sheet Width: {} cols ({} worlds)",
+                diag.total_columns, diag.worlds_required
+            ));
+            ui.separator();
+            ui.colored_label(
+                if diag.dropped_out_of_range > 0 || diag.dropped_polyphony_overflow > 0 {
+                    hex("#ffcc00")
+                } else {
+                    hex("#00ff88")
+                },
+                format!(
+                    "Dropped: {} range / {} polyphony",
+                    diag.dropped_out_of_range, diag.dropped_polyphony_overflow
+                ),
+            );
+        });
+    });
+
+    ui.add_space(6.0);
+    ui.label(RichText::new("Polyphony & Collision Hotspots (>14 notes on a single step):").strong());
+    if diag.hotspots.is_empty() {
+        let ok_col = if ui.visuals().dark_mode { hex("#00ff88") } else { hex("#006622") };
+        ui.colored_label(ok_col, "No polyphony hotspots detected.");
+    } else {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for hs in &diag.hotspots {
+                if ui
+                    .button(format!(
+                        "Step {} (tick {}) — {} notes ({} cells needed)",
+                        hs.col + 1,
+                        hs.tick,
+                        hs.notes,
+                        hs.cells_needed
+                    ))
+                    .clicked()
+                {
+                    state.viewport_col_start = hs.col as u32;
+                }
+            }
+        });
+    }
+}
+
+fn show_tracks_inspector(ui: &mut Ui, state: &mut MidiImportState) -> bool {
+    let mut changed = false;
+
+    ui.label(RichText::new("Detected MIDI Tracks").strong());
+    if state.tracks.is_empty() {
+        ui.label(if state.is_analyzing {
+            "Analyzing MIDI file..."
+        } else {
+            "No tracks found."
+        });
+        return false;
+    }
+
+    for idx in 0..state.tracks.len() {
+        let is_sel = state.selected_track_row == Some(idx);
+        let row = &mut state.tracks[idx];
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut row.config.enabled, "").changed() {
+                    changed = true;
+                }
+                if ui.toggle_value(&mut row.muted, "M").changed() {
+                    changed = true;
+                }
+                if ui.toggle_value(&mut row.solo, "S").changed() {
+                    changed = true;
+                }
+                let title = format!(
+                    "#{} {} ({} notes, {})",
+                    row.analysis.track_idx,
+                    row.analysis.track_name,
+                    row.analysis.note_count,
+                    row.analysis.suggested_role
+                );
+                if ui.selectable_label(is_sel, title).clicked() {
+                    state.selected_track_row = Some(idx);
+                }
+            });
+
+            if is_sel {
+                ui.indent(format!("trk_detail_{idx}"), |ui| {
+                    egui::Grid::new(format!("trk_grid_{idx}"))
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Instrument:");
+                            egui::ComboBox::from_id_salt(format!("trk_inst_{idx}"))
+                                .selected_text(&row.config.gt_instrument)
+                                .show_ui(ui, |ui| {
+                                    for &ikey in &INSTRUMENT_KEYS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut row.config.gt_instrument,
+                                                ikey.to_string(),
+                                                ikey,
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Octave Shift:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut row.config.octave_shift)
+                                        .range(-4..=4),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("Semitone Shift:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut row.config.semitone_shift)
+                                        .range(-12..=12),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("Volume Scale:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut row.config.volume_scale)
+                                        .speed(0.05)
+                                        .range(0.1..=2.0),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("BaseMIDI:");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut row.use_auto_base_midi, "Auto")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if !row.use_auto_base_midi
+                                    && ui
+                                        .add(
+                                            egui::DragValue::new(&mut row.fixed_base_midi)
+                                                .range(0..=127),
+                                        )
+                                        .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut row.config.force_gear, "Force AudioGear")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut row.config.normalize_velocity, "Normalize Vol")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    changed
+}
+
+fn show_grid_inspector(ui: &mut Ui, state: &mut MidiImportState) -> bool {
+    let mut changed = false;
+
+    egui::Grid::new("import_grid_settings")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Step Subdivision:");
+            egui::ComboBox::from_id_salt("imp_subdiv")
+                .selected_text(&state.quantize.subdivision)
+                .show_ui(ui, |ui| {
+                    for s in ["1/16", "1/8", "1/32", "1/12", "1/24", "1/64"] {
+                        if ui
+                            .selectable_value(&mut state.quantize.subdivision, s.to_string(), s)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Time Scale:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut state.quantize.time_scale)
+                        .speed(0.05)
+                        .range(0.25..=4.0)
+                        .suffix("x"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Quantize Mode:");
+            egui::ComboBox::from_id_salt("imp_qmode")
+                .selected_text(&state.quantize.quantize_mode)
+                .show_ui(ui, |ui| {
+                    for m in ["round", "floor"] {
+                        if ui
+                            .selectable_value(&mut state.quantize.quantize_mode, m.to_string(), m)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Vel Cluster Step:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut state.quantize.velocity_cluster_step)
+                        .range(0..=25)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Sustain Roll Mode:");
+            egui::ComboBox::from_id_salt("imp_sustain")
+                .selected_text(&state.quantize.sustain_roll_mode)
+                .show_ui(ui, |ui| {
+                    for m in ["off", "hold_1", "decay_1", "hold_2"] {
+                        if ui
+                            .selectable_value(
+                                &mut state.quantize.sustain_roll_mode,
+                                m.to_string(),
+                                m,
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Max World Cols:");
+            if ui
+                .add(egui::DragValue::new(&mut state.quantize.max_world_cols).range(16..=10000))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+        });
+
+    if ui
+        .checkbox(
+            &mut state.quantize.normalize_lead_velocity,
+            "Promote Lead Velocities (>=75% -> 100%)",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut state.quantize.compress_empty_repeats,
+            "Compress Empty Rests with Repeat Blocks",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+
+    changed
+}
+
+fn instrument_key_to_default_note_id(ikey: &str, pitch_class: u8) -> u8 {
+    let is_sharp = matches!(pitch_class, 1 | 3 | 6 | 8 | 10);
+    match ikey {
+        "piano" => if is_sharp { 2 } else { 1 },
+        "bass" => if is_sharp { 5 } else { 4 },
+        "drum" => 7,
+        "sax" => if is_sharp { 10 } else { 9 },
+        "spooky" => 14,
+        "flute" => if is_sharp { 17 } else { 16 },
+        "festive" => 19,
+        "guitar" => if is_sharp { 21 } else { 20 },
+        "violin" => if is_sharp { 24 } else { 23 },
+        "lyre" => if is_sharp { 27 } else { 26 },
+        "eguitar" => if is_sharp { 30 } else { 29 },
+        "trumpet" => if is_sharp { 33 } else { 32 },
+        _ => 1,
+    }
+}
+

@@ -1,0 +1,663 @@
+//! Dynamic DPR-scaled `fontdue` glyph atlas (`R8Unorm`) and `wgpu::Texture` uploader.
+
+use std::collections::HashMap;
+
+use bytemuck::{Pod, Zeroable};
+use fontdue::{Font, FontSettings};
+
+/// Font family slot matching `gpu_engine.py` (`sans` vs `mono`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtlasFontFamily {
+    Sans,
+    Mono,
+}
+
+/// Typography descriptor for sequencer and ruler labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextStyle {
+    pub family: AtlasFontFamily,
+    pub size_pt: u8,
+    pub bold: bool,
+}
+
+impl TextStyle {
+    pub const fn new(family: AtlasFontFamily, size_pt: u8, bold: bool) -> Self {
+        Self {
+            family,
+            size_pt,
+            bold,
+        }
+    }
+
+    pub const fn sans(size_pt: u8) -> Self {
+        Self::new(AtlasFontFamily::Sans, size_pt, false)
+    }
+
+    pub const fn sans_bold(size_pt: u8) -> Self {
+        Self::new(AtlasFontFamily::Sans, size_pt, true)
+    }
+
+    pub const fn mono(size_pt: u8) -> Self {
+        Self::new(AtlasFontFamily::Mono, size_pt, false)
+    }
+
+    pub const fn mono_bold(size_pt: u8) -> Self {
+        Self::new(AtlasFontFamily::Mono, size_pt, true)
+    }
+}
+
+/// Text alignment anchor matching `tk.Canvas` anchors (`W`, `Center`, etc.).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAnchor {
+    #[default]
+    Center,
+    W,
+    E,
+    N,
+    S,
+    NW,
+    NE,
+    SW,
+    SE,
+}
+
+/// GPU instance data for a single textured glyph quad (`vs_text`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct TextInstance {
+    /// Logical-point screen rectangle `[x0, y0, x1, y1]`.
+    pub rect: [f32; 4],
+    /// Normalized texture atlas UVs `[u0, v0, u1, v1]`.
+    pub uv_rect: [f32; 4],
+    /// Gamma-space RGBA color `[r, g, b, a]`.
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    ch: char,
+    family: AtlasFontFamily,
+    size_pt: u8,
+    bold: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedGlyph {
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    width_pt: f32,
+    height_pt: f32,
+    /// Offset from glyph pen `(x, top_of_line)` in logical points.
+    offset_x_pt: f32,
+    offset_y_pt: f32,
+    advance_pt: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LineMetricsPt {
+    ascent_pt: f32,
+    line_height_pt: f32,
+}
+
+/// Dynamic `fontdue` glyph cache packing into an `R8Unorm` texture atlas.
+pub struct GlyphAtlas {
+    sans_font: Font,
+    mono_font: Font,
+    atlas_size: u32,
+    max_atlas_size: u32,
+    dpr: f32,
+    pixels: Vec<u8>,
+    cursor_x: u32,
+    cursor_y: u32,
+    row_height: u32,
+    glyphs: HashMap<GlyphKey, CachedGlyph>,
+    line_metrics: HashMap<(AtlasFontFamily, u8), LineMetricsPt>,
+    dirty: bool,
+    gpu: Option<GpuAtlasResources>,
+}
+
+struct GpuAtlasResources {
+    allocated_size: u32,
+    _texture: wgpu::Texture,
+    _view: wgpu::TextureView,
+    _sampler: wgpu::Sampler,
+    bind_group: wgpu::BindGroup,
+}
+
+impl Default for GlyphAtlas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlyphAtlas {
+    /// Creates a new `GlyphAtlas` using `egui`'s embedded default fonts (`Ubuntu-Light` & `Hack`).
+    pub fn new() -> Self {
+        let defs = egui::FontDefinitions::default();
+        let hack_bytes: &[u8] = defs
+            .font_data
+            .get("Hack")
+            .map(|d| d.font.as_ref())
+            .unwrap_or(&[]);
+        let ubuntu_bytes: &[u8] = defs
+            .font_data
+            .get("Ubuntu-Light")
+            .map(|d| d.font.as_ref())
+            .unwrap_or(hack_bytes);
+
+        let mono_font = Font::from_bytes(
+            if hack_bytes.is_empty() {
+                ubuntu_bytes
+            } else {
+                hack_bytes
+            },
+            FontSettings::default(),
+        )
+        .expect("embedded Hack font must parse with fontdue");
+
+        let sans_font = Font::from_bytes(
+            if ubuntu_bytes.is_empty() {
+                hack_bytes
+            } else {
+                ubuntu_bytes
+            },
+            FontSettings::default(),
+        )
+        .expect("embedded Ubuntu-Light font must parse with fontdue");
+
+        Self::from_fonts(sans_font, mono_font, 512)
+    }
+
+    /// Creates a `GlyphAtlas` from explicit TTF/OTF font bytes.
+    pub fn from_font_bytes(
+        sans_bytes: &[u8],
+        mono_bytes: &[u8],
+        initial_size: u32,
+    ) -> Result<Self, &'static str> {
+        let sans_font = Font::from_bytes(sans_bytes, FontSettings::default())?;
+        let mono_font = Font::from_bytes(mono_bytes, FontSettings::default())?;
+        Ok(Self::from_fonts(sans_font, mono_font, initial_size))
+    }
+
+    fn from_fonts(sans_font: Font, mono_font: Font, initial_size: u32) -> Self {
+        let sz = initial_size.clamp(256, 2048).next_power_of_two();
+        Self {
+            sans_font,
+            mono_font,
+            atlas_size: sz,
+            max_atlas_size: 2048,
+            dpr: 1.0,
+            pixels: vec![0u8; (sz * sz) as usize],
+            cursor_x: 1,
+            cursor_y: 1,
+            row_height: 0,
+            glyphs: HashMap::new(),
+            line_metrics: HashMap::new(),
+            dirty: true,
+            gpu: None,
+        }
+    }
+
+    /// Current atlas square texture width/height in texels.
+    #[inline]
+    pub fn atlas_size(&self) -> u32 {
+        self.atlas_size
+    }
+
+    /// Number of glyphs currently cached in the atlas.
+    #[inline]
+    pub fn cached_glyph_count(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    /// Returns `true` if the CPU pixel buffer has un-uploaded changes.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns the CPU `R8Unorm` pixel buffer (`atlas_size x atlas_size`).
+    #[inline]
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Returns the uploaded GPU bind group (`@group(1)`), if [`Self::sync_gpu`] has run.
+    #[inline]
+    pub fn gpu_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.gpu.as_ref().map(|g| &g.bind_group)
+    }
+
+    /// Updates the active device pixel ratio (`pixels_per_point`). Clears and re-rasterizes
+    /// cached glyphs on the next draw when DPR changes materially.
+    pub fn set_dpr(&mut self, pixels_per_point: f32) {
+        let clamped = pixels_per_point.clamp(0.5, 4.0);
+        if (clamped - self.dpr).abs() > 0.02 {
+            self.dpr = clamped;
+            self.reset_packing();
+        }
+    }
+
+    fn reset_packing(&mut self) {
+        self.pixels.fill(0);
+        self.cursor_x = 1;
+        self.cursor_y = 1;
+        self.row_height = 0;
+        self.glyphs.clear();
+        self.line_metrics.clear();
+        self.dirty = true;
+    }
+
+    fn font_for(&self, family: AtlasFontFamily) -> &Font {
+        match family {
+            AtlasFontFamily::Sans => &self.sans_font,
+            AtlasFontFamily::Mono => &self.mono_font,
+        }
+    }
+
+    fn px_size(&self, size_pt: u8) -> f32 {
+        let base_px = match size_pt {
+            0..=6 => 9.0,
+            7 => 10.0,
+            8 => 11.5,
+            9 => 12.5,
+            10 => 13.5,
+            n => n as f32 * 1.35,
+        };
+        (base_px * self.dpr).max(6.0)
+    }
+
+    fn line_metrics_pt(&mut self, family: AtlasFontFamily, size_pt: u8) -> LineMetricsPt {
+        let key = (family, size_pt);
+        if let Some(&lm) = self.line_metrics.get(&key) {
+            return lm;
+        }
+        let px = self.px_size(size_pt);
+        let font = self.font_for(family);
+        let lm = if let Some(hm) = font.horizontal_line_metrics(px) {
+            LineMetricsPt {
+                ascent_pt: hm.ascent / self.dpr,
+                line_height_pt: (hm.ascent - hm.descent).max(px * 0.9) / self.dpr,
+            }
+        } else {
+            LineMetricsPt {
+                ascent_pt: (px * 0.8) / self.dpr,
+                line_height_pt: (px * 1.15) / self.dpr,
+            }
+        };
+        self.line_metrics.insert(key, lm);
+        lm
+    }
+
+    fn get_or_rasterize(&mut self, ch: char, style: TextStyle) -> CachedGlyph {
+        let key = GlyphKey {
+            ch,
+            family: style.family,
+            size_pt: style.size_pt,
+            bold: style.bold,
+        };
+        if let Some(&g) = self.glyphs.get(&key) {
+            return g;
+        }
+
+        let px = self.px_size(style.size_pt);
+        let lm = self.line_metrics_pt(style.family, style.size_pt);
+        let (metrics, bitmap) = self.font_for(style.family).rasterize(ch, px);
+
+        let raw_w = metrics.width as u32;
+        let raw_h = metrics.height as u32;
+
+        // Apply bold horizontal dilation (+1px) and CRT gamma contrast transfer curve
+        let (gw, gh, processed): (u32, u32, Vec<u8>) = if raw_w == 0 || raw_h == 0 {
+            (0, 0, Vec::new())
+        } else if style.bold {
+            let bw = raw_w + 1;
+            let mut buf = vec![0u8; (bw * raw_h) as usize];
+            for y in 0..raw_h {
+                for x in 0..raw_w {
+                    let v = bitmap[(y * raw_w + x) as usize];
+                    let boosted = Self::boost_coverage(v, true);
+                    let i0 = (y * bw + x) as usize;
+                    let i1 = (y * bw + x + 1) as usize;
+                    if boosted > buf[i0] {
+                        buf[i0] = boosted;
+                    }
+                    // Subtle 0.7x bold right-neighbor dilation
+                    let dil = ((boosted as f32) * 0.72) as u8;
+                    if dil > buf[i1] {
+                        buf[i1] = dil;
+                    }
+                }
+            }
+            (bw, raw_h, buf)
+        } else {
+            let buf = bitmap
+                .iter()
+                .map(|&v| Self::boost_coverage(v, false))
+                .collect();
+            (raw_w, raw_h, buf)
+        };
+
+        let cached = if gw == 0 || gh == 0 {
+            CachedGlyph {
+                u0: 0.0,
+                v0: 0.0,
+                u1: 0.0,
+                v1: 0.0,
+                width_pt: 0.0,
+                height_pt: 0.0,
+                offset_x_pt: 0.0,
+                offset_y_pt: 0.0,
+                advance_pt: metrics.advance_width / self.dpr,
+            }
+        } else {
+            self.pack_glyph_bitmap(gw, gh, &processed, &metrics, lm, style.bold)
+        };
+
+        self.glyphs.insert(key, cached);
+        cached
+    }
+
+    #[inline]
+    fn boost_coverage(v: u8, bold: bool) -> u8 {
+        if v == 0 {
+            return 0;
+        }
+        let norm = v as f32 / 255.0;
+        let (gamma, gain) = if bold { (0.76, 1.14) } else { (0.84, 1.06) };
+        ((norm.powf(gamma) * gain * 255.0).round()).clamp(0.0, 255.0) as u8
+    }
+
+    fn pack_glyph_bitmap(
+        &mut self,
+        gw: u32,
+        gh: u32,
+        bitmap: &[u8],
+        metrics: &fontdue::Metrics,
+        lm: LineMetricsPt,
+        bold: bool,
+    ) -> CachedGlyph {
+        const PAD: u32 = 1;
+        let need_w = gw + PAD * 2;
+        let need_h = gh + PAD * 2;
+
+        if self.cursor_x + need_w > self.atlas_size {
+            self.cursor_x = 1;
+            self.cursor_y += self.row_height + PAD;
+            self.row_height = 0;
+        }
+
+        if self.cursor_y + need_h > self.atlas_size {
+            if self.atlas_size < self.max_atlas_size {
+                self.grow_atlas();
+                return self.pack_glyph_bitmap(gw, gh, bitmap, metrics, lm, bold);
+            }
+            // Atlas saturated at max_atlas_size; reset cleanly rather than panicking.
+            self.reset_packing();
+        }
+
+        let gx = self.cursor_x;
+        let gy = self.cursor_y;
+        let atlas_w = self.atlas_size;
+
+        for row in 0..gh {
+            let dst_start = ((gy + row) * atlas_w + gx) as usize;
+            let src_start = (row * gw) as usize;
+            self.pixels[dst_start..dst_start + gw as usize]
+                .copy_from_slice(&bitmap[src_start..src_start + gw as usize]);
+        }
+
+        self.cursor_x += need_w;
+        if need_h > self.row_height {
+            self.row_height = need_h;
+        }
+        self.dirty = true;
+
+        let inv = 1.0 / atlas_w as f32;
+        let u0 = gx as f32 * inv;
+        let v0 = gy as f32 * inv;
+        let u1 = (gx + gw) as f32 * inv;
+        let v1 = (gy + gh) as f32 * inv;
+
+        // fontdue ymin is relative to baseline (positive upward); convert to top-of-line downward.
+        let top_from_baseline_pt = (metrics.ymin as f32 + metrics.height as f32) / self.dpr;
+        let offset_y_pt = lm.ascent_pt - top_from_baseline_pt;
+        let offset_x_pt = metrics.xmin as f32 / self.dpr;
+        let adv_extra = if bold { 0.35 } else { 0.0 };
+
+        CachedGlyph {
+            u0,
+            v0,
+            u1,
+            v1,
+            width_pt: gw as f32 / self.dpr,
+            height_pt: gh as f32 / self.dpr,
+            offset_x_pt,
+            offset_y_pt,
+            advance_pt: (metrics.advance_width / self.dpr) + adv_extra,
+        }
+    }
+
+    fn grow_atlas(&mut self) {
+        let old_size = self.atlas_size;
+        let new_size = (old_size * 2).min(self.max_atlas_size);
+        if new_size == old_size {
+            return;
+        }
+        let mut new_pixels = vec![0u8; (new_size * new_size) as usize];
+        for row in 0..old_size {
+            let old_off = (row * old_size) as usize;
+            let new_off = (row * new_size) as usize;
+            new_pixels[new_off..new_off + old_size as usize]
+                .copy_from_slice(&self.pixels[old_off..old_off + old_size as usize]);
+        }
+        let scale = old_size as f32 / new_size as f32;
+        for g in self.glyphs.values_mut() {
+            g.u0 *= scale;
+            g.v0 *= scale;
+            g.u1 *= scale;
+            g.v1 *= scale;
+        }
+        self.pixels = new_pixels;
+        self.atlas_size = new_size;
+        self.dirty = true;
+    }
+
+    /// Measures `(width_pt, line_height_pt)` of a single-line string in logical points.
+    pub fn measure_text(&mut self, text: &str, style: TextStyle) -> (f32, f32) {
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            let g = self.get_or_rasterize(ch, style);
+            w += g.advance_pt;
+        }
+        let lm = self.line_metrics_pt(style.family, style.size_pt);
+        (w, lm.line_height_pt)
+    }
+
+    /// Lays out a string at `(x, y)` in viewport-local logical points, snapping to physical pixels,
+    /// and appends textured glyph quad instances into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        style: TextStyle,
+        anchor: TextAnchor,
+        color: [f32; 4],
+        out: &mut Vec<TextInstance>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let (tot_w, line_h) = self.measure_text(text, style);
+
+        let raw_x = match anchor {
+            TextAnchor::W | TextAnchor::NW | TextAnchor::SW => x,
+            TextAnchor::E | TextAnchor::NE | TextAnchor::SE => x - tot_w,
+            TextAnchor::Center | TextAnchor::N | TextAnchor::S => x - tot_w * 0.5,
+        };
+        let raw_y = match anchor {
+            TextAnchor::N | TextAnchor::NW | TextAnchor::NE => y,
+            TextAnchor::S | TextAnchor::SW | TextAnchor::SE => y - line_h,
+            TextAnchor::Center | TextAnchor::W | TextAnchor::E => y - line_h * 0.5,
+        };
+
+        let dpr = self.dpr;
+        let snap = |v: f32| (v * dpr).round() / dpr;
+
+        let mut pen_x = snap(raw_x);
+        let pen_y = snap(raw_y);
+
+        for ch in text.chars() {
+            let g = self.get_or_rasterize(ch, style);
+            if g.width_pt > 0.0 && g.height_pt > 0.0 {
+                let x0 = snap(pen_x + g.offset_x_pt);
+                let y0 = snap(pen_y + g.offset_y_pt);
+                let x1 = x0 + g.width_pt;
+                let y1 = y0 + g.height_pt;
+                out.push(TextInstance {
+                    rect: [x0, y0, x1, y1],
+                    uv_rect: [g.u0, g.v0, g.u1, g.v1],
+                    color,
+                });
+            }
+            pen_x += g.advance_pt;
+        }
+    }
+
+    /// Uploads the CPU `R8Unorm` atlas buffer to a `wgpu::Texture` if dirty or uninitialized,
+    /// and returns the active texture bind group (`@group(1)`).
+    pub fn sync_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bind_group_layout: &wgpu::BindGroupLayout,
+    ) -> &wgpu::BindGroup {
+        let needs_realloc = self
+            .gpu
+            .as_ref()
+            .is_none_or(|g| g.allocated_size != self.atlas_size);
+
+        if needs_realloc {
+            let size = self.atlas_size;
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gms_glyph_atlas_r8"),
+                size: wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("gms_glyph_atlas_sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                mipmap_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gms_glyph_atlas_bind_group"),
+                layout: bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            self.gpu = Some(GpuAtlasResources {
+                allocated_size: size,
+                _texture: texture,
+                _view: view,
+                _sampler: sampler,
+                bind_group,
+            });
+            self.dirty = true;
+        }
+
+        if self.dirty {
+            if let Some(gpu) = &self.gpu {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &gpu._texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.atlas_size),
+                        rows_per_image: Some(self.atlas_size),
+                    },
+                    wgpu::Extent3d {
+                        width: self.atlas_size,
+                        height: self.atlas_size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            self.dirty = false;
+        }
+
+        &self.gpu.as_ref().expect("gpu atlas initialized").bind_group
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_atlas_rasterizes_and_grows_on_dpr() {
+        let mut atlas = GlyphAtlas::new();
+        assert_eq!(atlas.atlas_size(), 512);
+        let mut instances = Vec::new();
+        atlas.layout_text(
+            10.0,
+            20.0,
+            "C1 P# @Gear(3) 100%",
+            TextStyle::mono_bold(8),
+            TextAnchor::W,
+            [1.0, 1.0, 1.0, 1.0],
+            &mut instances,
+        );
+        // Space has 0x0 bitmap so 16 visible glyphs out of 19 chars
+        assert!(instances.len() >= 15);
+        assert!(atlas.cached_glyph_count() >= 14);
+        assert!(atlas.is_dirty());
+        assert!(atlas.pixels().iter().any(|&b| b > 0));
+
+        // DPR change invalidates and re-rasterizes cleanly
+        atlas.set_dpr(2.0);
+        assert_eq!(atlas.cached_glyph_count(), 0);
+        let mut hi_dpi = Vec::new();
+        atlas.layout_text(
+            10.0,
+            20.0,
+            "Pitch / Drum",
+            TextStyle::sans_bold(8),
+            TextAnchor::Center,
+            [0.0, 1.0, 0.8, 1.0],
+            &mut hi_dpi,
+        );
+        assert!(hi_dpi.len() >= 10);
+    }
+}

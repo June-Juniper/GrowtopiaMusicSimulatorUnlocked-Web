@@ -1,0 +1,828 @@
+//! Web Audio API engine (`wasm32`) and native audio stub (`#[cfg(not(target_arch = "wasm32"))]`).
+//!
+//! Features:
+//! - Instant `0ms` procedural `SampleBank` fallback on startup
+//! - Async `fetch("assets/notes.zip")` + `IndexedDB` cache keyed by `(zip_sha256, sample_rate)`
+//! - `AudioContext` lazy resume on first user gesture
+//! - Hardware-timed `AudioBufferSourceNode` playback & looping with `audio_ctx.current_time()` clock
+//! - Inline Blob-registered `AudioWorkletProcessor` (`gms-click-processor`) with pooled fallback
+//!   for zero-latency `audition_single_cell` click auditioning
+
+use std::cell::RefCell;
+use std::rc::Rc;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Weak;
+
+use gms_audio::bank::{format_bank_cache_key, sha256_hex, SampleBank};
+#[cfg(target_arch = "wasm32")]
+use gms_audio::bank::normalize_sample_key;
+use gms_audio::render::{
+    audition_single_cell, try_render_gmsu_slice_pcm, AudioSliceBuffer, SliceRenderOptions,
+};
+use gms_core_public::models::gmsu::GMSUProject;
+
+#[cfg(target_arch = "wasm32")]
+use crate::storage::{idb_get_bytes, idb_put_bytes, IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY, NOTES_ZIP_SHA_KEY};
+
+/// Status of the asynchronous `SampleBank` loader.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SampleBankStatus {
+    ProceduralFallback,
+    Loading(String),
+    Loaded {
+        count: usize,
+        source: String,
+        cache_key: String,
+    },
+    Error(String),
+}
+
+impl SampleBankStatus {
+    pub fn badge_text(&self) -> String {
+        match self {
+            Self::ProceduralFallback => "Built-in Synth".to_string(),
+            Self::Loading(msg) => format!("Loading: {msg}"),
+            Self::Loaded { count, .. } => format!("Samples: {count} WAVs"),
+            Self::Error(_) => "Synth Fallback (Err)".to_string(),
+        }
+    }
+}
+
+/// Active playback clock metadata used to drive the 120 Hz sequencer playhead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackClock {
+    pub start_ctx_time: f64,
+    pub origin_song_sec: f64,
+    pub total_duration_sec: f64,
+    pub loop_enabled: bool,
+    pub loop_span_sec: f64,
+    pub is_range_loop: bool,
+}
+
+/// Shared audio engine state held by `GmsWebStudioApp` (`Rc<RefCell<...>>` for async callbacks).
+pub struct WebAudioEngine {
+    pub bank: SampleBank,
+    pub status: SampleBankStatus,
+    pub sample_rate: u32,
+    pub playback: Option<PlaybackClock>,
+    #[cfg(target_arch = "wasm32")]
+    backend: WasmAudioBackend,
+}
+
+impl WebAudioEngine {
+    pub fn new(sample_rate: u32) -> Rc<RefCell<Self>> {
+        let sr = sample_rate.clamp(8000, 192000);
+        let engine = Rc::new(RefCell::new(Self {
+            bank: SampleBank::new(sr),
+            status: SampleBankStatus::ProceduralFallback,
+            sample_rate: sr,
+            playback: None,
+            #[cfg(target_arch = "wasm32")]
+            backend: WasmAudioBackend::default(),
+        }));
+        #[cfg(target_arch = "wasm32")]
+        register_audio_gesture_unlock(&engine);
+        engine
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    /// Resumes `AudioContext` on user gesture (and initializes the inline `AudioWorkletProcessor`).
+    pub fn resume_on_gesture(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.backend.ensure_context_and_worklet(self.sample_rate);
+    }
+
+    /// Stops any active song or slice playback immediately.
+    pub fn stop(&mut self) {
+        self.playback = None;
+        #[cfg(target_arch = "wasm32")]
+        self.backend.stop_active_source();
+    }
+
+    /// Updates sample rate if changed in Preferences; resets to procedural fallback until reloaded.
+    pub fn set_sample_rate(&mut self, new_sr: u32) {
+        let clamped = new_sr.clamp(8000, 192000);
+        if clamped == self.sample_rate {
+            return;
+        }
+        self.stop();
+        self.sample_rate = clamped;
+        self.bank = SampleBank::new(clamped);
+        self.status = SampleBankStatus::ProceduralFallback;
+        #[cfg(target_arch = "wasm32")]
+        self.backend.reset_context();
+    }
+
+    /// Plays interleaved stereo `f32` PCM (`[L0, R0, ...]`) via Web Audio `AudioBufferSourceNode`.
+    pub fn play_stereo_f32(
+        &mut self,
+        stereo_interleaved: &[f32],
+        sample_rate: u32,
+        origin_song_sec: f64,
+        loop_enabled: bool,
+        loop_span_sec: f64,
+        is_range_loop: bool,
+    ) -> Result<(), String> {
+        self.stop();
+        if stereo_interleaved.len() < 2 {
+            return Err("Empty audio buffer".to_string());
+        }
+        let total_duration_sec = (stereo_interleaved.len() / 2) as f64 / sample_rate.max(1) as f64;
+        let eff_loop_span = if loop_span_sec > 0.05 {
+            loop_span_sec.min(total_duration_sec)
+        } else {
+            total_duration_sec
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx_time = self.backend.play_stereo_buffer(
+                self.sample_rate,
+                stereo_interleaved,
+                sample_rate,
+                loop_enabled,
+                eff_loop_span,
+            )?;
+            self.playback = Some(PlaybackClock {
+                start_ctx_time: ctx_time,
+                origin_song_sec,
+                total_duration_sec,
+                loop_enabled,
+                loop_span_sec: eff_loop_span,
+                is_range_loop,
+            });
+            Ok(())
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (
+                origin_song_sec,
+                total_duration_sec,
+                loop_enabled,
+                eff_loop_span,
+                is_range_loop,
+            );
+            Err("Web Audio playback is only active in wasm32 browser builds".to_string())
+        }
+    }
+
+    /// Plays a 16-bit stereo `AudioSliceBuffer` produced by `render_gmsu_slice_pcm`.
+    pub fn play_slice_buffer(
+        &mut self,
+        slice: &AudioSliceBuffer,
+        origin_song_sec: f64,
+        loop_enabled: bool,
+    ) -> Result<(), String> {
+        let pcm = slice.to_pcm();
+        let mut stereo_f32 = Vec::with_capacity(pcm.len() / 2);
+        for &[b0, b1] in pcm.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes([b0, b1]) as f32 / 32768.0;
+            stereo_f32.push(s);
+        }
+        let span = slice.duration_seconds.max(0.1);
+        self.play_stereo_f32(
+            &stereo_f32,
+            slice.sample_rate,
+            origin_song_sec,
+            loop_enabled,
+            span,
+            true,
+        )
+    }
+
+    /// Auditions a 4-bar (or custom tick window) slice of a `GMSUProject` for MIDI Import Studio.
+    pub fn audition_gmsu_slice(
+        &mut self,
+        project: &GMSUProject,
+        opts: SliceRenderOptions,
+        loop_enabled: bool,
+    ) -> Result<AudioSliceBuffer, String> {
+        let slice = try_render_gmsu_slice_pcm(project, &self.bank, opts)
+            .map_err(|e| format!("Audio slice render error: {e}"))?;
+        let origin_sec = project.tick_to_seconds(slice.start_tick as f64);
+        self.play_slice_buffer(&slice, origin_sec, loop_enabled)?;
+        Ok(slice)
+    }
+
+    /// Low-latency click auditioning for a single note or 5-slot AudioGear cell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn audition_cell(
+        &mut self,
+        note_id: u8,
+        row_y: u8,
+        vol_pct: u8,
+        gear_data: Option<&[u8]>,
+        dur_ticks: Option<u32>,
+        step_ticks: Option<u32>,
+        sec_per_tick: Option<f64>,
+    ) {
+        let Some(samples) = audition_single_cell(
+            &self.bank,
+            note_id,
+            row_y,
+            vol_pct,
+            gear_data,
+            dur_ticks,
+            step_ticks,
+            sec_per_tick,
+        ) else {
+            return;
+        };
+        #[cfg(target_arch = "wasm32")]
+        if samples.len() >= 2 {
+            self.backend
+                .play_click_samples(self.sample_rate, &samples, self.bank.sample_rate());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = samples;
+    }
+
+    /// Returns the current playback song time in seconds using hardware `AudioContext.currentTime()`,
+    /// or `None` if stopped (automatically clearing `self.playback` once non-looping playback ends).
+    pub fn poll_song_seconds(&mut self) -> Option<f64> {
+        let clk = self.playback.as_ref()?.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let now = self.backend.current_time();
+            let elapsed = (now - clk.start_ctx_time).max(0.0);
+            if clk.loop_enabled {
+                let span = clk.loop_span_sec.max(0.05);
+                let pos = elapsed % span;
+                Some(clk.origin_song_sec + pos)
+            } else if elapsed >= clk.total_duration_sec {
+                self.stop();
+                None
+            } else {
+                Some(clk.origin_song_sec + elapsed)
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = clk;
+            None
+        }
+    }
+
+    /// Loads `notes.zip` bytes synchronously into `SampleBank`, returning `(count, cache_key)`.
+    pub fn load_zip_bytes_sync(
+        &mut self,
+        zip_bytes: &[u8],
+        source_label: &str,
+    ) -> Result<(usize, String), String> {
+        let mut bank = SampleBank::new(self.sample_rate);
+        let count = bank
+            .load_zip_bytes(zip_bytes)
+            .map_err(|e| format!("notes.zip decode error: {e}"))?;
+        let sha = bank
+            .zip_sha256()
+            .map(str::to_string)
+            .unwrap_or_else(|| sha256_hex(zip_bytes));
+        let cache_key = format_bank_cache_key(&sha, self.sample_rate);
+        self.bank = bank;
+        self.status = SampleBankStatus::Loaded {
+            count,
+            source: source_label.to_string(),
+            cache_key: cache_key.clone(),
+        };
+        Ok((count, cache_key))
+    }
+}
+
+/// Binary cache codec (`"GMSB"`) for storing pre-decoded `SampleBank` keyed by `(zip_sha256, sample_rate)`.
+fn encode_decoded_bank(bank: &SampleBank) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 * 1024 * 1024);
+    out.extend_from_slice(b"GMSB");
+    out.extend_from_slice(&bank.sample_rate().to_le_bytes());
+    let items: Vec<(&str, i32, &[f32])> = bank.samples_iter().collect();
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for (ikey, semi, samples) in items {
+        let kb = ikey.as_bytes();
+        out.push(kb.len().min(255) as u8);
+        out.extend_from_slice(&kb[..kb.len().min(255)]);
+        out.extend_from_slice(&semi.to_le_bytes());
+        out.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_decoded_bank(bytes: &[u8], expected_sr: u32, sha: &str, source: &str) -> Option<SampleBank> {
+    if bytes.len() < 12 || &bytes[..4] != b"GMSB" {
+        return None;
+    }
+    let sr = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if sr != expected_sr {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if count > gms_audio::bank::MAX_ZIP_ENTRIES {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut bank = SampleBank::new(sr);
+    for _ in 0..count {
+        let klen = *bytes.get(off)? as usize;
+        off = off.checked_add(1)?;
+        let k_end = off.checked_add(klen)?;
+        let kbytes = bytes.get(off..k_end)?;
+        off = k_end;
+        let key_str = std::str::from_utf8(kbytes).ok()?;
+        let static_key = normalize_sample_key(key_str);
+        let semi_end = off.checked_add(4)?;
+        let semi = i32::from_le_bytes(bytes.get(off..semi_end)?.try_into().ok()?);
+        off = semi_end;
+        let slen_end = off.checked_add(4)?;
+        let slen = u32::from_le_bytes(bytes.get(off..slen_end)?.try_into().ok()?) as usize;
+        if slen > gms_audio::riff::MAX_SAMPLE_FRAMES {
+            return None;
+        }
+        off = slen_end;
+        let byte_len = slen.checked_mul(4)?;
+        let s_end = off.checked_add(byte_len)?;
+        let sbytes = bytes.get(off..s_end)?;
+        off = s_end;
+        let mut samples = Vec::with_capacity(slen);
+        for &b in sbytes.as_chunks::<4>().0 {
+            samples.push(f32::from_le_bytes(b));
+        }
+        bank.insert_sample(static_key, semi, samples);
+    }
+    let _ = (sha, source);
+    if bank.sample_count() > 0 {
+        Some(bank)
+    } else {
+        None
+    }
+}
+
+/// Spawns async startup load of `assets/notes.zip` using IndexedDB cache keyed by `(zip_sha256, sample_rate)`.
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
+    let target_sr = engine.borrow().sample_rate;
+    engine.borrow_mut().status = SampleBankStatus::Loading("Checking cache...".to_string());
+
+    wasm_bindgen_futures::spawn_local(async move {
+        // 1. Check IndexedDB for cached SHA + decoded SampleBank at target_sr
+        if let Ok(Some(sha_bytes)) = idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_SHA_KEY).await {
+            if let Ok(sha) = String::from_utf8(sha_bytes) {
+                let cache_key = format_bank_cache_key(&sha, target_sr);
+                if let Ok(Some(decoded_bytes)) = idb_get_bytes(IDB_STORE_SAMPLES, &cache_key).await
+                {
+                    if let Some(bank) =
+                        decode_decoded_bank(&decoded_bytes, target_sr, &sha, "IndexedDB Cache")
+                    {
+                        let cnt = bank.sample_count();
+                        let mut eng = engine.borrow_mut();
+                        if eng.sample_rate == target_sr {
+                            eng.bank = bank;
+                            eng.status = SampleBankStatus::Loaded {
+                                count: cnt,
+                                source: "IndexedDB Cache".to_string(),
+                                cache_key,
+                            };
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Check IndexedDB for raw notes.zip bytes (e.g. sample rate changed after previous download)
+        let zip_bytes = match idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY).await {
+            Ok(Some(cached_zip)) => cached_zip,
+            _ => {
+                engine.borrow_mut().status =
+                    SampleBankStatus::Loading("Fetching assets/notes.zip...".to_string());
+                match fetch_notes_zip().await {
+                    Ok(bytes) => {
+                        let _ = idb_put_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY, &bytes).await;
+                        bytes
+                    }
+                    Err(err) => {
+                        engine.borrow_mut().status = SampleBankStatus::Error(err);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let sha = sha256_hex(&zip_bytes);
+        let _ = idb_put_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_SHA_KEY, sha.as_bytes()).await;
+
+        let encoded_cache = {
+            let mut eng = engine.borrow_mut();
+            if eng.sample_rate != target_sr {
+                return;
+            }
+            match eng.load_zip_bytes_sync(&zip_bytes, "assets/notes.zip") {
+                Ok((_, key)) => Some((key, encode_decoded_bank(&eng.bank))),
+                Err(err) => {
+                    eng.status = SampleBankStatus::Error(err);
+                    None
+                }
+            }
+        };
+
+        if let Some((cache_key, encoded)) = encoded_cache {
+            let _ = idb_put_bytes(IDB_STORE_SAMPLES, &cache_key, &encoded).await;
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_load_default_sample_bank(_engine: Rc<RefCell<WebAudioEngine>>) {}
+
+/// Stores a user-uploaded `notes.zip` into the engine and persists it to IndexedDB under `(sha256, sample_rate)`.
+pub fn load_custom_notes_zip(
+    engine: Rc<RefCell<WebAudioEngine>>,
+    zip_bytes: Vec<u8>,
+    source_name: String,
+) -> Result<(usize, String), String> {
+    let (count, cache_key, encoded, sha) = {
+        let mut eng = engine.borrow_mut();
+        let (count, cache_key) = eng.load_zip_bytes_sync(&zip_bytes, &source_name)?;
+        let encoded = encode_decoded_bank(&eng.bank);
+        let sha = sha256_hex(&zip_bytes);
+        (count, cache_key, encoded, sha)
+    };
+
+    let cache_key_bg = cache_key.clone();
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = idb_put_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY, &zip_bytes).await;
+        let _ = idb_put_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_SHA_KEY, sha.as_bytes()).await;
+        let _ = idb_put_bytes(IDB_STORE_SAMPLES, &cache_key_bg, &encoded).await;
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (&encoded, &sha, &cache_key_bg);
+
+    Ok((count, cache_key))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_notes_zip() -> Result<Vec<u8>, String> {
+    use gloo_net::http::Request;
+    let resp = Request::get("assets/notes.zip")
+        .send()
+        .await
+        .map_err(|e| format!("Fetch assets/notes.zip failed: {e}"))?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(format!("HTTP {} fetching assets/notes.zip", resp.status()));
+    }
+    resp.binary()
+        .await
+        .map_err(|e| format!("Failed reading assets/notes.zip bytes: {e}"))
+}
+
+// ============================================================================
+// WASM Web Audio API + Inline Blob AudioWorkletProcessor Backend
+// ============================================================================
+
+#[cfg(target_arch = "wasm32")]
+const CLICK_WORKLET_JS: &str = r#"
+class GmsClickProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.voices = [];
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (d && d.l && d.r) {
+        this.voices.push({ l: d.l, r: d.r, pos: 0 });
+        if (this.voices.length > 24) this.voices.shift();
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out.length > 1 ? out[1] : out[0];
+    outL.fill(0);
+    if (outR !== outL) outR.fill(0);
+    for (let v = this.voices.length - 1; v >= 0; v--) {
+      const voice = this.voices[v];
+      const len = voice.l.length;
+      const p = voice.pos;
+      const n = Math.min(outL.length, len - p);
+      for (let i = 0; i < n; i++) {
+        outL[i] += voice.l[p + i];
+        if (outR !== outL) outR[i] += voice.r[p + i];
+      }
+      voice.pos = p + n;
+      if (voice.pos >= len) {
+        this.voices.splice(v, 1);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('gms-click-processor', GmsClickProcessor);
+"#;
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct WasmAudioBackend {
+    ctx: Option<web_sys::AudioContext>,
+    master_gain: Option<web_sys::GainNode>,
+    active_source: Option<web_sys::AudioBufferSourceNode>,
+    worklet_node: Rc<RefCell<Option<web_sys::AudioWorkletNode>>>,
+    worklet_init_started: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmAudioBackend {
+    fn reset_context(&mut self) {
+        self.stop_active_source();
+        if let Some(ctx) = self.ctx.take() {
+            let _ = ctx.close();
+        }
+        self.master_gain = None;
+        *self.worklet_node.borrow_mut() = None;
+        self.worklet_init_started = false;
+    }
+
+    fn ensure_context(&mut self, sample_rate: u32) -> Result<web_sys::AudioContext, String> {
+        if let Some(ref ctx) = self.ctx {
+            let state_str = js_sys::Reflect::get(ctx, &"state".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            if state_str == "closed" {
+                self.reset_context();
+            } else {
+                if state_str != "running" {
+                    let _ = ctx.resume();
+                }
+                return Ok(ctx.clone());
+            }
+        }
+        let opts = web_sys::AudioContextOptions::new();
+        opts.set_sample_rate(sample_rate as f32);
+        let ctx = web_sys::AudioContext::new_with_context_options(&opts)
+            .or_else(|_| web_sys::AudioContext::new())
+            .map_err(|e| format!("AudioContext init failed: {e:?}"))?;
+        let gain = ctx
+            .create_gain()
+            .map_err(|e| format!("create_gain failed: {e:?}"))?;
+        gain.gain().set_value(0.95);
+        gain.connect_with_audio_node(&ctx.destination())
+            .map_err(|e| format!("gain connect failed: {e:?}"))?;
+        let _ = ctx.resume();
+        self.master_gain = Some(gain);
+        self.ctx = Some(ctx.clone());
+        Ok(ctx)
+    }
+
+    fn ensure_context_and_worklet(&mut self, sample_rate: u32) {
+        let Ok(ctx) = self.ensure_context(sample_rate) else {
+            return;
+        };
+        if self.worklet_init_started {
+            return;
+        }
+        self.worklet_init_started = true;
+        let Ok(worklet) = ctx.audio_worklet() else {
+            return;
+        };
+
+        let parts = js_sys::Array::new();
+        parts.push(&wasm_bindgen::JsValue::from_str(CLICK_WORKLET_JS));
+        let bag = web_sys::BlobPropertyBag::new();
+        bag.set_type("text/javascript");
+        let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag) else {
+            return;
+        };
+        let Ok(blob_url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+            return;
+        };
+        let Ok(promise) = worklet.add_module(&blob_url) else {
+            let _ = web_sys::Url::revoke_object_url(&blob_url);
+            return;
+        };
+
+        let gain_opt = self.master_gain.clone();
+        let slot = self.worklet_node.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = wasm_bindgen_futures::JsFuture::from(promise).await;
+            let _ = web_sys::Url::revoke_object_url(&blob_url);
+            if res.is_ok() {
+                if let Ok(node) = web_sys::AudioWorkletNode::new(&ctx, "gms-click-processor") {
+                    if let Some(gain) = gain_opt {
+                        let _ = node.connect_with_audio_node(&gain);
+                    } else {
+                        let _ = node.connect_with_audio_node(&ctx.destination());
+                    }
+                    *slot.borrow_mut() = Some(node);
+                }
+            }
+        });
+    }
+
+    fn stop_active_source(&mut self) {
+        if let Some(src) = self.active_source.take() {
+            #[allow(deprecated)]
+            let _ = src.stop();
+            let _ = src.disconnect();
+        }
+    }
+
+    fn current_time(&self) -> f64 {
+        self.ctx.as_ref().map(|c| c.current_time()).unwrap_or(0.0)
+    }
+
+    fn play_stereo_buffer(
+        &mut self,
+        ctx_sr: u32,
+        stereo_interleaved: &[f32],
+        buffer_sr: u32,
+        loop_enabled: bool,
+        loop_end_sec: f64,
+    ) -> Result<f64, String> {
+        self.ensure_context_and_worklet(ctx_sr);
+        let ctx = self.ensure_context(ctx_sr)?;
+        self.stop_active_source();
+
+        let frames = stereo_interleaved.len() / 2;
+        let audio_buf = ctx
+            .create_buffer(2, frames as u32, buffer_sr.max(1) as f32)
+            .map_err(|e| format!("create_buffer failed: {e:?}"))?;
+
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        for &[l, r] in stereo_interleaved.as_chunks::<2>().0 {
+            left.push(l);
+            right.push(r);
+        }
+        audio_buf
+            .copy_to_channel(&left, 0)
+            .map_err(|e| format!("copy_to_channel(0) failed: {e:?}"))?;
+        audio_buf
+            .copy_to_channel(&right, 1)
+            .map_err(|e| format!("copy_to_channel(1) failed: {e:?}"))?;
+
+        let src = ctx
+            .create_buffer_source()
+            .map_err(|e| format!("create_buffer_source failed: {e:?}"))?;
+        src.set_buffer(Some(&audio_buf));
+        if loop_enabled {
+            src.set_loop(true);
+            src.set_loop_start(0.0);
+            src.set_loop_end(loop_end_sec.max(0.05));
+        }
+
+        if let Some(ref gain) = self.master_gain {
+            src.connect_with_audio_node(gain)
+                .map_err(|e| format!("connect gain failed: {e:?}"))?;
+        } else {
+            src.connect_with_audio_node(&ctx.destination())
+                .map_err(|e| format!("connect destination failed: {e:?}"))?;
+        }
+
+        let start_time = ctx.current_time();
+        src.start_with_when(start_time)
+            .map_err(|e| format!("AudioBufferSourceNode.start failed: {e:?}"))?;
+        self.active_source = Some(src);
+        Ok(start_time)
+    }
+
+    fn play_click_samples(&mut self, ctx_sr: u32, stereo_interleaved: &[f32], buffer_sr: u32) {
+        self.ensure_context_and_worklet(ctx_sr);
+        let frames = stereo_interleaved.len() / 2;
+        if frames == 0 {
+            return;
+        }
+
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        for &[l, r] in stereo_interleaved.as_chunks::<2>().0 {
+            left.push(l);
+            right.push(r);
+        }
+
+        // Prefer inline Blob-registered AudioWorkletProcessor when ready and sample rates match.
+        if buffer_sr == ctx_sr {
+            if let Some(ref node) = *self.worklet_node.borrow() {
+                if let Ok(port) = node.port() {
+                    let obj = js_sys::Object::new();
+                    let l_arr = js_sys::Float32Array::from(left.as_slice());
+                    let r_arr = js_sys::Float32Array::from(right.as_slice());
+                    let _ = js_sys::Reflect::set(
+                        &obj,
+                        &wasm_bindgen::JsValue::from_str("l"),
+                        &l_arr.into(),
+                    );
+                    let _ = js_sys::Reflect::set(
+                        &obj,
+                        &wasm_bindgen::JsValue::from_str("r"),
+                        &r_arr.into(),
+                    );
+                    if port.post_message(&obj).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Fallback: immediate one-shot AudioBufferSourceNode connected to master_gain.
+        let Ok(ctx) = self.ensure_context(ctx_sr) else {
+            return;
+        };
+        let Ok(buf) = ctx.create_buffer(2, frames as u32, buffer_sr.max(1) as f32) else {
+            return;
+        };
+        if buf.copy_to_channel(&left, 0).is_err() || buf.copy_to_channel(&right, 1).is_err() {
+            return;
+        }
+        let Ok(src) = ctx.create_buffer_source() else {
+            return;
+        };
+        src.set_buffer(Some(&buf));
+        if let Some(ref gain) = self.master_gain {
+            let _ = src.connect_with_audio_node(gain);
+        } else {
+            let _ = src.connect_with_audio_node(&ctx.destination());
+        }
+        let _ = src.start();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static AUDIO_ENGINES_FOR_GESTURE: RefCell<Vec<Weak<RefCell<WebAudioEngine>>>> =
+        const { RefCell::new(Vec::new()) };
+    static GESTURE_LISTENERS_INSTALLED: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// Registers an engine so synchronous DOM user gestures (`touchstart`, `touchend`, `pointerdown`,
+/// `mousedown`, `click`, `keydown`) unlock/resume `AudioContext` reliably on iOS Safari & mobile Chrome.
+#[cfg(target_arch = "wasm32")]
+fn register_audio_gesture_unlock(engine: &Rc<RefCell<WebAudioEngine>>) {
+    AUDIO_ENGINES_FOR_GESTURE.with(|list| {
+        let mut guard = list.borrow_mut();
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Rc::downgrade(engine));
+    });
+
+    let already_installed = GESTURE_LISTENERS_INSTALLED.with(|flag| {
+        let mut f = flag.borrow_mut();
+        if *f {
+            true
+        } else {
+            *f = true;
+            false
+        }
+    });
+    if already_installed {
+        return;
+    }
+
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast as _;
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+
+    let unlock_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+        AUDIO_ENGINES_FOR_GESTURE.with(|list| {
+            let mut engines = list.borrow_mut();
+            engines.retain(|w| {
+                if let Some(rc) = w.upgrade() {
+                    if let Ok(mut eng) = rc.try_borrow_mut() {
+                        eng.resume_on_gesture();
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        });
+    });
+
+    let opts = web_sys::AddEventListenerOptions::new();
+    opts.set_capture(true);
+    opts.set_passive(true);
+    for evt in [
+        "touchstart",
+        "touchend",
+        "pointerdown",
+        "mousedown",
+        "click",
+        "keydown",
+    ] {
+        let _ = window.add_event_listener_with_callback_and_add_event_listener_options(
+            evt,
+            unlock_cb.as_ref().unchecked_ref(),
+            &opts,
+        );
+    }
+    unlock_cb.forget();
+}
