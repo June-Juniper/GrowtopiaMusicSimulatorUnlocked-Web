@@ -33,7 +33,7 @@ All source code in this repository is licensed under the **GNU General Public Li
 See [`LICENSE`](LICENSE).
 
 ## Credits & Attribution
-Built on the Growtopia music simulator community work (MyLegGuy, HonestyCow, D.RS, Bonk, [`ideal-fire/GrowtopiaMusicSimulatorFinal`](https://github.com/ideal-fire/GrowtopiaMusicSimulatorFinal)) and referencing [`Kixdev/GrowtopiaMusicSimulatorFinal-Web`](https://github.com/Kixdev/GrowtopiaMusicSimulatorFinal-Web) (`https://kixnoway.com`).
+Includes files and format conventions adapted/transformed from [`Kixdev/GrowtopiaMusicSimulatorFinal-Web`](https://github.com/Kixdev/GrowtopiaMusicSimulatorFinal-Web) (`https://kixnoway.com`, `GPL-3.0-or-later`), building on foundational Growtopia music simulator community work (MyLegGuy, Bonk). UI, theming, Rust/WebAssembly studio engine, and `.GMSU` workflows are original to GMSU Unlocked Studio.
 See [`CREDITS.md`](CREDITS.md).
 
 ## Notice & Assets

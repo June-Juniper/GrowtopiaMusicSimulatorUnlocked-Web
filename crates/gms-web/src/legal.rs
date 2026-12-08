@@ -6,8 +6,6 @@ use egui::{RichText, Ui};
 pub const UBISOFT_GROWTOPIA_FAQ_URL: &str =
     "https://ubisoft-mobile.helpshift.com/hc/en/26-growtopia/faq/977-ubisoft-has-the-legal-rights-to-every-single-part-of-growtopia/";
 pub const UBISOFT_VIDEO_POLICY_URL: &str = "https://www.ubisoft.com/legal/documents/videopolicy";
-pub const UPSTREAM_GMSF_URL: &str =
-    "https://github.com/ideal-fire/GrowtopiaMusicSimulatorFinal";
 pub const PROJECT_REPO_URL: &str =
     "https://github.com/June-Juniper/GrowtopiaMusicSimulatorUnlocked-Web";
 pub const REFERENCE_GMSF_WEB_URL: &str =
@@ -251,10 +249,11 @@ fn show_notice_tab(ui: &mut Ui) {
 }
 
 fn show_credits_tab(ui: &mut Ui) {
-    section_heading(ui, "Growtopia Music Simulator Community Credits");
+    section_heading(ui, "Upstream & Community Credits");
     ui.label(
-        "GMSU Unlocked Studio builds on foundational research, sound matching, and workflows \
-         pioneered by the Growtopia music simulator community:",
+        "GMSU Unlocked Studio Web includes files and format conventions adapted/transformed from \
+         Kixdev / GrowtopiaMusicSimulatorFinal-Web (kixnoway.com, GPL-3.0-or-later, modified 2026), \
+         building on foundational Growtopia music simulator community work:",
     );
     ui.add_space(4.0);
 
@@ -264,9 +263,8 @@ fn show_credits_tab(ui: &mut Ui) {
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for (author, role) in [
-                ("MyLegGuy", "Programming"),
-                ("HonestyCow", "Sound Matching"),
-                ("D.RS", "Theme"),
+                ("Kixdev", "GrowtopiaMusicSimulatorFinal-Web (adapted files, GPL-3.0-or-later)"),
+                ("MyLegGuy", "Original GMSF Programming & Format"),
                 ("Bonk", "BPM Formula"),
             ] {
                 ui.label(RichText::new(author).strong());
@@ -275,14 +273,7 @@ fn show_credits_tab(ui: &mut Ui) {
             }
         });
 
-    section_heading(ui, "Community Reference Projects");
-    ui.horizontal_wrapped(|ui| {
-        ui.label("•");
-        ui.hyperlink_to(
-            "ideal-fire / GrowtopiaMusicSimulatorFinal",
-            UPSTREAM_GMSF_URL,
-        );
-    });
+    section_heading(ui, "Upstream Reference");
     ui.horizontal_wrapped(|ui| {
         ui.label("•");
         ui.hyperlink_to(
@@ -296,7 +287,8 @@ fn show_credits_tab(ui: &mut Ui) {
 
     section_heading(ui, "GMSU Unlocked Studio Web");
     ui.label(
-        "Open-source (GPL-3.0-or-later) Rust + WebAssembly studio client (eframe/egui + \
+        "Copyright (C) 2026 June-Juniper / GMSU Unlocked Studio Authors. Open-source \
+         (GPL-3.0-or-later) Rust + WebAssembly studio client (original UI, theming, eframe/egui + \
          egui-wgpu + Web Audio API) featuring dual-projection .GMSU Piano Roll and 14xW .GMSF \
          sheet editing, with optional separate server-side MIDI/Compact 5.1 services.",
     );
@@ -308,12 +300,12 @@ fn show_credits_tab(ui: &mut Ui) {
         );
     });
 
-    section_heading(ui, "Third-Party Open-Source Libraries & Icons");
+    section_heading(ui, "Third-Party Open-Source Libraries, Fonts & Icons");
     ui.label(
-        "The open-source client incorporates permissively licensed Rust crates (including eframe, \
-         egui, egui-wgpu, wgpu, serde, zip, flacenc, and fontdue) used under their respective \
-         open-source licenses. Favicon uses the music icon from MingCute Icon (Apache-2.0, \
-         adaptive light/dark fill).",
+        "The open-source client incorporates open-source Rust crates (including eframe, egui, \
+         egui-wgpu, wgpu, serde, zip, flacenc, and fontdue) used under their respective licenses, \
+         embedded egui default fonts (Hack: MIT, Ubuntu-Light: Ubuntu-font-1.0, NotoEmoji: OFL-1.1), \
+         and the music favicon from MingCute Icon (Apache-2.0, modified adaptive light/dark fill).",
     );
 }
 
@@ -361,17 +353,20 @@ fn show_license_tab(ui: &mut Ui) {
                 .strong(),
         );
         ui.label(
-            "All non-server client-side source code of GMSU Unlocked Studio Web is open-source \
-             under the GNU General Public License v3.0 or later.",
+            "Copyright (C) 2026 June-Juniper / GMSU Unlocked Studio Authors. All non-server \
+             client-side source code of GMSU Unlocked Studio Web is open-source under the GNU \
+             General Public License v3.0 or later (including portions adapted from \
+             Kixdev/GrowtopiaMusicSimulatorFinal-Web, modified 2026).",
         );
     });
 
     section_heading(ui, "1. Open-Source Client Scope");
     ui.label(
-        "The web UI, GPU sequencer renderer, client-side audio engine, and .GMSU/.GMSF/MIDI \
-         format codecs are free software: you can redistribute them and/or modify them under the \
-         terms of the GNU General Public License as published by the Free Software Foundation, \
-         either version 3 of the License, or (at your option) any later version.",
+        "The web UI, theming, GPU sequencer renderer, client-side audio engine, and \
+         .GMSU/.GMSF/MIDI format codecs are free software: you can redistribute them and/or \
+         modify them under the terms of the GNU General Public License as published by the Free \
+         Software Foundation, either version 3 of the License, or (at your option) any later \
+         version.",
     );
     ui.horizontal_wrapped(|ui| {
         ui.label("•");
@@ -387,7 +382,7 @@ fn show_license_tab(ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.label("•");
         ui.hyperlink_to(
-            "Kixdev / GrowtopiaMusicSimulatorFinal-Web",
+            "Upstream Adapted Source (GPL-3.0-or-later): Kixdev / GrowtopiaMusicSimulatorFinal-Web",
             REFERENCE_GMSF_WEB_URL,
         );
     });
