@@ -1,6 +1,7 @@
 //! Browser & native persistence (`localStorage` for `AppSettings`, `IndexedDB` for `notes.zip`
 //! cache and `.GMSU` autosave, HTML5 `<input type="file">` open, and `<a download>` Blob export).
 
+use crate::api::CustomImportPresetStore;
 use gms_core_public::settings::AppSettings;
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub const SETTINGS_STORAGE_KEY: &str = "gms_studio.settings.v1";
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub const API_URL_STORAGE_KEY: &str = "gms_studio.api_url.v1";
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const CUSTOM_IMPORT_PRESETS_STORAGE_KEY: &str = "gms_studio.import_presets.v1";
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub const IDB_NAME: &str = "gms_studio_db";
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -88,6 +91,35 @@ pub fn save_api_base_url(url: &str) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_api_base_url(_url: &str) {}
+
+/// Loads user-defined MIDI Import Studio presets & pinned default from `localStorage`.
+#[cfg(target_arch = "wasm32")]
+pub fn load_custom_import_presets() -> CustomImportPresetStore {
+    use gloo_storage::{LocalStorage, Storage as _};
+    match LocalStorage::get::<String>(CUSTOM_IMPORT_PRESETS_STORAGE_KEY) {
+        Ok(raw) => CustomImportPresetStore::from_json_str(&raw).unwrap_or_default(),
+        Err(_) => CustomImportPresetStore::default(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_custom_import_presets() -> CustomImportPresetStore {
+    CustomImportPresetStore::default()
+}
+
+/// Persists user-defined MIDI Import Studio presets & pinned default to `localStorage`.
+#[cfg(target_arch = "wasm32")]
+pub fn save_custom_import_presets(store: &CustomImportPresetStore) -> Result<(), String> {
+    use gloo_storage::{LocalStorage, Storage as _};
+    let json = store.to_json_pretty()?;
+    LocalStorage::set(CUSTOM_IMPORT_PRESETS_STORAGE_KEY, json)
+        .map_err(|e| format!("Failed to save custom import presets to localStorage: {e}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_custom_import_presets(_store: &CustomImportPresetStore) -> Result<(), String> {
+    Ok(())
+}
 
 // ============================================================================
 // HTML5 File Download (<a download> Blob) & Open (<input type="file">)

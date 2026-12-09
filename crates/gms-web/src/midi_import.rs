@@ -2,7 +2,7 @@
 //! porting `gms_studio/ui/midi_import_dialog.py`.
 //!
 //! Features:
-//! - 5 built-in presets (`MIDI_IMPORT_PRESETS`)
+//! - 5 built-in presets (`MIDI_IMPORT_PRESETS`) + user-defined custom presets (`localStorage` & JSON import/export)
 //! - Per-track enable/mute/solo/instrument/octave/semitone/volume/force_gear/base_midi controls
 //! - 350ms debounced `POST /api/import/stage` (via `gloo-timers` on WASM)
 //! - 3 `gms_renderer::import_canvases` diagnostic strips (`mini`, `pitch`, `heatmap`) + 14-row sheet preview
@@ -31,10 +31,14 @@ use gms_renderer::theme::{hex, instrument_color, ThemeMode};
 #[cfg(target_arch = "wasm32")]
 use crate::api::AnalyzeMidiRequest;
 use crate::api::{
-    decode_gmsf_b64, decode_gmsu_b64, encode_bytes_b64, AnalyzeTracksResponse, ApiClient,
+    decode_gmsf_b64, decode_gmsu_b64, encode_bytes_b64, is_builtin_import_preset_name,
+    AnalyzeTracksResponse, ApiClient, CustomImportPreset, CustomImportPresetStore,
     GridQuantizeConfigDto, ImportPresetDef, ImportStageRequest, ImportStageResponse,
     PreImportDiagnosticDto, TrackAnalysisDto, TrackImportConfigDto, DEFAULT_IMPORT_PRESET_NAME,
-    MIDI_IMPORT_PRESETS,
+    MAX_IMPORT_PRESETS_JSON_BYTES, MIDI_IMPORT_PRESETS,
+};
+use crate::storage::{
+    load_custom_import_presets, open_file_picker, save_custom_import_presets, trigger_file_download,
 };
 use crate::web_audio::WebAudioEngine;
 
@@ -68,6 +72,7 @@ pub enum MidiImportAsyncMsg {
     AnalyzeErr(String),
     StageOk { gen: u64, resp: ImportStageResponse },
     StageErr { gen: u64, err: String },
+    PresetsJsonLoaded { filename: String, bytes: Vec<u8> },
 }
 
 pub struct MidiImportState {
@@ -76,6 +81,10 @@ pub struct MidiImportState {
     pub midi_b64: String,
 
     pub preset_name: String,
+    pub custom_presets: CustomImportPresetStore,
+    pub save_preset_open: bool,
+    pub save_preset_name: String,
+    pub preset_feedback: Option<(bool, String)>,
     pub prefer_sideband: bool,
     pub fold_octave: bool,
     pub legacy_drums: bool,
@@ -123,11 +132,17 @@ impl MidiImportState {
     ) -> Self {
         let midi_b64 = encode_bytes_b64(&midi_bytes);
         let inbox = Rc::new(RefCell::new(Vec::new()));
+        let custom_presets = load_custom_import_presets();
+        let initial_preset_name = custom_presets.effective_default_name().to_string();
         let mut st = Self {
             open: true,
             filename: filename.clone(),
             midi_b64: midi_b64.clone(),
             preset_name: DEFAULT_IMPORT_PRESET_NAME.to_string(),
+            custom_presets,
+            save_preset_open: false,
+            save_preset_name: String::new(),
+            preset_feedback: None,
             prefer_sideband: true,
             fold_octave: false,
             legacy_drums: false,
@@ -160,7 +175,9 @@ impl MidiImportState {
             inbox: inbox.clone(),
             auditioning_slice: false,
         };
-        st.apply_preset(&MIDI_IMPORT_PRESETS[0], false);
+        if !st.apply_preset_by_name(&initial_preset_name, false) {
+            st.apply_preset(&MIDI_IMPORT_PRESETS[0], false);
+        }
         spawn_analyze(api.clone(), filename, midi_b64, inbox, ctx.clone());
         st
     }
@@ -180,6 +197,203 @@ impl MidiImportState {
         if trigger_stage {
             self.stage_generation = self.stage_generation.wrapping_add(1);
         }
+    }
+
+    pub fn apply_custom_preset(&mut self, p: &CustomImportPreset, trigger_stage: bool) {
+        self.preset_name = p.name.clone();
+        self.quantize.subdivision = p.subdivision.clone();
+        self.quantize.time_scale = p.time_scale;
+        self.quantize.quantize_mode = p.quantize_mode.clone();
+        self.quantize.velocity_cluster_step = p.vel_cluster;
+        self.quantize.normalize_lead_velocity = p.norm_lead;
+        self.quantize.sustain_roll_mode = p.sustain_roll.clone();
+        self.quantize.compress_empty_repeats = p.compress_repeats;
+        self.quantize.max_world_cols = p.max_world_cols;
+        self.fold_octave = p.fold_octave;
+        self.smart_drums = p.smart_drums;
+        self.smart_synths = p.smart_synths;
+        self.legacy_drums = p.legacy_drums;
+        self.prefer_sideband = p.prefer_sideband;
+        self.vel_tolerance = p.vel_tolerance;
+        match p.base_midi {
+            Some(bm) => {
+                self.global_base_midi_auto = false;
+                self.global_base_midi_val = bm.clamp(0, 127);
+            }
+            None => {
+                self.global_base_midi_auto = true;
+            }
+        }
+        if trigger_stage {
+            self.stage_generation = self.stage_generation.wrapping_add(1);
+        }
+    }
+
+    pub fn apply_preset_by_name(&mut self, name: &str, trigger_stage: bool) -> bool {
+        if let Some(builtin) = MIDI_IMPORT_PRESETS
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+        {
+            self.apply_preset(builtin, trigger_stage);
+            return true;
+        }
+        if let Some(custom) = self.custom_presets.find(name).cloned() {
+            self.apply_custom_preset(&custom, trigger_stage);
+            return true;
+        }
+        false
+    }
+
+    pub fn snapshot_as_custom_preset(&self, name: String) -> CustomImportPreset {
+        CustomImportPreset {
+            name,
+            subdivision: self.quantize.subdivision.clone(),
+            time_scale: self.quantize.time_scale,
+            quantize_mode: self.quantize.quantize_mode.clone(),
+            vel_cluster: self.quantize.velocity_cluster_step,
+            norm_lead: self.quantize.normalize_lead_velocity,
+            fold_octave: self.fold_octave,
+            smart_drums: self.smart_drums,
+            smart_synths: self.smart_synths,
+            legacy_drums: self.legacy_drums,
+            prefer_sideband: self.prefer_sideband,
+            vel_tolerance: self.vel_tolerance,
+            base_midi: if self.global_base_midi_auto {
+                None
+            } else {
+                Some(self.global_base_midi_val.clamp(0, 127))
+            },
+            sustain_roll: self.quantize.sustain_roll_mode.clone(),
+            compress_repeats: self.quantize.compress_empty_repeats,
+            max_world_cols: self.quantize.max_world_cols,
+        }
+    }
+
+    pub fn is_preset_modified(&self) -> bool {
+        if let Some(builtin) = MIDI_IMPORT_PRESETS
+            .iter()
+            .find(|p| p.name == self.preset_name)
+        {
+            return self.quantize.subdivision != builtin.subdivision
+                || (self.quantize.time_scale - builtin.time_scale).abs() > 1e-6
+                || self.quantize.velocity_cluster_step != builtin.vel_cluster
+                || self.quantize.normalize_lead_velocity != builtin.norm_lead
+                || self.quantize.sustain_roll_mode != builtin.sustain_roll
+                || self.quantize.compress_empty_repeats != builtin.compress_repeats
+                || self.fold_octave != builtin.fold_octave
+                || self.smart_drums != builtin.smart_drums
+                || self.smart_synths != builtin.smart_synths
+                || self.legacy_drums != builtin.legacy_drums;
+        }
+        if let Some(custom) = self.custom_presets.find(&self.preset_name) {
+            let cur_base = if self.global_base_midi_auto {
+                None
+            } else {
+                Some(self.global_base_midi_val.clamp(0, 127))
+            };
+            return self.quantize.subdivision != custom.subdivision
+                || (self.quantize.time_scale - custom.time_scale).abs() > 1e-6
+                || self.quantize.quantize_mode != custom.quantize_mode
+                || self.quantize.velocity_cluster_step != custom.vel_cluster
+                || self.quantize.normalize_lead_velocity != custom.norm_lead
+                || self.quantize.sustain_roll_mode != custom.sustain_roll
+                || self.quantize.compress_empty_repeats != custom.compress_repeats
+                || self.quantize.max_world_cols != custom.max_world_cols
+                || self.fold_octave != custom.fold_octave
+                || self.smart_drums != custom.smart_drums
+                || self.smart_synths != custom.smart_synths
+                || self.legacy_drums != custom.legacy_drums
+                || self.prefer_sideband != custom.prefer_sideband
+                || self.vel_tolerance != custom.vel_tolerance
+                || cur_base != custom.base_midi;
+        }
+        false
+    }
+
+    pub fn save_current_as_custom_preset(&mut self, name: String) -> Result<String, String> {
+        let preset = self.snapshot_as_custom_preset(name);
+        let saved_name = self.custom_presets.upsert(preset)?;
+        self.preset_name = saved_name.clone();
+        if let Err(err) = save_custom_import_presets(&self.custom_presets) {
+            self.preset_feedback = Some((true, err.clone()));
+            return Err(err);
+        }
+        self.save_preset_open = false;
+        self.preset_feedback = Some((false, format!("Saved preset '{saved_name}'.")));
+        Ok(saved_name)
+    }
+
+    pub fn delete_selected_custom_preset(&mut self) -> bool {
+        let target = self.preset_name.clone();
+        if is_builtin_import_preset_name(&target) {
+            return false;
+        }
+        if !self.custom_presets.delete(&target) {
+            return false;
+        }
+        let fallback = self.custom_presets.effective_default_name().to_string();
+        if !self.apply_preset_by_name(&fallback, false) {
+            self.apply_preset(&MIDI_IMPORT_PRESETS[0], false);
+        }
+        match save_custom_import_presets(&self.custom_presets) {
+            Ok(()) => {
+                self.preset_feedback = Some((false, format!("Deleted preset '{target}'.")));
+            }
+            Err(err) => {
+                self.preset_feedback = Some((true, err));
+            }
+        }
+        true
+    }
+
+    pub fn pin_selected_as_default(&mut self) -> Result<String, String> {
+        let target = self.preset_name.clone();
+        let canonical = self.custom_presets.set_default(&target)?;
+        if let Err(err) = save_custom_import_presets(&self.custom_presets) {
+            self.preset_feedback = Some((true, err.clone()));
+            return Err(err);
+        }
+        self.preset_feedback = Some((false, format!("Default preset set to '{canonical}'.")));
+        Ok(canonical)
+    }
+
+    pub fn export_custom_presets_json(&mut self) {
+        match self.custom_presets.to_json_pretty() {
+            Ok(json) => {
+                match trigger_file_download(
+                    "gms_import_presets.json",
+                    json.as_bytes(),
+                    "application/json",
+                ) {
+                    Ok(()) => {
+                        self.preset_feedback = Some((
+                            false,
+                            format!(
+                                "Exported {} custom preset(s).",
+                                self.custom_presets.presets.len()
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.preset_feedback = Some((true, err));
+                    }
+                }
+            }
+            Err(err) => {
+                self.preset_feedback = Some((true, err));
+            }
+        }
+    }
+
+    pub fn open_import_presets_picker(&self, ctx: &egui::Context) {
+        let inbox = self.inbox.clone();
+        let ctx_c = ctx.clone();
+        open_file_picker(".json,application/json", move |filename, bytes| {
+            inbox
+                .borrow_mut()
+                .push(MidiImportAsyncMsg::PresetsJsonLoaded { filename, bytes });
+            ctx_c.request_repaint();
+        });
     }
 
     fn build_stage_request(&self) -> ImportStageRequest {
@@ -387,6 +601,46 @@ impl MidiImportState {
                     self.error_text = Some(err.clone());
                     self.status_text = format!("Staging failed: {err}");
                 }
+                MidiImportAsyncMsg::PresetsJsonLoaded { filename, bytes } => {
+                    if bytes.len() > MAX_IMPORT_PRESETS_JSON_BYTES {
+                        self.preset_feedback = Some((
+                            true,
+                            format!(
+                                "{filename}: file exceeds maximum allowed size ({} KiB).",
+                                MAX_IMPORT_PRESETS_JSON_BYTES / 1024
+                            ),
+                        ));
+                        continue;
+                    }
+                    match String::from_utf8(bytes) {
+                        Ok(raw) => match CustomImportPresetStore::from_json_str(&raw) {
+                            Ok(incoming) => {
+                                let count = self.custom_presets.merge_from(incoming);
+                                match save_custom_import_presets(&self.custom_presets) {
+                                    Ok(()) => {
+                                        self.preset_feedback = Some((
+                                            false,
+                                            format!(
+                                                "Imported {count} custom preset(s) from {filename}."
+                                            ),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.preset_feedback = Some((true, err));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.preset_feedback =
+                                    Some((true, format!("{filename}: {err}")));
+                            }
+                        },
+                        Err(_) => {
+                            self.preset_feedback =
+                                Some((true, format!("{filename}: file is not valid UTF-8 JSON.")));
+                        }
+                    }
+                }
             }
         }
     }
@@ -469,26 +723,164 @@ pub fn show_midi_import_dialog(
         .show(ctx, |ui| {
             ui.set_max_width((max_w - 16.0).max(240.0));
             ui.set_max_height((max_h - 36.0).max(180.0));
-            // 1. Header Bar: Preset selector + global routing toggles
+            // 1. Header Bar: Preset selector + custom preset actions + global routing toggles
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Import Preset:").strong());
-                let prev_preset = state.preset_name.clone();
-                let preset_cb_w = ui.available_width().clamp(140.0, 270.0);
+                let is_modified = state.is_preset_modified();
+                let effective_default = state
+                    .custom_presets
+                    .effective_default_name()
+                    .to_string();
+                let selected_label = if is_modified {
+                    format!("{} *", state.preset_name)
+                } else {
+                    state.preset_name.clone()
+                };
+                let preset_cb_w = if stacked_mobile {
+                    ui.available_width().clamp(110.0, 220.0)
+                } else {
+                    ui.available_width().clamp(140.0, 270.0)
+                };
                 egui::ComboBox::from_id_salt("midi_import_preset")
-                    .selected_text(&state.preset_name)
+                    .selected_text(selected_label)
                     .width(preset_cb_w)
                     .show_ui(ui, |ui| {
                         for p in &MIDI_IMPORT_PRESETS {
-                            if ui
-                                .selectable_value(&mut state.preset_name, p.name.to_string(), p.name)
-                                .clicked()
-                                && prev_preset != p.name
+                            let label = if effective_default.eq_ignore_ascii_case(p.name) {
+                                format!("{} [Default]", p.name)
+                            } else {
+                                p.name.to_string()
+                            };
+                            let is_selected = state.preset_name == p.name;
+                            if ui.selectable_label(is_selected, label).clicked()
+                                && (!is_selected || is_modified)
                             {
                                 state.apply_preset(p, false);
+                                state.preset_feedback = None;
                                 trigger_stage = true;
                             }
                         }
+                        if !state.custom_presets.presets.is_empty() {
+                            ui.separator();
+                            ui.label(RichText::new("Custom Presets").small().weak());
+                            let custom_list = state.custom_presets.presets.clone();
+                            for cp in &custom_list {
+                                let label = if effective_default.eq_ignore_ascii_case(&cp.name) {
+                                    format!("{} [Default]", cp.name)
+                                } else {
+                                    cp.name.clone()
+                                };
+                                let is_selected =
+                                    state.preset_name.eq_ignore_ascii_case(&cp.name);
+                                if ui.selectable_label(is_selected, label).clicked()
+                                    && (!is_selected || is_modified)
+                                {
+                                    state.apply_custom_preset(cp, false);
+                                    state.preset_feedback = None;
+                                    trigger_stage = true;
+                                }
+                            }
+                        }
                     });
+
+                let is_custom_selected = !is_builtin_import_preset_name(&state.preset_name)
+                    && state.custom_presets.find(&state.preset_name).is_some();
+                let is_already_default =
+                    effective_default.eq_ignore_ascii_case(&state.preset_name);
+                let can_export = !state.custom_presets.presets.is_empty()
+                    || state.custom_presets.default_preset.is_some();
+
+                if stacked_mobile {
+                    ui.menu_button("Presets...", |ui| {
+                        if ui.button("Save Current...").clicked() {
+                            state.save_preset_open = true;
+                            state.save_preset_name = if is_custom_selected {
+                                state.preset_name.clone()
+                            } else {
+                                String::new()
+                            };
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(!is_already_default, egui::Button::new("Set as Default"))
+                            .clicked()
+                        {
+                            if let Err(err) = state.pin_selected_as_default() {
+                                state.preset_feedback = Some((true, err));
+                            }
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(is_custom_selected, egui::Button::new("Delete Selected"))
+                            .clicked()
+                        {
+                            if state.delete_selected_custom_preset() {
+                                trigger_stage = true;
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Import JSON...").clicked() {
+                            state.open_import_presets_picker(ctx);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(can_export, egui::Button::new("Export JSON..."))
+                            .clicked()
+                        {
+                            state.export_custom_presets_json();
+                            ui.close_menu();
+                        }
+                    });
+                } else {
+                    if ui
+                        .button("Save...")
+                        .on_hover_text("Save current import settings as a custom preset")
+                        .clicked()
+                    {
+                        state.save_preset_open = !state.save_preset_open;
+                        if state.save_preset_open {
+                            state.save_preset_name = if is_custom_selected {
+                                state.preset_name.clone()
+                            } else {
+                                String::new()
+                            };
+                        }
+                    }
+                    if ui
+                        .add_enabled(is_custom_selected, egui::Button::new("Delete"))
+                        .on_hover_text("Delete the currently selected custom preset")
+                        .clicked()
+                        && state.delete_selected_custom_preset()
+                    {
+                        trigger_stage = true;
+                    }
+                    if ui
+                        .add_enabled(!is_already_default, egui::Button::new("Set Default"))
+                        .on_hover_text(
+                            "Use the selected preset automatically when opening MIDI Import Studio",
+                        )
+                        .clicked()
+                    {
+                        if let Err(err) = state.pin_selected_as_default() {
+                            state.preset_feedback = Some((true, err));
+                        }
+                    }
+                    if ui
+                        .button("Import JSON")
+                        .on_hover_text("Import custom presets from a JSON file")
+                        .clicked()
+                    {
+                        state.open_import_presets_picker(ctx);
+                    }
+                    if ui
+                        .add_enabled(can_export, egui::Button::new("Export JSON"))
+                        .on_hover_text("Export custom presets and default choice to a JSON file")
+                        .clicked()
+                    {
+                        state.export_custom_presets_json();
+                    }
+                }
 
                 if ui
                     .checkbox(&mut state.prefer_sideband, "GMSF Sideband")
@@ -538,6 +930,47 @@ pub fn show_midi_import_dialog(
                     trigger_stage = true;
                 }
             });
+
+            if state.save_preset_open {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Save Preset As:").small().strong());
+                    let name_w = if stacked_mobile {
+                        (ui.available_width() - 120.0).clamp(110.0, 190.0)
+                    } else {
+                        190.0
+                    };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.save_preset_name)
+                            .desired_width(name_w)
+                            .hint_text("My Custom Preset"),
+                    );
+                    let submitted =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if submitted || ui.button("Save").clicked() {
+                        let name = state.save_preset_name.clone();
+                        if let Err(err) = state.save_current_as_custom_preset(name) {
+                            state.preset_feedback = Some((true, err));
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.save_preset_open = false;
+                    }
+                });
+            }
+
+            if let Some((is_err, msg)) = state.preset_feedback.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    let color = if is_err {
+                        hex("#f87171")
+                    } else {
+                        hex("#4ade80")
+                    };
+                    ui.label(RichText::new(msg).small().color(color));
+                    if ui.small_button("x").clicked() {
+                        state.preset_feedback = None;
+                    }
+                });
+            }
 
             ui.separator();
 
