@@ -1,5 +1,5 @@
 //! Mobile-friendly, theme-aware "Legal Notice, Credits & License" modal and
-//! subtle disclaimer strip for GMSU Unlocked Studio Web.
+//! subtle disclaimer strip for GMSU Studio Web.
 
 use egui::{RichText, Ui};
 
@@ -76,7 +76,7 @@ impl LegalDialogState {
                 let muted = ui.visuals().widgets.noninteractive.fg_stroke.color;
 
                 ui.label(
-                    RichText::new("GMSU Unlocked Studio — Web")
+                    RichText::new("GMSU Studio — Web")
                         .color(accent)
                         .strong()
                         .size(15.0),
@@ -200,7 +200,7 @@ fn show_notice_tab(ui: &mut Ui) {
         ui.label(RichText::new("Trademarks & Non-Affiliation").color(warn).strong());
         ui.label(
             "Growtopia and Ubisoft are trademarks and properties of their respective owners \
-             (Ubisoft Entertainment). GMSU Unlocked Studio Web is NOT affiliated with, \
+             (Ubisoft Entertainment). GMSU Studio Web is NOT affiliated with, \
              sponsored by, or endorsed by Ubisoft.",
         );
     });
@@ -221,7 +221,7 @@ fn show_notice_tab(ui: &mut Ui) {
 
     section_heading(ui, "Open-Source Client & Optional Remote Backend");
     ui.label(
-        "All non-server client-side source code of GMSU Unlocked Studio Web (web UI, GPU \
+        "All non-server client-side source code of GMSU Studio Web (web UI, GPU \
          sequencer renderer, client-side audio engine, and .GMSU/.GMSF/MIDI codecs) is \
          open-source under GNU GPL v3.0 or later (GPL-3.0-or-later). Optional remote \
          server-side processing services are operated separately over HTTP and are not part \
@@ -251,7 +251,7 @@ fn show_notice_tab(ui: &mut Ui) {
 fn show_credits_tab(ui: &mut Ui) {
     section_heading(ui, "Upstream & Community Credits");
     ui.label(
-        "GMSU Unlocked Studio Web includes files and format conventions adapted/transformed from \
+        "GMSU Studio Web includes files and format conventions adapted/transformed from \
          Kixdev / GrowtopiaMusicSimulatorFinal-Web (kixnoway.com, GPL-3.0-or-later, modified 2026), \
          building on foundational Growtopia music simulator community work:",
     );
@@ -285,9 +285,9 @@ fn show_credits_tab(ui: &mut Ui) {
         ui.label(")");
     });
 
-    section_heading(ui, "GMSU Unlocked Studio Web");
+    section_heading(ui, "GMSU Studio Web");
     ui.label(
-        "Copyright (C) 2026 June-Juniper / GMSU Unlocked Studio Authors. Open-source \
+        "Copyright (C) 2026 June-Juniper / GMSU Studio Authors. Open-source \
          (GPL-3.0-or-later) Rust + WebAssembly studio client (original UI, theming, eframe/egui + \
          egui-wgpu + Web Audio API) featuring dual-projection .GMSU Piano Roll and 14xW .GMSF \
          sheet editing, with optional separate server-side MIDI/Compact 5.1 services.",
@@ -316,7 +316,7 @@ fn show_assets_tab(ui: &mut Ui) {
         ui.label(RichText::new("Asset Ownership").color(warn).strong());
         ui.label(
             "Growtopia audio samples, instrument names, and related game concepts are the sole \
-             intellectual property of Ubisoft Entertainment / Growtopia. GMSU Unlocked Studio \
+             intellectual property of Ubisoft Entertainment / Growtopia. GMSU Studio \
              claims no ownership over any Ubisoft or Growtopia game assets and does not sell or \
              commercially monetize them.",
         );
@@ -353,8 +353,8 @@ fn show_license_tab(ui: &mut Ui) {
                 .strong(),
         );
         ui.label(
-            "Copyright (C) 2026 June-Juniper / GMSU Unlocked Studio Authors. All non-server \
-             client-side source code of GMSU Unlocked Studio Web is open-source under the GNU \
+            "Copyright (C) 2026 June-Juniper / GMSU Studio Authors. All non-server \
+             client-side source code of GMSU Studio Web is open-source under the GNU \
              General Public License v3.0 or later (including portions adapted from \
              Kixdev/GrowtopiaMusicSimulatorFinal-Web, modified 2026).",
         );

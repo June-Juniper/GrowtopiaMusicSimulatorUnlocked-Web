@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Public shared models, registry, settings, and codecs for GMSU Unlocked Studio.
+//! Public shared models, registry, settings, and codecs for GMSU Studio.
 //! Safe to compile to `wasm32-unknown-unknown` and ship to browsers.
 
 pub mod codecs;

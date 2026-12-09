@@ -138,7 +138,7 @@ pub enum AppAsyncMsg {
     AutosaveRestored(Option<AutosaveRecord>),
 }
 
-/// 100%-Rust GMSU Unlocked Studio Web Application (`eframe::App`).
+/// 100%-Rust GMSU Studio Web Application (`eframe::App`).
 pub struct GmsWebStudioApp {
     pub settings: AppSettings,
     pub api: ApiClient,

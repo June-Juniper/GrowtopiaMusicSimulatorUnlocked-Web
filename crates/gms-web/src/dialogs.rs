@@ -1057,7 +1057,7 @@ fn show_about_dialog(
     let mut open = *open_flag;
     let mut should_close = false;
     let (win_w, win_h, max_w, max_h) = clamp_window_size(ctx, 440.0, 230.0);
-    egui::Window::new("About GMSU Unlocked Studio Web")
+    egui::Window::new("About GMSU Studio Web")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -1074,7 +1074,7 @@ fn show_about_dialog(
                 .show(ui, |ui| {
                     ui.colored_label(
                         ui.visuals().hyperlink_color,
-                        RichText::new("GMSU Unlocked Studio — Compact 5.1 Web").strong().size(15.0),
+                        RichText::new("GMSU Studio — Compact 5.1 Web").strong().size(15.0),
                     );
                     ui.label("100% Rust WebAssembly studio with GPU-accelerated rendering & Web Audio synthesis.");
                     ui.separator();

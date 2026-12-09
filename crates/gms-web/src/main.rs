@@ -1,4 +1,4 @@
-//! GMSU Unlocked Studio — 100%-Rust WASM SPA (`eframe`/`egui` + `egui-wgpu` + Web Audio).
+//! GMSU Studio — 100%-Rust WASM SPA (`eframe`/`egui` + `egui-wgpu` + Web Audio).
 
 mod api;
 mod app;
@@ -199,12 +199,12 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1480.0, 920.0])
-            .with_title("GMSU Unlocked Studio — Compact 5.1"),
+            .with_title("GMSU Studio — Compact 5.1"),
         wgpu_options: build_wgpu_options(&settings.gpu.preferred_gpu),
         ..Default::default()
     };
     eframe::run_native(
-        "GMSU Unlocked Studio — Compact 5.1",
+        "GMSU Studio — Compact 5.1",
         native_options,
         Box::new(|cc| Ok(Box::new(GmsWebStudioApp::new(cc)))),
     )

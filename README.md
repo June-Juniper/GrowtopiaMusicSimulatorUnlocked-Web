@@ -1,4 +1,4 @@
-# GMSU Unlocked Studio — Web Client (Open-Source)
+# GMSU Studio — Web Client (Open-Source)
 
 A browser-based **Growtopia music sheet studio** written in Rust and compiled to WebAssembly (`eframe`/`egui` + `egui-wgpu` + Web Audio API), featuring dual-projection editing between unquantized **`.GMSU` Piano Roll** and quantized **14xW `.GMSF` Sheet** views.
 
@@ -33,7 +33,7 @@ All source code in this repository is licensed under the **GNU General Public Li
 See [`LICENSE`](LICENSE).
 
 ## Credits & Attribution
-Includes files and format conventions adapted/transformed from [`Kixdev/GrowtopiaMusicSimulatorFinal-Web`](https://github.com/Kixdev/GrowtopiaMusicSimulatorFinal-Web) (`https://kixnoway.com`, `GPL-3.0-or-later`), building on foundational Growtopia music simulator community work (MyLegGuy, Bonk). UI, theming, Rust/WebAssembly studio engine, and `.GMSU` workflows are original to GMSU Unlocked Studio.
+Includes files and format conventions adapted/transformed from [`Kixdev/GrowtopiaMusicSimulatorFinal-Web`](https://github.com/Kixdev/GrowtopiaMusicSimulatorFinal-Web) (`https://kixnoway.com`, `GPL-3.0-or-later`), building on foundational Growtopia music simulator community work (MyLegGuy, Bonk). UI, theming, Rust/WebAssembly studio engine, and `.GMSU` workflows are original to GMSU Studio.
 See [`CREDITS.md`](CREDITS.md).
 
 ## Notice & Assets

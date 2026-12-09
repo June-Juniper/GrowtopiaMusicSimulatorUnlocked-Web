@@ -2,7 +2,7 @@
 
 ## Trademarks & Ownership
 Growtopia and Ubisoft are trademarks and properties of their respective owners (Ubisoft Entertainment).
-This project (**GMSU Unlocked Studio Web**) is **not affiliated with, sponsored by, or endorsed by Ubisoft**.
+This project (**GMSU Studio Web**) is **not affiliated with, sponsored by, or endorsed by Ubisoft**.
 
 ## Fan-Made Companion Tool
 This project is intended solely as an unofficial **fan-made companion tool** for creating, editing, converting, and previewing Growtopia music compositions (`.GMSU`, `.GMSF`, and MIDI workflows).
@@ -13,9 +13,9 @@ There is **no sale, paywall, or commercial monetization of Ubisoft or Growtopia 
 Any operator hosting or deploying this tool is responsible for ensuring ongoing compliance with all applicable rights-holder policies, including non-commercial requirements, proper attribution, and prompt compliance with any removal or takedown requests.
 
 ## Open-Source Client Components & Separate Optional Backend
-Copyright (C) 2026 June-Juniper / GMSU Unlocked Studio Authors.
+Copyright (C) 2026 June-Juniper / GMSU Studio Authors.
 
-All **non-server client-side source code** of **GMSU Unlocked Studio Web** (the web UI, theming, GPU sequencer renderer, client-side audio engine, and `.GMSU`/`.GMSF`/MIDI format codecs) is open-source and licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see `LICENSE`.
+All **non-server client-side source code** of **GMSU Studio Web** (the web UI, theming, GPU sequencer renderer, client-side audio engine, and `.GMSU`/`.GMSF`/MIDI format codecs) is open-source and licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see `LICENSE`.
 Portions were adapted/transformed from [`Kixdev/GrowtopiaMusicSimulatorFinal-Web`](https://github.com/Kixdev/GrowtopiaMusicSimulatorFinal-Web) (`GPL-3.0-or-later`), modified in 2026.
 Optional remote server-side processing services (for MIDI import analysis and Compact 5.1 optimization) are operated separately over HTTP and are not part of the open-source client distribution.
 Third-party Rust libraries, embedded `egui` default fonts (`Hack`, `Ubuntu-Light`, `NotoEmoji`), and the modified MingCute favicon (`Apache-2.0`) remain subject to their respective licenses — see `CREDITS.md`.

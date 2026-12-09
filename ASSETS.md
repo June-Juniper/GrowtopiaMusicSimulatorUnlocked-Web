@@ -4,7 +4,7 @@ This repository intentionally ships **source code only** and does **not** distri
 
 ## Ownership & Disclaimer
 Growtopia, its audio samples, instrument names, and related game assets are the sole intellectual property of **Ubisoft Entertainment / Growtopia**.
-**GMSU Unlocked Studio Web** is an unofficial, free, non-commercial fan-made companion tool and is **not affiliated with, sponsored by, or endorsed by Ubisoft**. GMSU Unlocked Studio claims no ownership over any Ubisoft or Growtopia game assets, and does not sell or commercially monetize any Ubisoft or Growtopia assets.
+**GMSU Studio Web** is an unofficial, free, non-commercial fan-made companion tool and is **not affiliated with, sponsored by, or endorsed by Ubisoft**. GMSU Studio claims no ownership over any Ubisoft or Growtopia game assets, and does not sell or commercially monetize any Ubisoft or Growtopia assets.
 
 ## How to Run Locally with Sound Assets
 Instrument audio playback runs entirely client-side in the browser via Web Audio:
