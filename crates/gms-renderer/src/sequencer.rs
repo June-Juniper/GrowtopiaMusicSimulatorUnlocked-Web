@@ -1079,15 +1079,29 @@ pub fn build_sequencer_batches(
 
     // Optional GPU Telemetry HUD Pill (Layer 3)
     if vp.show_gpu_hud {
-        let hud_txt = format!(
+        let mut hud_txt = format!(
             "GPU: {:4.0} FPS | {:4.2}ms | {}",
             data.telemetry_fps,
             data.telemetry_frame_ms,
             data.adapter_name.chars().take(24).collect::<String>()
         );
         let hud_style = TextStyle::mono(8);
-        let (tw, _) = atlas.measure_text(&hud_txt, hud_style);
-        let hud_w = tw + 16.0;
+        let (mut tw, _) = atlas.measure_text(&hud_txt, hud_style);
+        let max_pill_w = (w - lw - 16.0).max(40.0);
+        let max_text_w = (max_pill_w - 16.0).max(20.0);
+        if tw > max_text_w {
+            while hud_txt.chars().count() > 4 {
+                hud_txt.pop();
+                let candidate = format!("{hud_txt}...");
+                let (cw, _) = atlas.measure_text(&candidate, hud_style);
+                if cw <= max_text_w {
+                    hud_txt = candidate;
+                    tw = cw;
+                    break;
+                }
+            }
+        }
+        let hud_w = (tw + 16.0).min(max_pill_w);
         let hud_h = 22.0;
         let x0 = (w - hud_w - 12.0).max(lw + 4.0);
         let y0 = 8.0;

@@ -60,7 +60,13 @@ impl LegalDialogState {
         let mut open = self.open;
         let mut close_clicked = false;
 
-        egui::Window::new("Legal Notice, Credits & License")
+        let title = if max_w < 360.0 {
+            crate::dialogs::truncate_window_title("Legal & Credits", max_w)
+        } else {
+            crate::dialogs::truncate_window_title("Legal Notice, Credits & License", max_w)
+        };
+
+        egui::Window::new(title)
             .id(egui::Id::new("gmsu_legal_modal"))
             .open(&mut open)
             .collapsible(false)
@@ -116,20 +122,35 @@ impl LegalDialogState {
                     });
 
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Not affiliated with Ubisoft")
-                            .color(muted)
-                            .small(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.available_width() < 300.0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Not affiliated with Ubisoft")
+                                .color(muted)
+                                .small(),
+                        );
                         let btn = egui::Button::new(RichText::new("Close").strong())
                             .min_size(egui::vec2(72.0, 26.0));
                         if ui.add(btn).clicked() {
                             close_clicked = true;
                         }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Not affiliated with Ubisoft")
+                                .color(muted)
+                                .small(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn = egui::Button::new(RichText::new("Close").strong())
+                                .min_size(egui::vec2(72.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                }
             });
 
         if !open || close_clicked {
@@ -162,28 +183,41 @@ pub fn show_legal_dialog(ctx: &egui::Context, open: &mut bool) {
     ctx.data_mut(|d| d.insert_temp(tab_id, state.active_tab));
 }
 
+/// Subtle, non-intrusive disclaimer strip items rendered directly into an
+/// existing horizontal/wrapping layout (avoids nested wrapping boxes on mobile).
+pub fn show_disclaimer_strip_inline(ui: &mut Ui, state: &mut LegalDialogState, compact: bool) {
+    let muted = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let text = if compact {
+        "Unofficial fan tool •"
+    } else {
+        "Unofficial fan-made tool • Not affiliated with Ubisoft •"
+    };
+    ui.label(RichText::new(text).color(muted).small());
+    if ui
+        .link(
+            RichText::new(if compact {
+                "Legal & Credits"
+            } else {
+                "Legal, Credits & Assets"
+            })
+            .small(),
+        )
+        .clicked()
+    {
+        state.open_tab(LegalTab::Notice);
+    }
+    ui.label(RichText::new("•").color(muted).small());
+    ui.hyperlink_to(RichText::new("GitHub").small(), PROJECT_REPO_URL);
+}
+
 /// Subtle, non-intrusive single-line/wrapped disclaimer strip with a clickable
 /// button that opens the Legal Notice, Credits & License modal.
 #[allow(dead_code)]
 pub fn show_disclaimer_strip(ui: &mut Ui, state: &mut LegalDialogState) {
-    let muted = ui.visuals().widgets.noninteractive.fg_stroke.color;
     let compact = ui.available_width() < 420.0;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let text = if compact {
-            "Unofficial fan tool •"
-        } else {
-            "Unofficial fan-made tool • Not affiliated with Ubisoft •"
-        };
-        ui.label(RichText::new(text).color(muted).small());
-        if ui
-            .link(RichText::new(if compact { "Legal & Credits" } else { "Legal, Credits & Assets" }).small())
-            .clicked()
-        {
-            state.open_tab(LegalTab::Notice);
-        }
-        ui.label(RichText::new("•").color(muted).small());
-        ui.hyperlink_to(RichText::new("GitHub").small(), PROJECT_REPO_URL);
+        show_disclaimer_strip_inline(ui, state, compact);
     });
 }
 
@@ -257,21 +291,32 @@ fn show_credits_tab(ui: &mut Ui) {
     );
     ui.add_space(4.0);
 
-    egui::Grid::new("legal_community_credits_grid")
-        .num_columns(2)
-        .striped(true)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            for (author, role) in [
-                ("Kixdev", "GrowtopiaMusicSimulatorFinal-Web (adapted files, GPL-3.0-or-later)"),
-                ("MyLegGuy", "Original GMSF Programming & Format"),
-                ("Bonk", "BPM Formula"),
-            ] {
-                ui.label(RichText::new(author).strong());
-                ui.label(role);
-                ui.end_row();
+    let credits = [
+        ("Kixdev", "GrowtopiaMusicSimulatorFinal-Web (adapted files, GPL-3.0-or-later)"),
+        ("MyLegGuy", "Original GMSF Programming & Format"),
+        ("Bonk", "BPM Formula"),
+    ];
+    if ui.available_width() < 380.0 {
+        for (idx, (author, role)) in credits.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(4.0);
             }
-        });
+            ui.label(RichText::new(*author).strong());
+            ui.add(egui::Label::new(*role).wrap());
+        }
+    } else {
+        egui::Grid::new("legal_community_credits_grid")
+            .num_columns(2)
+            .striped(true)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for (author, role) in credits {
+                    ui.label(RichText::new(author).strong());
+                    ui.add(egui::Label::new(role).wrap());
+                    ui.end_row();
+                }
+            });
+    }
 
     section_heading(ui, "Upstream Reference");
     ui.horizontal_wrapped(|ui| {

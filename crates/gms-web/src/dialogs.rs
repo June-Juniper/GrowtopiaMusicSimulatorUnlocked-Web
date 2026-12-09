@@ -116,6 +116,19 @@ fn clamp_window_size(ctx: &egui::Context, ideal_w: f32, ideal_h: f32) -> (f32, f
     (ideal_w.min(max_w), ideal_h.min(max_h), max_w, max_h)
 }
 
+pub(crate) fn truncate_window_title(title: &str, max_w: f32) -> String {
+    // Reserve space for window title bar padding + close button, and estimate
+    // ~9.5px per glyph at heading size so the title bar never forces Window > max_w.
+    let max_chars = (((max_w - 56.0).max(80.0)) / 9.5).floor() as usize;
+    let char_count = title.chars().count();
+    if char_count <= max_chars || max_chars < 4 {
+        return title.to_string();
+    }
+    let mut out: String = title.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_dialogs(
     ctx: &egui::Context,
@@ -176,7 +189,14 @@ fn show_preferences_dialog(
 
     let (win_w, win_h, max_w, max_h) = clamp_window_size(ctx, 680.0, 520.0);
 
-    egui::Window::new("Studio Preferences (6-Tab Configuration)")
+    let title = if max_w < 430.0 {
+        truncate_window_title("Studio Preferences", max_w)
+    } else {
+        truncate_window_title("Studio Preferences (6-Tab Configuration)", max_w)
+    };
+
+    egui::Window::new(title)
+        .id(egui::Id::new("gmsu_studio_preferences_modal"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -186,7 +206,8 @@ fn show_preferences_dialog(
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
+            let inner_max_w = (max_w - 16.0).max(240.0);
+            ui.set_max_width(inner_max_w);
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut st.active_tab, PrefsTab::Ui, "1. UI & Theme");
                 ui.selectable_value(&mut st.active_tab, PrefsTab::Gpu, "2. GPU & Viewport");
@@ -204,13 +225,18 @@ fn show_preferences_dialog(
             let body_h = (ui.available_height() - 56.0).clamp(110.0, (win_h - 90.0).max(110.0));
             egui::ScrollArea::vertical()
                 .max_height(body_h)
-                .show(ui, |ui| match st.active_tab {
-                    PrefsTab::Ui => show_prefs_ui(ui, &mut st.draft),
-                    PrefsTab::Gpu => show_prefs_gpu(ui, &mut st.draft, active_adapter, actions),
-                    PrefsTab::Audio => show_prefs_audio(ui, &mut st.draft, sample_status_text, actions),
-                    PrefsTab::ProjectDefaults => show_prefs_project_defaults(ui, st),
-                    PrefsTab::Quantizer => show_prefs_quantizer(ui, &mut st.draft),
-                    PrefsTab::Compact5 => show_prefs_compact5(ui, &mut st.draft),
+                .show(ui, |ui| {
+                    ui.set_max_width((inner_max_w - 12.0).max(220.0));
+                    match st.active_tab {
+                        PrefsTab::Ui => show_prefs_ui(ui, &mut st.draft),
+                        PrefsTab::Gpu => show_prefs_gpu(ui, &mut st.draft, active_adapter, actions),
+                        PrefsTab::Audio => {
+                            show_prefs_audio(ui, &mut st.draft, sample_status_text, actions)
+                        }
+                        PrefsTab::ProjectDefaults => show_prefs_project_defaults(ui, st),
+                        PrefsTab::Quantizer => show_prefs_quantizer(ui, &mut st.draft),
+                        PrefsTab::Compact5 => show_prefs_compact5(ui, &mut st.draft),
+                    }
                 });
 
             if let Some(ref msg) = st.status_msg {
@@ -218,7 +244,7 @@ fn show_preferences_dialog(
             }
             ui.separator();
 
-            ui.horizontal_wrapped(|ui| {
+            let render_left_actions = |ui: &mut Ui, st: &mut PreferencesDialogState| {
                 if ui.button("Import JSON...").clicked() {
                     let slot = imported_settings_slot.clone();
                     let ctx_c = ctx.clone();
@@ -265,10 +291,16 @@ fn show_preferences_dialog(
                     st.draft = def;
                     st.base_midi_auto = true;
                     st.base_midi_num = 50;
-                    st.status_msg = Some("Defaults loaded — click Save & Apply to persist.".to_string());
+                    st.status_msg =
+                        Some("Defaults loaded — click Save & Apply to persist.".to_string());
                 }
+            };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let render_right_actions =
+                |ui: &mut Ui,
+                 st: &mut PreferencesDialogState,
+                 actions: &mut Vec<DialogAction>,
+                 close_clicked: &mut bool| {
                     if ui
                         .button(RichText::new("Save & Apply").strong())
                         .clicked()
@@ -280,13 +312,26 @@ fn show_preferences_dialog(
                         };
                         st.draft.validate();
                         actions.push(DialogAction::ApplySettings(st.draft.clone()));
-                        close_clicked = true;
+                        *close_clicked = true;
                     }
                     if ui.button("Cancel").clicked() {
-                        close_clicked = true;
+                        *close_clicked = true;
                     }
+                };
+
+            if ui.available_width() < 520.0 {
+                ui.horizontal_wrapped(|ui| render_left_actions(ui, st));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_right_actions(ui, st, actions, &mut close_clicked);
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    render_left_actions(ui, st);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        render_right_actions(ui, st, actions, &mut close_clicked);
+                    });
+                });
+            }
         });
 
     if !open || close_clicked {
@@ -412,9 +457,14 @@ fn show_prefs_gpu(
     active_adapter: &str,
     actions: &mut Vec<DialogAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Active GPU Adapter:");
-        ui.colored_label(ui.visuals().hyperlink_color, active_adapter);
+        ui.add(
+            egui::Label::new(
+                RichText::new(active_adapter).color(ui.visuals().hyperlink_color),
+            )
+            .wrap(),
+        );
     });
     ui.add_space(4.0);
 
@@ -427,21 +477,45 @@ fn show_prefs_gpu(
     });
     ui.add_space(4.0);
 
-    ui.horizontal_wrapped(|ui| {
+    let avail_w = ui.available_width();
+    if avail_w < 460.0 {
         ui.label("Preferred GPU / Backend:");
-        let cb_w = ui.available_width().clamp(160.0, 340.0);
+        let cb_w = (avail_w - 8.0).clamp(160.0, 340.0);
         egui::ComboBox::from_id_salt("pref_gpu_picker")
             .width(cb_w)
+            .truncate()
             .selected_text(gpu_pref_label(&s.gpu.preferred_gpu))
             .show_ui(ui, |ui| {
                 for (key, label) in GPU_PREF_OPTIONS {
                     ui.selectable_value(&mut s.gpu.preferred_gpu, key.to_string(), label);
                 }
             });
-    });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preferred GPU / Backend:");
+            let cb_w = (ui.available_width() - 8.0).clamp(160.0, 340.0);
+            egui::ComboBox::from_id_salt("pref_gpu_picker")
+                .width(cb_w)
+                .truncate()
+                .selected_text(gpu_pref_label(&s.gpu.preferred_gpu))
+                .show_ui(ui, |ui| {
+                    for (key, label) in GPU_PREF_OPTIONS {
+                        ui.selectable_value(&mut s.gpu.preferred_gpu, key.to_string(), label);
+                    }
+                });
+        });
+    }
 
     ui.add_space(4.0);
-    ui.small("Browser security sandboxes raw PCIe GPU lists; selecting High Performance requests your discrete GPU (NVIDIA/AMD) and Low Power requests your integrated GPU. Switching GPU/Backend requires reloading the page.");
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Browser security sandboxes raw PCIe GPU lists; selecting High Performance requests your discrete GPU (NVIDIA/AMD) and Low Power requests your integrated GPU. Switching GPU/Backend requires reloading the page.",
+            )
+            .small(),
+        )
+        .wrap(),
+    );
     ui.add_space(6.0);
     if ui.button("Apply GPU Preference & Reload Page").clicked() {
         actions.push(DialogAction::ApplySettingsAndReload(s.clone()));
@@ -694,20 +768,18 @@ fn show_new_song_dialog(
                 });
 
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(RichText::new("Create New Song").strong()).clicked() {
-                        actions.push(DialogAction::CreateNewSong {
-                            cols: st.cols.clamp(1, 10000),
-                            bpm: st.bpm.clamp(1, 1000),
-                            ppqn: st.ppqn.clamp(24, 1920),
-                        });
-                        should_close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        should_close = true;
-                    }
-                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(RichText::new("Create New Song").strong()).clicked() {
+                    actions.push(DialogAction::CreateNewSong {
+                        cols: st.cols.clamp(1, 10000),
+                        bpm: st.bpm.clamp(1, 1000),
+                        ppqn: st.ppqn.clamp(24, 1920),
+                    });
+                    should_close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    should_close = true;
+                }
             });
         });
 
@@ -805,7 +877,13 @@ fn show_health_check_dialog(
     let mut open = *open_flag;
     let mut should_close = false;
     let (win_w, win_h, max_w, max_h) = clamp_window_size(ctx, 620.0, 520.0);
-    egui::Window::new("Song Health Check — Project Diagnostics")
+    let health_title = if max_w < 430.0 {
+        truncate_window_title("Song Health Check", max_w)
+    } else {
+        truncate_window_title("Song Health Check — Project Diagnostics", max_w)
+    };
+    egui::Window::new(health_title)
+        .id(egui::Id::new("gmsu_song_health_check_modal"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -817,25 +895,33 @@ fn show_health_check_dialog(
         .show(ctx, |ui| {
             ui.set_max_width((max_w - 16.0).max(240.0));
             let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
-            ui.colored_label(
-                p.accent_fg,
-                RichText::new(format!("Song: {current_path}")).strong(),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Song: {current_path}"))
+                        .color(p.accent_fg)
+                        .strong(),
+                )
+                .wrap(),
             );
-            ui.label(format!(
-                "{} BPM | {} PPQN | ~{}m {:02}s | {} / {} cols",
-                proj.bpm, proj.ppqn, mins, secs, est_cols, world_limit
-            ));
-            ui.colored_label(
-                if fits_world {
-                    p.ok_fg
-                } else {
-                    p.danger_fg
-                },
-                if fits_world {
-                    format!("[OK] Fits in 1 Growtopia World ({est_cols}/{world_limit} cols)")
-                } else {
-                    format!("[!] Exceeds World Limit ({est_cols}/{world_limit} cols — consider Compact 5.1)")
-                },
+            ui.add(
+                egui::Label::new(format!(
+                    "{} BPM | {} PPQN | ~{}m {:02}s | {} / {} cols",
+                    proj.bpm, proj.ppqn, mins, secs, est_cols, world_limit
+                ))
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if fits_world {
+                        format!("[OK] Fits in 1 Growtopia World ({est_cols}/{world_limit} cols)")
+                    } else {
+                        format!(
+                            "[!] Exceeds World Limit ({est_cols}/{world_limit} cols — consider Compact 5.1)"
+                        )
+                    })
+                    .color(if fits_world { p.ok_fg } else { p.danger_fg }),
+                )
+                .wrap(),
             );
             ui.separator();
 
@@ -866,16 +952,27 @@ fn show_health_check_dialog(
                 });
 
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy Summary to Clipboard").clicked() {
-                    ctx.copy_text(report.clone());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.available_width() < 340.0 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Copy Summary to Clipboard").clicked() {
+                        ctx.copy_text(report.clone());
+                    }
                     if ui.button("Close").clicked() {
                         should_close = true;
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("Copy Summary to Clipboard").clicked() {
+                        ctx.copy_text(report.clone());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            should_close = true;
+                        }
+                    });
+                });
+            }
         });
 
     if !open || should_close {
@@ -890,7 +987,13 @@ fn show_shortcuts_dialog(ctx: &egui::Context, open_flag: &mut bool) {
     let mut open = *open_flag;
     let mut should_close = false;
     let (win_w, win_h, max_w, max_h) = clamp_window_size(ctx, 560.0, 460.0);
-    egui::Window::new("Keyboard, Mouse & Touch Guide")
+    let shortcuts_title = if max_w < 360.0 {
+        truncate_window_title("Shortcuts & Touch Guide", max_w)
+    } else {
+        truncate_window_title("Keyboard, Mouse & Touch Guide", max_w)
+    };
+    egui::Window::new(shortcuts_title)
+        .id(egui::Id::new("gmsu_shortcuts_guide_modal"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -905,39 +1008,61 @@ fn show_shortcuts_dialog(ctx: &egui::Context, open_flag: &mut bool) {
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
-                    egui::Grid::new("shortcuts_table")
-                        .num_columns(2)
-                        .striped(true)
-                        .spacing([10.0, 5.0])
-                        .show(ui, |ui| {
-                            for (key, desc) in [
-                                ("Touch: Draw / Erase / Pan", "Use top mode buttons to tap/drag notes, erase, or pan"),
-                                ("Touch: 2-Finger Gesture", "Pinch to zoom smoothly; 2-finger drag to pan H/V"),
-                                ("Tab", "Toggle view: Unquantized GMSU Piano Roll <-> Quantized 14xW GMSF Sheet"),
-                                ("1 / 2 / 3 / 4", "Switch tool: Select [1], Draw [2], Range [3], Erase [4]"),
-                                ("Space", "Play / Stop song playback"),
-                                ("L", "Toggle Loop playback"),
-                                ("G", "Toggle Grid Snap"),
-                                ("[ / ] or PgUp / PgDn", "Previous / Next 100-Step World Page"),
-                                ("Left / Right", "Nudge selected notes by 1 step (Shift = fine 1 tick)"),
-                                ("Up / Down", "Move selected notes up/down 1 staff row"),
-                                ("Alt + Left / Right", "Shorten / lengthen selected notes (Shift+Alt = fine 1 tick)"),
-                                ("Ctrl + Z / Ctrl + Y", "Undo / Redo (25-deep history)"),
-                                ("Ctrl + X / C / V / D", "Cut / Copy / Paste / Duplicate"),
-                                ("Ctrl + A", "Select all notes in song"),
-                                ("Del / Backspace", "Delete selected notes or notes in range"),
-                                ("Shift + Del", "Clear notes inside selected range"),
-                                ("Middle-Drag / Shift+Wheel", "Pan sequencer horizontally"),
-                                ("Ctrl + Wheel / + / -", "Zoom sequencer"),
-                                ("Alt + Wheel", "Adjust volume of hovered/selected notes"),
-                                ("Shift + Wheel (over note)", "Adjust duration of hovered/selected notes"),
-                                ("F1 / ?", "Open this Shortcuts Guide"),
-                            ] {
-                                ui.colored_label(ui.visuals().hyperlink_color, RichText::new(key).monospace().strong());
-                                ui.add(egui::Label::new(desc).wrap());
-                                ui.end_row();
+                    let entries = [
+                        ("Touch: Draw / Erase / Pan", "Use top mode buttons to tap/drag notes, erase, or pan"),
+                        ("Touch: 2-Finger Gesture", "Pinch to zoom smoothly; 2-finger drag to pan H/V"),
+                        ("Tab", "Toggle view: Unquantized GMSU Piano Roll <-> Quantized 14xW GMSF Sheet"),
+                        ("1 / 2 / 3 / 4", "Switch tool: Select [1], Draw [2], Range [3], Erase [4]"),
+                        ("Space", "Play / Stop song playback"),
+                        ("L", "Toggle Loop playback"),
+                        ("G", "Toggle Grid Snap"),
+                        ("[ / ] or PgUp / PgDn", "Previous / Next 100-Step World Page"),
+                        ("Left / Right", "Nudge selected notes by 1 step (Shift = fine 1 tick)"),
+                        ("Up / Down", "Move selected notes up/down 1 staff row"),
+                        ("Alt + Left / Right", "Shorten / lengthen selected notes (Shift+Alt = fine 1 tick)"),
+                        ("Ctrl + Z / Ctrl + Y", "Undo / Redo (25-deep history)"),
+                        ("Ctrl + X / C / V / D", "Cut / Copy / Paste / Duplicate"),
+                        ("Ctrl + A", "Select all notes in song"),
+                        ("Del / Backspace", "Delete selected notes or notes in range"),
+                        ("Shift + Del", "Clear notes inside selected range"),
+                        ("Middle-Drag / Shift+Wheel", "Pan sequencer horizontally"),
+                        ("Ctrl + Wheel / + / -", "Zoom sequencer"),
+                        ("Alt + Wheel", "Adjust volume of hovered/selected notes"),
+                        ("Shift + Wheel (over note)", "Adjust duration of hovered/selected notes"),
+                        ("F1 / ?", "Open this Shortcuts Guide"),
+                    ];
+                    if ui.available_width() < 420.0 {
+                        for (idx, (key, desc)) in entries.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(4.0);
                             }
-                        });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(*key)
+                                        .color(ui.visuals().hyperlink_color)
+                                        .monospace()
+                                        .strong(),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(egui::Label::new(*desc).wrap());
+                        }
+                    } else {
+                        egui::Grid::new("shortcuts_table")
+                            .num_columns(2)
+                            .striped(true)
+                            .spacing([10.0, 5.0])
+                            .show(ui, |ui| {
+                                for (key, desc) in entries {
+                                    ui.colored_label(
+                                        ui.visuals().hyperlink_color,
+                                        RichText::new(key).monospace().strong(),
+                                    );
+                                    ui.add(egui::Label::new(desc).wrap());
+                                    ui.end_row();
+                                }
+                            });
+                    }
                 });
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1014,19 +1139,18 @@ fn show_api_config_dialog(
                 });
 
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Reset Default").clicked() {
-                    st.base_url_input = DEFAULT_API_BASE_URL.to_string();
-                    st.info_msg = None;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let render_save_cancel =
+                |ui: &mut Ui,
+                 st: &mut ApiConfigDialogState,
+                 actions: &mut Vec<DialogAction>,
+                 should_close: &mut bool| {
                     if ui.button(RichText::new("Save").strong()).clicked() {
                         match validate_api_base_url(&st.base_url_input) {
                             Ok(normalized) => {
                                 st.base_url_input = normalized.clone();
                                 st.info_msg = None;
                                 actions.push(DialogAction::SaveApiBaseUrl(normalized));
-                                should_close = true;
+                                *should_close = true;
                             }
                             Err(e) => {
                                 st.info_msg = Some(format!("Invalid URL: {e}"));
@@ -1035,10 +1159,30 @@ fn show_api_config_dialog(
                     }
                     if ui.button("Cancel").clicked() {
                         st.info_msg = None;
-                        should_close = true;
+                        *should_close = true;
+                    }
+                };
+            if ui.available_width() < 360.0 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Reset Default").clicked() {
+                        st.base_url_input = DEFAULT_API_BASE_URL.to_string();
+                        st.info_msg = None;
                     }
                 });
-            });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_save_cancel(ui, st, actions, &mut should_close);
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Default").clicked() {
+                        st.base_url_input = DEFAULT_API_BASE_URL.to_string();
+                        st.info_msg = None;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        render_save_cancel(ui, st, actions, &mut should_close);
+                    });
+                });
+            }
         });
 
     if !open || should_close {
@@ -1090,19 +1234,58 @@ fn show_about_dialog(
                     });
                 });
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Legal Notice, Credits & License...").clicked() {
-                    actions.push(DialogAction::OpenLegalModal);
-                    should_close = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.available_width() < 380.0 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Legal Notice, Credits & License...").clicked() {
+                        actions.push(DialogAction::OpenLegalModal);
+                        should_close = true;
+                    }
                     if ui.button("Close").clicked() {
                         should_close = true;
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("Legal Notice, Credits & License...").clicked() {
+                        actions.push(DialogAction::OpenLegalModal);
+                        should_close = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            should_close = true;
+                        }
+                    });
+                });
+            }
         });
     if !open || should_close {
         *open_flag = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_window_title;
+
+    #[test]
+    fn truncate_window_title_preserves_short_titles() {
+        assert_eq!(truncate_window_title("Studio Preferences", 380.0), "Studio Preferences");
+        assert_eq!(truncate_window_title("Short", 260.0), "Short");
+    }
+
+    #[test]
+    fn truncate_window_title_clamps_long_midi_filenames_for_mobile() {
+        let long = "MIDI Import — Faith_is_for_the_Transient_People_-_ZUN_Full_Arrange.mid";
+        let out = truncate_window_title(long, 344.0);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 30, "got {} chars: {out}", out.chars().count());
+    }
+
+    #[test]
+    fn truncate_window_title_handles_unicode_safely() {
+        let title = "MIDI Import — 東方風神録_信仰は儚き人間の為に_Full.mid";
+        let out = truncate_window_title(title, 300.0);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() < title.chars().count());
     }
 }

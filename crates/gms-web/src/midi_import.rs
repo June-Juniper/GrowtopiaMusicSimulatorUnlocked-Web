@@ -711,7 +711,14 @@ pub fn show_midi_import_dialog(
     };
 
     let mut open_flag = state.open;
-    egui::Window::new(format!("MIDI Import Studio — {}", state.filename))
+    let raw_title = if stacked_mobile {
+        format!("MIDI Import — {}", state.filename)
+    } else {
+        format!("MIDI Import Studio — {}", state.filename)
+    };
+    let window_title = crate::dialogs::truncate_window_title(&raw_title, max_w);
+    egui::Window::new(window_title)
+        .id(egui::Id::new("gmsu_midi_import_studio_modal"))
         .open(&mut open_flag)
         .collapsible(false)
         .resizable(true)
@@ -744,6 +751,7 @@ pub fn show_midi_import_dialog(
                 egui::ComboBox::from_id_salt("midi_import_preset")
                     .selected_text(selected_label)
                     .width(preset_cb_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for p in &MIDI_IMPORT_PRESETS {
                             let label = if effective_default.eq_ignore_ascii_case(p.name) {
@@ -975,7 +983,8 @@ pub fn show_midi_import_dialog(
             ui.separator();
 
             // 2. Main Split Body: Side-by-side on desktop, vertically stacked inside ScrollArea on mobile
-            let body_h = (ui.available_height() - 46.0).max(140.0);
+            let footer_reserve = if stacked_mobile { 78.0 } else { 46.0 };
+            let body_h = (ui.available_height() - footer_reserve).max(140.0);
             let total_w = ui.available_width().min(win_w - 16.0).max(240.0);
 
             if stacked_mobile {
@@ -1013,7 +1022,7 @@ pub fn show_midi_import_dialog(
             ui.separator();
 
             // 3. Footer Bar: Status + 4-Bar Slice Audition + Import / Cancel
-            ui.horizontal_wrapped(|ui| {
+            let render_status = |ui: &mut Ui, state: &MidiImportState| {
                 if let Some(err) = &state.error_text {
                     ui.add(
                         egui::Label::new(RichText::new(err).color(ui.visuals().error_fg_color))
@@ -1027,8 +1036,61 @@ pub fn show_midi_import_dialog(
                         .wrap(),
                     );
                 }
+            };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let render_audition_btn = |ui: &mut Ui, state: &mut MidiImportState| {
+                let is_playing = audio.borrow().is_playing() && state.auditioning_slice;
+                if is_playing {
+                    if ui.button("[] Stop Slice").clicked() {
+                        audio.borrow_mut().stop();
+                        state.auditioning_slice = false;
+                    }
+                } else if ui
+                    .add_enabled(
+                        state.staged_project.is_some(),
+                        egui::Button::new("|> Audition 4-Bar Slice"),
+                    )
+                    .clicked()
+                {
+                    if let Some(ref proj) = state.staged_project {
+                        let st = resolve_project_step_ticks(proj, None).max(1);
+                        let start_tick = state.viewport_col_start.saturating_mul(st);
+                        let opts = SliceRenderOptions {
+                            start_tick,
+                            duration_ticks: None, // 4 bars = 16 * ppqn
+                            step_ticks: Some(st),
+                            ..Default::default()
+                        };
+                        let mut eng = audio.borrow_mut();
+                        eng.resume_on_gesture();
+                        match eng.audition_gmsu_slice(proj, opts, true) {
+                            Ok(slice) => {
+                                state.auditioning_slice = true;
+                                state.status_text = format!(
+                                    "Auditioning 4-bar slice from step {} ({:.2}s, {} notes)",
+                                    state.viewport_col_start + 1,
+                                    slice.duration_seconds,
+                                    slice.events_count
+                                );
+                            }
+                            Err(e) => {
+                                state.status_text = format!("Slice audition: {e}");
+                            }
+                        }
+                    }
+                }
+            };
+
+            if stacked_mobile || ui.available_width() < 760.0 {
+                render_status(ui, state);
+                ui.horizontal_wrapped(|ui| {
+                    render_audition_btn(ui, state);
+                    if ui.button("Stage Now").clicked() {
+                        immediate_stage = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        should_close = true;
+                    }
                     let can_import = state.staged_project.is_some() && !state.is_analyzing;
                     if ui
                         .add_enabled(
@@ -1042,57 +1104,37 @@ pub fn show_midi_import_dialog(
                             should_close = true;
                         }
                     }
-
-                    if ui.button("Cancel").clicked() {
-                        should_close = true;
-                    }
-
-                    if ui.button("Stage Now").clicked() {
-                        immediate_stage = true;
-                    }
-
-                    let is_playing = audio.borrow().is_playing() && state.auditioning_slice;
-                    if is_playing {
-                        if ui.button("[] Stop Slice").clicked() {
-                            audio.borrow_mut().stop();
-                            state.auditioning_slice = false;
-                        }
-                    } else if ui
-                        .add_enabled(
-                            state.staged_project.is_some(),
-                            egui::Button::new("|> Audition 4-Bar Slice"),
-                        )
-                        .clicked()
-                    {
-                        if let Some(ref proj) = state.staged_project {
-                            let st = resolve_project_step_ticks(proj, None).max(1);
-                            let start_tick = state.viewport_col_start.saturating_mul(st);
-                            let opts = SliceRenderOptions {
-                                start_tick,
-                                duration_ticks: None, // 4 bars = 16 * ppqn
-                                step_ticks: Some(st),
-                                ..Default::default()
-                            };
-                            let mut eng = audio.borrow_mut();
-                            eng.resume_on_gesture();
-                            match eng.audition_gmsu_slice(proj, opts, true) {
-                                Ok(slice) => {
-                                    state.auditioning_slice = true;
-                                    state.status_text = format!(
-                                        "Auditioning 4-bar slice from step {} ({:.2}s, {} notes)",
-                                        state.viewport_col_start + 1,
-                                        slice.duration_seconds,
-                                        slice.events_count
-                                    );
-                                }
-                                Err(e) => {
-                                    state.status_text = format!("Slice audition: {e}");
-                                }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    render_status(ui, state);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_import = state.staged_project.is_some() && !state.is_analyzing;
+                        if ui
+                            .add_enabled(
+                                can_import,
+                                egui::Button::new(RichText::new("Import Into Studio").strong()),
+                            )
+                            .clicked()
+                        {
+                            if let Some(proj) = state.staged_project.clone() {
+                                imported = Some((state.filename.clone(), proj));
+                                should_close = true;
                             }
                         }
-                    }
+
+                        if ui.button("Cancel").clicked() {
+                            should_close = true;
+                        }
+
+                        if ui.button("Stage Now").clicked() {
+                            immediate_stage = true;
+                        }
+
+                        render_audition_btn(ui, state);
+                    });
                 });
-            });
+            }
         });
 
     if !open_flag || should_close {
@@ -1195,15 +1237,22 @@ fn show_import_viewport_column(
             show_import_sheet_preview(ui, state, audio);
         }
         ImportPreviewTab::PitchMatrix => {
-            if let Some(hit) = show_pitch_matrix(
-                ui,
-                &PitchMatrixData {
-                    active_instruments: &state.active_instruments,
-                    pitch_counts: &state.pitch_counts,
-                    is_staging: state.is_staging,
-                    has_project: state.staged_project.is_some(),
-                },
-            ) {
+            let hit = egui::ScrollArea::horizontal()
+                .id_salt("midi_import_pitch_matrix_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    show_pitch_matrix(
+                        ui,
+                        &PitchMatrixData {
+                            active_instruments: &state.active_instruments,
+                            pitch_counts: &state.pitch_counts,
+                            is_staging: state.is_staging,
+                            has_project: state.staged_project.is_some(),
+                        },
+                    )
+                })
+                .inner;
+            if let Some(hit) = hit {
                 let row_y = match hit.pitch_class {
                     0 | 1 => 6,
                     2 | 3 => 5,
@@ -1547,7 +1596,7 @@ fn show_tracks_inspector(ui: &mut Ui, state: &mut MidiImportState) -> bool {
         let is_sel = state.selected_track_row == Some(idx);
         let row = &mut state.tracks[idx];
         ui.group(|ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.checkbox(&mut row.config.enabled, "").changed() {
                     changed = true;
                 }
@@ -1653,7 +1702,7 @@ fn show_tracks_inspector(ui: &mut Ui, state: &mut MidiImportState) -> bool {
                             ui.end_row();
                         });
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .checkbox(&mut row.config.force_gear, "Force AudioGear")
                             .changed()

@@ -223,16 +223,8 @@ pub struct PitchMatrixHit {
 /// Renders the 12xN Pitch-Class x Instrument diagnostic matrix (`canvas_pitch`).
 pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<PitchMatrixHit> {
     let avail = ui.available_size();
-    let w = avail.x.max(240.0);
-    let h = avail.y.max(240.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let painter = ui.painter_at(rect);
-
-    painter.rect_filled(rect, 0.0, hex("#080b0e"));
-
     let header_w = IMPORT_HEADER_WIDTH;
     let header_h = 22.0;
-    let row_h = ((h - 24.0) / 12.0).max(16.0);
 
     let fallback_insts = ["piano".to_string()];
     let insts: &[String] = if data.active_instruments.is_empty() {
@@ -240,7 +232,17 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
     } else {
         data.active_instruments
     };
-    let col_w = ((w - header_w) / insts.len().max(1) as f32).max(65.0);
+
+    let min_w = avail.x.max(240.0);
+    let col_w = ((min_w - header_w) / insts.len().max(1) as f32).max(65.0);
+    let w = (header_w + insts.len().max(1) as f32 * col_w).max(min_w);
+    let h = avail.y.max(160.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 0.0, hex("#080b0e"));
+
+    let row_h = ((h - 24.0) / 12.0).max(11.0);
 
     // Top-left header
     let tl_rect = Rect::from_min_max(rect.min, Pos2::new(rect.left() + header_w, rect.top() + header_h));

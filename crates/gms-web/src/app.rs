@@ -35,7 +35,10 @@ use crate::api::{
     GrooveRequest, GrooveResponse,
 };
 use crate::dialogs::{show_dialogs, DialogAction, StudioDialogs};
-use crate::legal::{show_disclaimer_strip, show_legal_modal, LegalDialogState, LegalTab};
+use crate::legal::{
+    show_disclaimer_strip, show_disclaimer_strip_inline, show_legal_modal, LegalDialogState,
+    LegalTab,
+};
 use crate::midi_import::{show_midi_import_dialog, MidiImportState};
 use crate::storage::{
     load_api_base_url, load_autosave, load_settings, open_file_picker, save_api_base_url,
@@ -3111,8 +3114,15 @@ impl GmsWebStudioApp {
         let is_compact = Self::is_compact_layout(ctx);
         egui::TopBottomPanel::top("main_toolbar").show(ctx, |ui| {
             if is_compact {
-                ui.spacing_mut().button_padding = Vec2::new(7.0, 5.0);
-                ui.spacing_mut().interact_size.y = 30.0;
+                let is_very_narrow = ctx.screen_rect().width() < 460.0;
+                if is_very_narrow {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = Vec2::new(5.0, 4.0);
+                    ui.spacing_mut().interact_size.y = 28.0;
+                } else {
+                    ui.spacing_mut().button_padding = Vec2::new(7.0, 5.0);
+                    ui.spacing_mut().interact_size.y = 30.0;
+                }
                 ui.horizontal_wrapped(|ui| {
                     let playing = self.audio.borrow().is_playing();
                     if ui
@@ -3306,40 +3316,39 @@ impl GmsWebStudioApp {
                 ui.checkbox(&mut self.loop_playback, "Loop [L]");
                 ui.checkbox(&mut self.auto_scroll_playback, "Auto-Scroll");
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Help [F1]").clicked() {
-                        self.dialogs.shortcuts_open = true;
-                    }
-                    if ui.button("Settings...").clicked() {
-                        self.dialogs.prefs.open_with(&self.settings);
-                    }
-                    let theme_lbl = match self.vp.theme {
-                        ThemeMode::Dark => "Theme: Dark",
-                        ThemeMode::Light => "Theme: Light",
+                ui.separator();
+                if ui.button("Zoom -").clicked() {
+                    self.vp.zoom(0.80);
+                    self.vp.clamp_scroll_y(self.last_viewport_height);
+                    self.render_cache = None;
+                }
+                if ui.button("Zoom +").clicked() {
+                    self.vp.zoom(1.25);
+                    self.vp.clamp_scroll_y(self.last_viewport_height);
+                    self.render_cache = None;
+                }
+                if ui.button("Sounds...").clicked() {
+                    self.trigger_open_sample_zip_dialog(ctx);
+                }
+                let theme_lbl = match self.vp.theme {
+                    ThemeMode::Dark => "Theme: Dark",
+                    ThemeMode::Light => "Theme: Light",
+                };
+                if ui.button(theme_lbl).clicked() {
+                    let next = match self.vp.theme {
+                        ThemeMode::Dark => ThemeMode::Light,
+                        ThemeMode::Light => ThemeMode::Dark,
                     };
-                    if ui.button(theme_lbl).clicked() {
-                        let next = match self.vp.theme {
-                            ThemeMode::Dark => ThemeMode::Light,
-                            ThemeMode::Light => ThemeMode::Dark,
-                        };
-                        self.vp.theme = next;
-                        apply_theme(ctx, next);
-                        self.last_theme_applied = Some(next);
-                    }
-                    if ui.button("Sounds...").clicked() {
-                        self.trigger_open_sample_zip_dialog(ctx);
-                    }
-                    if ui.button("Zoom +").clicked() {
-                        self.vp.zoom(1.25);
-                        self.vp.clamp_scroll_y(self.last_viewport_height);
-                        self.render_cache = None;
-                    }
-                    if ui.button("Zoom -").clicked() {
-                        self.vp.zoom(0.80);
-                        self.vp.clamp_scroll_y(self.last_viewport_height);
-                        self.render_cache = None;
-                    }
-                });
+                    self.vp.theme = next;
+                    apply_theme(ctx, next);
+                    self.last_theme_applied = Some(next);
+                }
+                if ui.button("Settings...").clicked() {
+                    self.dialogs.prefs.open_with(&self.settings);
+                }
+                if ui.button("Help [F1]").clicked() {
+                    self.dialogs.shortcuts_open = true;
+                }
             });
         });
     }
@@ -3349,6 +3358,7 @@ impl GmsWebStudioApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             if is_compact {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     if self.busy_api {
                         ui.spinner();
                     }
@@ -3365,7 +3375,61 @@ impl GmsWebStudioApp {
                     let sample_badge = self.audio.borrow().status.badge_text();
                     ui.colored_label(ui.visuals().hyperlink_color, sample_badge);
                     ui.separator();
-                    show_disclaimer_strip(ui, &mut self.legal);
+                    show_disclaimer_strip_inline(ui, &mut self.legal, true);
+                });
+                return;
+            }
+
+            if ui.available_width() < 1180.0 {
+                ui.horizontal_wrapped(|ui| {
+                    if self.busy_api {
+                        ui.spinner();
+                    }
+                    ui.label(&self.status_text);
+                    ui.separator();
+
+                    let cols = self.total_project_cols();
+                    let fits = cols <= self.world_limit;
+                    let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
+                    let ok_col = p.ok_fg;
+                    let err_col = ui.visuals().error_fg_color;
+                    ui.colored_label(
+                        if fits { ok_col } else { err_col },
+                        if fits {
+                            format!("Fits World ({cols}/{})", self.world_limit)
+                        } else {
+                            format!("Over Limit ({cols}/{})", self.world_limit)
+                        },
+                    );
+                    ui.separator();
+
+                    let sample_badge = self.audio.borrow().status.badge_text();
+                    let accent = ui.visuals().hyperlink_color;
+                    ui.colored_label(accent, sample_badge);
+                    ui.separator();
+
+                    let fps_clamped = self.telemetry_fps.clamp(0.0, 999.0).round() as u32;
+                    let hud_lbl = egui::RichText::new(format!(
+                        "GPU: {} ({fps_clamped:>3} FPS)",
+                        self.adapter_name
+                    ))
+                    .monospace();
+                    if ui.small_button(hud_lbl).clicked() {
+                        self.vp.show_gpu_hud = !self.vp.show_gpu_hud;
+                        self.render_cache = None;
+                    }
+                    ui.separator();
+
+                    if ui
+                        .small_button("Server")
+                        .on_hover_text("Configure server connection settings")
+                        .clicked()
+                    {
+                        self.dialogs.api_config.base_url_input = self.api.base_url.clone();
+                        self.dialogs.api_config.open = true;
+                    }
+                    ui.separator();
+                    show_disclaimer_strip_inline(ui, &mut self.legal, true);
                 });
                 return;
             }
@@ -3511,20 +3575,27 @@ impl GmsWebStudioApp {
     }
 
     fn show_tab_note_and_song(&mut self, ui: &mut egui::Ui) {
+        let narrow_inspector = ui.available_width() < 360.0;
         ui.group(|ui| {
             ui.label(RichText::new("Song Settings").strong());
             egui::Grid::new("song_settings_grid")
-                .num_columns(4)
+                .num_columns(if narrow_inspector { 2 } else { 4 })
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Tempo (BPM):");
                     ui.add(egui::DragValue::new(&mut self.ui_bpm).range(1..=1000));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("PPQN:");
                     ui.add(egui::DragValue::new(&mut self.ui_ppqn).range(24..=1920));
                     ui.end_row();
 
                     ui.label("Vel Tol %:");
                     ui.add(egui::DragValue::new(&mut self.ui_vel_tol).range(0..=50));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Song Steps:");
                     ui.add(egui::DragValue::new(&mut self.ui_total_cols).range(1..=10000));
                     ui.end_row();
@@ -3534,7 +3605,7 @@ impl GmsWebStudioApp {
                 &mut self.ui_legacy_drums,
                 "Classic Inverted Drum Rows [13..7]",
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Apply Song Settings").clicked() {
                     self.push_undo();
                     self.project.bpm = self.ui_bpm.clamp(1, 1000);
@@ -3559,29 +3630,38 @@ impl GmsWebStudioApp {
         ui.group(|ui| {
             ui.label(RichText::new("Selected Note").strong());
             egui::Grid::new("sel_ev_grid")
-                .num_columns(4)
+                .num_columns(if narrow_inspector { 2 } else { 4 })
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Start (Ticks):");
                     ui.add(egui::DragValue::new(&mut self.ev_tick).range(0..=9_999_999));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Length (Ticks):");
                     ui.add(egui::DragValue::new(&mut self.ev_dur).range(1..=999_999));
                     ui.end_row();
 
                     ui.label("Inst ID (1..35):");
                     ui.add(egui::DragValue::new(&mut self.ev_nid).range(1..=35));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Row (0..13):");
                     ui.add(egui::DragValue::new(&mut self.ev_row).range(0..=13));
                     ui.end_row();
 
                     ui.label("Volume %:");
                     ui.add(egui::DragValue::new(&mut self.ev_vol).range(1..=100));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("MIDI (0..127):");
                     ui.add(egui::DragValue::new(&mut self.ev_midi).range(0..=127));
                     ui.end_row();
                 });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(self.selected_idx.is_some(), egui::Button::new("Apply to Selected"))
                     .clicked()
@@ -3626,12 +3706,15 @@ impl GmsWebStudioApp {
         ui.group(|ui| {
             ui.label(RichText::new("Audio Gear (5-Slot Combo)").strong());
             egui::Grid::new("gear_slots_grid")
-                .num_columns(4)
+                .num_columns(if narrow_inspector { 2 } else { 4 })
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     for (s, slot) in self.gear_slots.iter_mut().enumerate().take(MAX_GEAR_SLOTS) {
                         ui.label(format!("Slot {} ID:", s + 1));
                         ui.add(egui::DragValue::new(&mut slot.0).range(0..=34));
+                        if narrow_inspector {
+                            ui.end_row();
+                        }
                         ui.label("Row (0..13):");
                         ui.add(egui::DragValue::new(&mut slot.1).range(0..=13));
                         ui.end_row();
@@ -3641,7 +3724,7 @@ impl GmsWebStudioApp {
                 ui.label("Gear Vol %:");
                 ui.add(egui::DragValue::new(&mut self.gear_vol).range(1..=100));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         self.selected_idx.is_some(),
@@ -3692,7 +3775,7 @@ impl GmsWebStudioApp {
     fn show_tab_transpose_and_gear(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.label(RichText::new("Pitch Shift & Tuning").strong());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Shift (Semitones):");
                 ui.add(egui::DragValue::new(&mut self.transpose_semi).range(-48..=48));
                 ui.label("Inst:");
@@ -3722,7 +3805,7 @@ impl GmsWebStudioApp {
                     self.status_text = format!("Reset default tuning ({moved} notes updated).");
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Root MIDI (0..127):");
                 ui.add(egui::DragValue::new(&mut self.manual_base_midi).range(0..=127));
                 if ui.button("Set Root Note").clicked() {
@@ -3743,7 +3826,7 @@ impl GmsWebStudioApp {
         ui.add_space(6.0);
         ui.group(|ui| {
             ui.label(RichText::new("Swap Instrument").strong());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("From ID:");
                 ui.add(egui::DragValue::new(&mut self.rep_from_id).range(1..=34));
                 ui.label("To ID:");
@@ -3785,7 +3868,7 @@ impl GmsWebStudioApp {
             }
 
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Always Pack:");
                 egui::ComboBox::from_id_salt("force_key_cb")
                     .selected_text(&self.force_gear_key)
@@ -3820,7 +3903,7 @@ impl GmsWebStudioApp {
         ui.add_space(6.0);
         ui.group(|ui| {
             ui.label(RichText::new("Trim & Clean Up").strong());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Delete Inst:");
                 egui::ComboBox::from_id_salt("del_inst_cb")
                     .selected_text(&self.delete_inst_key)
@@ -3952,7 +4035,7 @@ impl GmsWebStudioApp {
                 &mut self.q_empty_repeats,
                 "Compress Long Rests Using Repeat Blocks",
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Compress Rests").clicked() {
                     self.dispatch_bundle(BundleAction::CompressEmptyRepeats, true);
                 }
@@ -3965,20 +4048,27 @@ impl GmsWebStudioApp {
     }
 
     fn show_tab_compress_sheet(&mut self, ui: &mut egui::Ui) {
+        let narrow_inspector = ui.available_width() < 360.0;
         ui.group(|ui| {
             ui.label(RichText::new("Compress Sheet to Fit World (Compact 5.1)").strong());
             egui::Grid::new("c5_grid")
-                .num_columns(4)
+                .num_columns(if narrow_inspector { 2 } else { 4 })
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Target Steps:");
                     ui.add(egui::DragValue::new(&mut self.c5_target_cols).range(16..=5000));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Passes:");
                     ui.add(egui::DragValue::new(&mut self.c5_max_passes).range(1..=20));
                     ui.end_row();
 
                     ui.label("Max Loops:");
                     ui.add(egui::DragValue::new(&mut self.c5_max_loops).range(1..=14));
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Fine Passes:");
                     ui.add(egui::DragValue::new(&mut self.c5_max_subpasses).range(1..=6));
                     ui.end_row();
@@ -4013,6 +4103,9 @@ impl GmsWebStudioApp {
                         }
                     }
 
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Rest Mode:");
                     egui::ComboBox::from_id_salt("c5_gm")
                         .selected_text(&self.c5_gap_mode)
@@ -4033,6 +4126,9 @@ impl GmsWebStudioApp {
                                 ui.selectable_value(&mut self.c5_balance_mode, bm.to_string(), bm);
                             }
                         });
+                    if narrow_inspector {
+                        ui.end_row();
+                    }
                     ui.label("Bias:");
                     ui.add(
                         egui::DragValue::new(&mut self.c5_balance_bias)
@@ -4043,8 +4139,10 @@ impl GmsWebStudioApp {
 
                     ui.label("World Limit:");
                     ui.add(egui::DragValue::new(&mut self.world_limit).range(16..=10000));
-                    ui.label("");
-                    ui.label("");
+                    if !narrow_inspector {
+                        ui.label("");
+                        ui.label("");
+                    }
                     ui.end_row();
                 });
 
@@ -4145,7 +4243,10 @@ impl GmsWebStudioApp {
         };
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if is_compact {
+            if is_narrow {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(5.0, 4.0);
+            } else if is_compact {
                 ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
             }
 
@@ -4200,7 +4301,7 @@ impl GmsWebStudioApp {
 
                 let cur_label = format_note_label(self.active_note_id);
                 let inst_cb_w = if is_narrow {
-                    (ui.available_width() * 0.44).clamp(105.0, 165.0)
+                    (ui.available_width() * 0.36).clamp(92.0, 145.0)
                 } else {
                     190.0
                 };
