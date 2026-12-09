@@ -90,10 +90,15 @@ impl WebAudioEngine {
         self.playback.is_some()
     }
 
-    /// Resumes `AudioContext` on user gesture (and initializes the inline `AudioWorkletProcessor`).
+    /// Ensures `AudioContext` is resumed if already created (safe to call from `rAF`).
     pub fn resume_on_gesture(&mut self) {
         #[cfg(target_arch = "wasm32")]
-        self.backend.ensure_context_and_worklet(self.sample_rate);
+        self.backend.unlock_on_gesture(self.sample_rate, false);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn resume_on_dom_gesture(&mut self) {
+        self.backend.unlock_on_gesture(self.sample_rate, true);
     }
 
     /// Stops any active song or slice playback immediately.
@@ -245,9 +250,27 @@ impl WebAudioEngine {
     /// Returns the current playback song time in seconds using hardware `AudioContext.currentTime()`,
     /// or `None` if stopped (automatically clearing `self.playback` once non-looping playback ends).
     pub fn poll_song_seconds(&mut self) -> Option<f64> {
-        let clk = self.playback.as_ref()?.clone();
+        let mut clk = self.playback.as_ref()?.clone();
         #[cfg(target_arch = "wasm32")]
         {
+            match self.backend.playback_sync_state() {
+                PlaybackSyncState::Pending => {
+                    return Some(clk.origin_song_sec);
+                }
+                PlaybackSyncState::Failed => {
+                    self.stop();
+                    return None;
+                }
+                PlaybackSyncState::Started(actual_start) => {
+                    if (clk.start_ctx_time - actual_start).abs() > f64::EPSILON {
+                        clk.start_ctx_time = actual_start;
+                        if let Some(ref mut p) = self.playback {
+                            p.start_ctx_time = actual_start;
+                        }
+                    }
+                }
+                PlaybackSyncState::None => {}
+            }
             let now = self.backend.current_time();
             let elapsed = (now - clk.start_ctx_time).max(0.0);
             if clk.loop_enabled {
@@ -263,7 +286,7 @@ impl WebAudioEngine {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = clk;
+            let _ = &mut clk;
             None
         }
     }
@@ -528,6 +551,216 @@ registerProcessor('gms-click-processor', GmsClickProcessor);
 "#;
 
 #[cfg(target_arch = "wasm32")]
+fn configure_ios_audio_session() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(nav) = js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("navigator"))
+    else {
+        return;
+    };
+    if nav.is_undefined() || nav.is_null() {
+        return;
+    }
+    let Ok(session) =
+        js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("audioSession"))
+    else {
+        return;
+    };
+    if session.is_undefined() || session.is_null() {
+        return;
+    }
+    let type_key = wasm_bindgen::JsValue::from_str("type");
+    let already_playback = js_sys::Reflect::get(&session, &type_key)
+        .ok()
+        .and_then(|v| v.as_string())
+        .map(|s| s == "playback")
+        .unwrap_or(false);
+    if !already_playback {
+        let _ = js_sys::Reflect::set(
+            &session,
+            &type_key,
+            &wasm_bindgen::JsValue::from_str("playback"),
+        );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_ios_webkit() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(nav) = js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("navigator"))
+    else {
+        return false;
+    };
+    let ua = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("userAgent"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    if ua.contains("iPhone") || ua.contains("iPad") || ua.contains("iPod") {
+        return true;
+    }
+    let max_touch = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("maxTouchPoints"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    ua.contains("Macintosh") && max_touch > 1.0
+}
+
+#[cfg(target_arch = "wasm32")]
+fn create_silent_wav_blob_url() -> Option<String> {
+    let sample_rate: u32 = 8000;
+    let data_len: u32 = 4000;
+    let riff_size: u32 = 36 + data_len;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0x80);
+
+    let u8_arr = js_sys::Uint8Array::from(wav.as_slice());
+    let parts = js_sys::Array::of1(&u8_arr.buffer());
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type("audio/wav");
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()?;
+    web_sys::Url::create_object_url_with_blob(&blob).ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_ios_keepalive_html_audio(
+    el_slot: &mut Option<web_sys::Element>,
+    blob_url_slot: &mut Option<String>,
+    unlocked_slot: &Rc<RefCell<bool>>,
+    in_flight_slot: &Rc<RefCell<bool>>,
+) {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast as _;
+
+    if *unlocked_slot.borrow() || *in_flight_slot.borrow() {
+        return;
+    }
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+
+    if el_slot.is_none() {
+        let Ok(el) = document.create_element("audio") else {
+            return;
+        };
+        let Some(url) = create_silent_wav_blob_url() else {
+            return;
+        };
+        let _ = js_sys::Reflect::set(
+            &el,
+            &wasm_bindgen::JsValue::from_str("playsInline"),
+            &wasm_bindgen::JsValue::TRUE,
+        );
+        let _ = js_sys::Reflect::set(
+            &el,
+            &wasm_bindgen::JsValue::from_str("loop"),
+            &wasm_bindgen::JsValue::TRUE,
+        );
+        let _ = el.set_attribute("playsinline", "");
+        let _ = el.set_attribute("loop", "");
+        let _ = el.set_attribute("preload", "auto");
+        let _ = el.set_attribute("src", &url);
+
+        let el_for_vis = el.clone();
+        let unlocked_for_vis = unlocked_slot.clone();
+        let doc_for_vis = document.clone();
+        let on_vis = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+            let hidden = js_sys::Reflect::get(
+                &doc_for_vis,
+                &wasm_bindgen::JsValue::from_str("hidden"),
+            )
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+            if hidden {
+                if let Ok(pause_fn) =
+                    js_sys::Reflect::get(&el_for_vis, &wasm_bindgen::JsValue::from_str("pause"))
+                {
+                    if pause_fn.is_function() {
+                        let f: js_sys::Function = pause_fn.unchecked_into();
+                        let _ = f.call0(&el_for_vis);
+                    }
+                }
+                *unlocked_for_vis.borrow_mut() = false;
+            }
+        });
+        let _ = document.add_event_listener_with_callback(
+            "visibilitychange",
+            on_vis.as_ref().unchecked_ref(),
+        );
+        on_vis.forget();
+
+        *blob_url_slot = Some(url);
+        *el_slot = Some(el);
+    }
+
+    let Some(ref el) = *el_slot else {
+        return;
+    };
+    if let Ok(play_fn) = js_sys::Reflect::get(el, &wasm_bindgen::JsValue::from_str("play")) {
+        if play_fn.is_function() {
+            let f: js_sys::Function = play_fn.unchecked_into();
+            if let Ok(promise_val) = f.call0(el) {
+                if let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() {
+                    *in_flight_slot.borrow_mut() = true;
+                    let unlocked_c = unlocked_slot.clone();
+                    let in_flight_c = in_flight_slot.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let res = wasm_bindgen_futures::JsFuture::from(promise).await;
+                        *in_flight_c.borrow_mut() = false;
+                        if res.is_ok() {
+                            *unlocked_c.borrow_mut() = true;
+                        }
+                    });
+                } else {
+                    *unlocked_slot.borrow_mut() = true;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PlaybackSyncState {
+    #[default]
+    None,
+    Pending,
+    Started(f64),
+    Failed,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct PlaybackSync {
+    gen: u64,
+    state: PlaybackSyncState,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn context_state(ctx: &web_sys::AudioContext) -> String {
+    js_sys::Reflect::get(ctx, &wasm_bindgen::JsValue::from_str("state"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+}
+
+#[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct WasmAudioBackend {
     ctx: Option<web_sys::AudioContext>,
@@ -535,6 +768,11 @@ struct WasmAudioBackend {
     active_source: Option<web_sys::AudioBufferSourceNode>,
     worklet_node: Rc<RefCell<Option<web_sys::AudioWorkletNode>>>,
     worklet_init_started: bool,
+    keepalive_audio: Option<web_sys::Element>,
+    keepalive_blob_url: Option<String>,
+    html_audio_unlocked: Rc<RefCell<bool>>,
+    html_audio_in_flight: Rc<RefCell<bool>>,
+    playback_sync: Rc<RefCell<PlaybackSync>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -549,7 +787,8 @@ impl WasmAudioBackend {
         self.worklet_init_started = false;
     }
 
-    fn ensure_context(&mut self, sample_rate: u32) -> Result<web_sys::AudioContext, String> {
+    fn ensure_context(&mut self, _sample_rate: u32) -> Result<web_sys::AudioContext, String> {
+        configure_ios_audio_session();
         if let Some(ref ctx) = self.ctx {
             let state_str = js_sys::Reflect::get(ctx, &"state".into())
                 .ok()
@@ -564,10 +803,9 @@ impl WasmAudioBackend {
                 return Ok(ctx.clone());
             }
         }
-        let opts = web_sys::AudioContextOptions::new();
-        opts.set_sample_rate(sample_rate as f32);
-        let ctx = web_sys::AudioContext::new_with_context_options(&opts)
-            .or_else(|_| web_sys::AudioContext::new())
+        // Use the device's native hardware sample rate (e.g. 48 kHz on iOS/macOS) so WebKit
+        // doesn't silence or distort output; AudioBuffer carries its own sample_rate for resampling.
+        let ctx = web_sys::AudioContext::new()
             .map_err(|e| format!("AudioContext init failed: {e:?}"))?;
         let gain = ctx
             .create_gain()
@@ -581,6 +819,31 @@ impl WasmAudioBackend {
         Ok(ctx)
     }
 
+    fn unlock_on_gesture(&mut self, sample_rate: u32, from_dom_gesture: bool) {
+        if !from_dom_gesture {
+            if let Some(ref ctx) = self.ctx {
+                let state_str = js_sys::Reflect::get(ctx, &"state".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                if state_str != "running" {
+                    let _ = ctx.resume();
+                }
+            }
+            return;
+        }
+        configure_ios_audio_session();
+        if is_ios_webkit() {
+            start_ios_keepalive_html_audio(
+                &mut self.keepalive_audio,
+                &mut self.keepalive_blob_url,
+                &self.html_audio_unlocked,
+                &self.html_audio_in_flight,
+            );
+        }
+        self.ensure_context_and_worklet(sample_rate);
+    }
+
     fn ensure_context_and_worklet(&mut self, sample_rate: u32) {
         let Ok(ctx) = self.ensure_context(sample_rate) else {
             return;
@@ -589,6 +852,9 @@ impl WasmAudioBackend {
             return;
         }
         self.worklet_init_started = true;
+        if is_ios_webkit() {
+            return;
+        }
         let Ok(worklet) = ctx.audio_worklet() else {
             return;
         };
@@ -627,11 +893,20 @@ impl WasmAudioBackend {
     }
 
     fn stop_active_source(&mut self) {
+        {
+            let mut sync = self.playback_sync.borrow_mut();
+            sync.gen += 1;
+            sync.state = PlaybackSyncState::None;
+        }
         if let Some(src) = self.active_source.take() {
             #[allow(deprecated)]
             let _ = src.stop();
             let _ = src.disconnect();
         }
+    }
+
+    fn playback_sync_state(&self) -> PlaybackSyncState {
+        self.playback_sync.borrow().state
     }
 
     fn current_time(&self) -> f64 {
@@ -686,11 +961,49 @@ impl WasmAudioBackend {
                 .map_err(|e| format!("connect destination failed: {e:?}"))?;
         }
 
-        let start_time = ctx.current_time();
-        src.start_with_when(start_time)
-            .map_err(|e| format!("AudioBufferSourceNode.start failed: {e:?}"))?;
-        self.active_source = Some(src);
-        Ok(start_time)
+        if context_state(&ctx) == "running" {
+            let start_time = ctx.current_time() + 0.005;
+            src.start_with_when(start_time)
+                .map_err(|e| format!("AudioBufferSourceNode.start failed: {e:?}"))?;
+            self.active_source = Some(src);
+            let mut sync = self.playback_sync.borrow_mut();
+            sync.gen += 1;
+            sync.state = PlaybackSyncState::Started(start_time);
+            return Ok(start_time);
+        }
+
+        let promise = ctx
+            .resume()
+            .map_err(|e| format!("AudioContext.resume failed: {e:?}"))?;
+        let my_gen = {
+            let mut sync = self.playback_sync.borrow_mut();
+            sync.gen += 1;
+            sync.state = PlaybackSyncState::Pending;
+            sync.gen
+        };
+        self.active_source = Some(src.clone());
+
+        let ctx_c = ctx.clone();
+        let sync_c = self.playback_sync.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = wasm_bindgen_futures::JsFuture::from(promise).await;
+            let mut sync = sync_c.borrow_mut();
+            if sync.gen != my_gen {
+                return;
+            }
+            if res.is_ok() && context_state(&ctx_c) == "running" {
+                let actual_start = ctx_c.current_time() + 0.005;
+                if src.start_with_when(actual_start).is_ok() {
+                    sync.state = PlaybackSyncState::Started(actual_start);
+                } else {
+                    sync.state = PlaybackSyncState::Failed;
+                }
+            } else {
+                sync.state = PlaybackSyncState::Failed;
+            }
+        });
+
+        Ok(ctx.current_time())
     }
 
     fn play_click_samples(&mut self, ctx_sr: u32, stereo_interleaved: &[f32], buffer_sr: u32) {
@@ -707,8 +1020,14 @@ impl WasmAudioBackend {
             right.push(r);
         }
 
-        // Prefer inline Blob-registered AudioWorkletProcessor when ready and sample rates match.
-        if buffer_sr == ctx_sr {
+        // Prefer inline Blob-registered AudioWorkletProcessor when ready and actual hardware
+        // AudioContext.sampleRate matches buffer_sr.
+        let actual_ctx_sr = self
+            .ctx
+            .as_ref()
+            .map(|c| c.sample_rate().round() as u32)
+            .unwrap_or(ctx_sr);
+        if buffer_sr == actual_ctx_sr {
             if let Some(ref node) = *self.worklet_node.borrow() {
                 if let Ok(port) = node.port() {
                     let obj = js_sys::Object::new();
@@ -750,7 +1069,18 @@ impl WasmAudioBackend {
         } else {
             let _ = src.connect_with_audio_node(&ctx.destination());
         }
-        let _ = src.start();
+        if context_state(&ctx) == "running" {
+            let _ = src.start();
+        } else if let Ok(promise) = ctx.resume() {
+            let ctx_c = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok()
+                    && context_state(&ctx_c) == "running"
+                {
+                    let _ = src.start();
+                }
+            });
+        }
     }
 }
 
@@ -797,7 +1127,7 @@ fn register_audio_gesture_unlock(engine: &Rc<RefCell<WebAudioEngine>>) {
             engines.retain(|w| {
                 if let Some(rc) = w.upgrade() {
                     if let Ok(mut eng) = rc.try_borrow_mut() {
-                        eng.resume_on_gesture();
+                        eng.resume_on_dom_gesture();
                     }
                     true
                 } else {
@@ -811,9 +1141,8 @@ fn register_audio_gesture_unlock(engine: &Rc<RefCell<WebAudioEngine>>) {
     opts.set_capture(true);
     opts.set_passive(true);
     for evt in [
-        "touchstart",
         "touchend",
-        "pointerdown",
+        "pointerup",
         "mousedown",
         "click",
         "keydown",
