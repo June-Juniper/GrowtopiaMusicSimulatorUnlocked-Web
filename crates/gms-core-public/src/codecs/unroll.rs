@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::codecs::gmsf_io::GMSFProject;
+use crate::error::CodecError;
 use crate::models::cells::{get_cell_id, is_musical_note_id, Cell};
 use crate::models::gmsu::{GMSUEvent, GMSUProject};
 use crate::registry::{
@@ -12,6 +13,11 @@ use crate::registry::{
     NATURAL_PITCHES, STAFF_ROWS,
 };
 use crate::round_half_up_clamped;
+
+/// Maximum dense grid column width allowed during repeat-loop unrolling.
+pub const MAX_UNROLL_GRID_COLS: usize = 200_000;
+/// Maximum step timeline length emitted during repeat-loop unrolling.
+pub const MAX_UNROLL_STEPS: usize = 1_000_000;
 
 /// Extracts custom solved base MIDI mappings from metadata string (e.g. `'baseMidi: piano=50, guitar=52'`).
 pub fn extract_base_midi_from_metadata(metadata: &str) -> BTreeMap<String, i32> {
@@ -103,12 +109,12 @@ pub fn resolve_project_step_ticks(project: &GMSUProject, step_ticks: Option<u32>
     if let Some(ref imp) = project.import_quantize_params {
         if let Some(val) = imp.get("step_ticks") {
             if let Some(st) = val.as_u64() {
-                if st > 0 {
-                    return st as u32;
+                if let Some(valid) = u32::try_from(st).ok().filter(|&v| v > 0 && v <= 19_200) {
+                    return valid;
                 }
             } else if let Some(s) = val.as_str() {
                 if let Ok(st) = s.trim().parse::<u32>() {
-                    if st > 0 {
+                    if (1..=19_200).contains(&st) {
                         return st;
                     }
                 }
@@ -120,7 +126,7 @@ pub fn resolve_project_step_ticks(project: &GMSUProject, step_ticks: Option<u32>
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             if let Ok(st) = digits.parse::<u32>() {
-                if st > 0 {
+                if (1..=19_200).contains(&st) {
                     return st;
                 }
             }
@@ -140,7 +146,8 @@ pub fn unroll_repeat_grid_columns(
     end_col: Option<usize>,
     max_steps: Option<usize>,
 ) -> Vec<usize> {
-    if width == 0 || grid.is_empty() {
+    let eff_width = width.min(MAX_UNROLL_GRID_COLS);
+    if eff_width == 0 || grid.is_empty() {
         return Vec::new();
     }
     let eff_rows = rows.min(grid.len());
@@ -148,16 +155,16 @@ pub fn unroll_repeat_grid_columns(
         return Vec::new();
     }
 
-    let mut visited_repeats = vec![vec![false; width]; eff_rows];
-    let min_x = start_col.min(width.saturating_sub(1));
+    let mut visited_repeats = vec![vec![false; eff_width]; eff_rows];
+    let min_x = start_col.min(eff_width.saturating_sub(1));
     let mut x = min_x;
     let limit_col = match end_col {
-        None => width,
-        Some(ec) => width.min(x.max(ec) + 1),
+        None => eff_width,
+        Some(ec) => eff_width.min(x.max(ec).saturating_add(1)),
     };
     let max_s = match max_steps {
-        Some(ms) if ms > 0 => ms,
-        _ => (width * 50).max(4000),
+        Some(ms) if ms > 0 => ms.min(MAX_UNROLL_STEPS),
+        _ => eff_width.saturating_mul(50).clamp(4000, MAX_UNROLL_STEPS),
     };
 
     let mut col_timeline = Vec::new();
@@ -206,19 +213,16 @@ pub fn unroll_repeat_grid_columns(
     col_timeline
 }
 
-/// Unrolls unquantized `GMSUProject` events through its repeat loops (`|:` 12 and `:|` 13).
-/// Preserves exact sub-frame micro-timing (`dt`) and note durations (`duration_ticks`)
-/// across repeated loop passes.
-///
-/// Returns `(unrolled_events, col_timeline, total_ticks)`.
-pub fn unroll_gmsu_events(
+/// Fallible variant of [`unroll_gmsu_events`] that rejects timelines whose unroll grid
+/// would exceed `MAX_UNROLL_GRID_COLS` before allocating `rep_grid`.
+pub fn try_unroll_gmsu_events(
     project: &GMSUProject,
     start_tick: u32,
     end_tick: Option<u32>,
     step_ticks: Option<u32>,
-) -> (Vec<GMSUEvent>, Vec<usize>, u32) {
+) -> Result<(Vec<GMSUEvent>, Vec<usize>, u32), CodecError> {
     let st = resolve_project_step_ticks(project, step_ticks);
-    let rows = (project.rows as usize).max(1);
+    let rows = (project.rows as usize).clamp(1, STAFF_ROWS);
     let has_repeats = project
         .events
         .iter()
@@ -237,7 +241,7 @@ pub fn unroll_gmsu_events(
             })
             .cloned()
             .collect();
-        return (active, Vec::new(), project.duration_ticks);
+        return Ok((active, Vec::new(), project.duration_ticks));
     }
 
     let max_ev_t = project
@@ -247,14 +251,29 @@ pub fn unroll_gmsu_events(
         .max()
         .unwrap_or(0);
     let total_t = (project.duration_ticks as u64).max(max_ev_t);
-    let mut width = ((total_t as f64 / st as f64).ceil() as usize).max(1);
+    let width_f = (total_t as f64 / st as f64).ceil();
+    if !width_f.is_finite() || width_f > MAX_UNROLL_GRID_COLS as f64 {
+        return Err(CodecError::InvalidData(format!(
+            "Unroll grid width exceeds maximum {MAX_UNROLL_GRID_COLS} columns."
+        )));
+    }
     let max_frame = project
         .events
         .iter()
-        .map(|e| round_half_up_clamped(e.tick as f64 / st as f64).max(0) as usize)
+        .map(|e| round_half_up_clamped(e.tick as f64 / st as f64).max(0))
         .max()
         .unwrap_or(0);
-    width = width.max(max_frame + 1);
+    if max_frame >= MAX_UNROLL_GRID_COLS as i64 {
+        return Err(CodecError::InvalidData(format!(
+            "Unroll grid max frame {max_frame} exceeds maximum {MAX_UNROLL_GRID_COLS} columns."
+        )));
+    }
+    let width = (width_f as usize).max(max_frame as usize + 1).max(1);
+    if width > MAX_UNROLL_GRID_COLS {
+        return Err(CodecError::InvalidData(format!(
+            "Unroll grid width {width} exceeds maximum {MAX_UNROLL_GRID_COLS} columns."
+        )));
+    }
 
     let mut rep_grid = vec![vec![Cell::Note(0); width]; rows];
     for e in &project.events {
@@ -313,7 +332,22 @@ pub fn unroll_gmsu_events(
     let unrolled_dur = ((col_timeline.len() as u64 * st as u64).max(max_active_end))
         .min(u32::MAX as u64) as u32;
 
-    (active_evs, col_timeline, unrolled_dur)
+    Ok((active_evs, col_timeline, unrolled_dur))
+}
+
+/// Unrolls unquantized `GMSUProject` events through its repeat loops (`|:` 12 and `:|` 13).
+/// Preserves exact sub-frame micro-timing (`dt`) and note durations (`duration_ticks`)
+/// across repeated loop passes.
+///
+/// Returns `(unrolled_events, col_timeline, total_ticks)`.
+pub fn unroll_gmsu_events(
+    project: &GMSUProject,
+    start_tick: u32,
+    end_tick: Option<u32>,
+    step_ticks: Option<u32>,
+) -> (Vec<GMSUEvent>, Vec<usize>, u32) {
+    try_unroll_gmsu_events(project, start_tick, end_tick, step_ticks)
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0))
 }
 
 /// Maps original `tempo_map` entries onto the unrolled `col_timeline` when repeat loops expand playback.
@@ -380,7 +414,7 @@ pub fn gmsf_to_gmsu(gmsf: &GMSFProject, ppqn: u16, legacy_drums: bool) -> GMSUPr
     for c in 0..cols {
         let tick = (c as u32).saturating_mul(step_ticks);
         for (r, row) in gmsf.grid.iter().enumerate().take(rows) {
-            let cell = row[c];
+            let cell = row.get(c).copied().unwrap_or(Cell::Note(0));
             match cell {
                 Cell::AudioGear(gear) => {
                     for s in 0..crate::registry::MAX_GEAR_SLOTS {

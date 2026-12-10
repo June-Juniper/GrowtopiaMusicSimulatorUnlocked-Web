@@ -5,7 +5,7 @@ use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
 use crate::error::AudioError;
-use crate::riff::f32_to_wav_bytes;
+use crate::riff::try_f32_to_wav_bytes;
 
 /// Encodes interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) into a 16-bit PCM RIFF WAVE buffer.
 pub fn encode_wav_stereo_f32(
@@ -17,12 +17,17 @@ pub fn encode_wav_stereo_f32(
             "sample_rate must be > 0".to_string(),
         ));
     }
+    if stereo_interleaved.is_empty() {
+        return Err(AudioError::InvalidInput(
+            "Cannot export empty audio buffer".to_string(),
+        ));
+    }
     if !stereo_interleaved.len().is_multiple_of(2) {
         return Err(AudioError::InvalidInput(
             "stereo_interleaved length must be even".to_string(),
         ));
     }
-    Ok(f32_to_wav_bytes(stereo_interleaved, sample_rate, 2))
+    try_f32_to_wav_bytes(stereo_interleaved, sample_rate, 2)
 }
 
 /// Encodes interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) into a pure-Rust 16-bit FLAC bitstream.
@@ -35,22 +40,32 @@ pub fn encode_flac_stereo_f32(
             "sample_rate must be > 0".to_string(),
         ));
     }
+    if stereo_interleaved.is_empty() {
+        return Err(AudioError::InvalidInput(
+            "Cannot export empty audio buffer".to_string(),
+        ));
+    }
     if !stereo_interleaved.len().is_multiple_of(2) {
         return Err(AudioError::InvalidInput(
             "stereo_interleaved length must be even".to_string(),
         ));
     }
 
-    let pcm_i32: Vec<i32> = stereo_interleaved
-        .iter()
-        .map(|&s| {
-            if s.is_nan() {
-                0_i32
-            } else {
-                (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i32
-            }
-        })
-        .collect();
+    let mut pcm_i32 = Vec::new();
+    pcm_i32.try_reserve_exact(stereo_interleaved.len()).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!(
+            "Failed to allocate {} FLAC PCM samples: {e}",
+            stereo_interleaved.len()
+        ))
+    })?;
+    for &s in stereo_interleaved {
+        let q = if s.is_nan() {
+            0_i32
+        } else {
+            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i32
+        };
+        pcm_i32.push(q);
+    }
 
     let mut cfg = FlacConfig::default();
     cfg.multithread = false;
@@ -58,10 +73,13 @@ pub fn encode_flac_stereo_f32(
         .into_verified()
         .map_err(|(_, e)| AudioError::EncodeError(format!("FLAC config error: {e}")))?;
 
-    let source = MemSource::from_samples(&pcm_i32, 2, 16, sample_rate as usize);
-    let stream =
+    let stream = {
+        let source = MemSource::from_samples(&pcm_i32, 2, 16, sample_rate as usize);
         flacenc::encode_with_fixed_block_size(&verified_cfg, source, verified_cfg.block_size)
-            .map_err(|e| AudioError::EncodeError(format!("FLAC encode failed: {e}")))?;
+            .map_err(|e| AudioError::EncodeError(format!("FLAC encode failed: {e}")))?
+    };
+    // Free intermediate i32 PCM buffer before allocating the output FLAC bitstream.
+    drop(pcm_i32);
 
     let mut sink = ByteSink::new();
     stream

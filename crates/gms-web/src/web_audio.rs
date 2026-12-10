@@ -8,6 +8,8 @@
 //! - Inline Blob-registered `AudioWorkletProcessor` (`gms-click-processor`) with pooled fallback
 //!   for zero-latency `audition_single_cell` click auditioning
 
+#[cfg(target_arch = "wasm32")]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -301,6 +303,9 @@ impl WebAudioEngine {
         let count = bank
             .load_zip_bytes(zip_bytes)
             .map_err(|e| format!("notes.zip decode error: {e}"))?;
+        if count == 0 {
+            return Err("notes.zip contained 0 valid WAV samples".to_string());
+        }
         let sha = bank
             .zip_sha256()
             .map(str::to_string)
@@ -388,11 +393,23 @@ fn decode_decoded_bank(bytes: &[u8], expected_sr: u32, sha: &str, source: &str) 
 
 /// Spawns async startup load of `assets/notes.zip` using IndexedDB cache keyed by `(zip_sha256, sample_rate)`.
 #[cfg(target_arch = "wasm32")]
-pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
+pub fn spawn_load_default_sample_bank(
+    engine: Rc<RefCell<WebAudioEngine>>,
+    ctx: Option<egui::Context>,
+) {
     let target_sr = engine.borrow().sample_rate;
     engine.borrow_mut().status = SampleBankStatus::Loading("Checking cache...".to_string());
+    if let Some(ref c) = ctx {
+        c.request_repaint();
+    }
 
     wasm_bindgen_futures::spawn_local(async move {
+        let notify = || {
+            if let Some(ref c) = ctx {
+                c.request_repaint();
+            }
+        };
+
         // 1. Check IndexedDB for cached SHA + decoded SampleBank at target_sr
         if let Ok(Some(sha_bytes)) = idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_SHA_KEY).await {
             if let Ok(sha) = String::from_utf8(sha_bytes) {
@@ -412,6 +429,7 @@ pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
                                 cache_key,
                             };
                         }
+                        notify();
                         return;
                     }
                 }
@@ -420,10 +438,11 @@ pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
 
         // 2. Check IndexedDB for raw notes.zip bytes (e.g. sample rate changed after previous download)
         let zip_bytes = match idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY).await {
-            Ok(Some(cached_zip)) => cached_zip,
+            Ok(Some(cached_zip)) if !cached_zip.is_empty() => cached_zip,
             _ => {
                 engine.borrow_mut().status =
                     SampleBankStatus::Loading("Fetching assets/notes.zip...".to_string());
+                notify();
                 match fetch_notes_zip().await {
                     Ok(bytes) => {
                         let _ = idb_put_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY, &bytes).await;
@@ -431,6 +450,7 @@ pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
                     }
                     Err(err) => {
                         engine.borrow_mut().status = SampleBankStatus::Error(err);
+                        notify();
                         return;
                     }
                 }
@@ -453,6 +473,7 @@ pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
                 }
             }
         };
+        notify();
 
         if let Some((cache_key, encoded)) = encoded_cache {
             let _ = idb_put_bytes(IDB_STORE_SAMPLES, &cache_key, &encoded).await;
@@ -461,7 +482,11 @@ pub fn spawn_load_default_sample_bank(engine: Rc<RefCell<WebAudioEngine>>) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn spawn_load_default_sample_bank(_engine: Rc<RefCell<WebAudioEngine>>) {}
+pub fn spawn_load_default_sample_bank(
+    _engine: Rc<RefCell<WebAudioEngine>>,
+    _ctx: Option<egui::Context>,
+) {
+}
 
 /// Stores a user-uploaded `notes.zip` into the engine and persists it to IndexedDB under `(sha256, sample_rate)`.
 pub fn load_custom_notes_zip(
@@ -764,10 +789,13 @@ fn context_state(ctx: &web_sys::AudioContext) -> String {
 #[derive(Default)]
 struct WasmAudioBackend {
     ctx: Option<web_sys::AudioContext>,
+    ctx_generation: Rc<Cell<u64>>,
     master_gain: Option<web_sys::GainNode>,
     active_source: Option<web_sys::AudioBufferSourceNode>,
     worklet_node: Rc<RefCell<Option<web_sys::AudioWorkletNode>>>,
-    worklet_init_started: bool,
+    worklet_init_started: Rc<Cell<bool>>,
+    worklet_init_in_flight: Rc<Cell<bool>>,
+    resume_in_flight: Rc<Cell<bool>>,
     keepalive_audio: Option<web_sys::Element>,
     keepalive_blob_url: Option<String>,
     html_audio_unlocked: Rc<RefCell<bool>>,
@@ -776,15 +804,52 @@ struct WasmAudioBackend {
 }
 
 #[cfg(target_arch = "wasm32")]
+impl Drop for WasmAudioBackend {
+    fn drop(&mut self) {
+        self.reset_context();
+        if let Some(url) = self.keepalive_blob_url.take() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 impl WasmAudioBackend {
     fn reset_context(&mut self) {
+        self.ctx_generation
+            .set(self.ctx_generation.get().wrapping_add(1));
         self.stop_active_source();
         if let Some(ctx) = self.ctx.take() {
             let _ = ctx.close();
         }
         self.master_gain = None;
         *self.worklet_node.borrow_mut() = None;
-        self.worklet_init_started = false;
+        self.worklet_init_started.set(false);
+        self.worklet_init_in_flight.set(false);
+        self.resume_in_flight.set(false);
+        if let Some(url) = self.keepalive_blob_url.take() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+        self.keepalive_audio = None;
+        *self.html_audio_unlocked.borrow_mut() = false;
+    }
+
+    fn kick_resume_once(&self, ctx: &web_sys::AudioContext) {
+        if self.resume_in_flight.get() {
+            return;
+        }
+        if let Ok(promise) = ctx.resume() {
+            self.resume_in_flight.set(true);
+            let flag = self.resume_in_flight.clone();
+            let my_gen = self.ctx_generation.get();
+            let ctx_gen = self.ctx_generation.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                if ctx_gen.get() == my_gen {
+                    flag.set(false);
+                }
+            });
+        }
     }
 
     fn ensure_context(&mut self, _sample_rate: u32) -> Result<web_sys::AudioContext, String> {
@@ -848,10 +913,9 @@ impl WasmAudioBackend {
         let Ok(ctx) = self.ensure_context(sample_rate) else {
             return;
         };
-        if self.worklet_init_started {
+        if self.worklet_init_started.get() || self.worklet_init_in_flight.get() {
             return;
         }
-        self.worklet_init_started = true;
         if is_ios_webkit() {
             return;
         }
@@ -874,11 +938,20 @@ impl WasmAudioBackend {
             return;
         };
 
+        self.worklet_init_in_flight.set(true);
+        let my_gen = self.ctx_generation.get();
+        let ctx_gen_c = self.ctx_generation.clone();
+        let started_c = self.worklet_init_started.clone();
+        let in_flight_c = self.worklet_init_in_flight.clone();
         let gain_opt = self.master_gain.clone();
         let slot = self.worklet_node.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let res = wasm_bindgen_futures::JsFuture::from(promise).await;
             let _ = web_sys::Url::revoke_object_url(&blob_url);
+            if ctx_gen_c.get() != my_gen {
+                return;
+            }
+            in_flight_c.set(false);
             if res.is_ok() {
                 if let Ok(node) = web_sys::AudioWorkletNode::new(&ctx, "gms-click-processor") {
                     if let Some(gain) = gain_opt {
@@ -887,6 +960,7 @@ impl WasmAudioBackend {
                         let _ = node.connect_with_audio_node(&ctx.destination());
                     }
                     *slot.borrow_mut() = Some(node);
+                    started_c.set(true);
                 }
             }
         });
@@ -1012,6 +1086,14 @@ impl WasmAudioBackend {
         if frames == 0 {
             return;
         }
+        let Ok(ctx) = self.ensure_context(ctx_sr) else {
+            return;
+        };
+        // Never queue bursts of AudioBufferSourceNode::start() or worklet messages while suspended.
+        if context_state(&ctx) != "running" {
+            self.kick_resume_once(&ctx);
+            return;
+        }
 
         let mut left = Vec::with_capacity(frames);
         let mut right = Vec::with_capacity(frames);
@@ -1022,11 +1104,7 @@ impl WasmAudioBackend {
 
         // Prefer inline Blob-registered AudioWorkletProcessor when ready and actual hardware
         // AudioContext.sampleRate matches buffer_sr.
-        let actual_ctx_sr = self
-            .ctx
-            .as_ref()
-            .map(|c| c.sample_rate().round() as u32)
-            .unwrap_or(ctx_sr);
+        let actual_ctx_sr = ctx.sample_rate().round() as u32;
         if buffer_sr == actual_ctx_sr {
             if let Some(ref node) = *self.worklet_node.borrow() {
                 if let Ok(port) = node.port() {
@@ -1051,9 +1129,6 @@ impl WasmAudioBackend {
         }
 
         // Fallback: immediate one-shot AudioBufferSourceNode connected to master_gain.
-        let Ok(ctx) = self.ensure_context(ctx_sr) else {
-            return;
-        };
         let Ok(buf) = ctx.create_buffer(2, frames as u32, buffer_sr.max(1) as f32) else {
             return;
         };
@@ -1069,18 +1144,7 @@ impl WasmAudioBackend {
         } else {
             let _ = src.connect_with_audio_node(&ctx.destination());
         }
-        if context_state(&ctx) == "running" {
-            let _ = src.start();
-        } else if let Ok(promise) = ctx.resume() {
-            let ctx_c = ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok()
-                    && context_state(&ctx_c) == "running"
-                {
-                    let _ = src.start();
-                }
-            });
-        }
+        let _ = src.start();
     }
 }
 

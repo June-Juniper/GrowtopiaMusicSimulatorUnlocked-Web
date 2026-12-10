@@ -293,6 +293,44 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
     Ok(samples)
 }
 
+/// Fallible version of [`pcm16_to_wav_bytes`] using `try_reserve_exact`.
+pub fn try_pcm16_to_wav_bytes(
+    pcm_bytes: &[u8],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, AudioError> {
+    let data_len = u32::try_from(pcm_bytes.len()).map_err(|_| {
+        AudioError::RenderLimitExceeded("WAV payload exceeds 4 GiB RIFF limit".to_string())
+    })?;
+    let total_len = 44usize.checked_add(pcm_bytes.len()).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("WAV output size overflow".to_string())
+    })?;
+    let ch_u32 = channels as u32;
+    let byte_rate = sample_rate.saturating_mul(ch_u32).saturating_mul(2);
+    let block_align = channels.saturating_mul(2);
+    let riff_size = 36_u32.saturating_add(data_len);
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!("Failed to allocate {total_len} WAV bytes: {e}"))
+    })?;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm_bytes);
+    Ok(out)
+}
+
 /// Wraps raw interleaved 16-bit little-endian PCM bytes into a standard 44-byte RIFF WAVE container.
 pub fn pcm16_to_wav_bytes(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = pcm_bytes.len() as u32;
@@ -319,6 +357,26 @@ pub fn pcm16_to_wav_bytes(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> 
     out
 }
 
+/// Fallible version of [`f32_to_pcm16_bytes`] using `try_reserve_exact`.
+pub fn try_f32_to_pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, AudioError> {
+    let byte_len = samples.len().checked_mul(2).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("PCM16 byte length overflow".to_string())
+    })?;
+    let mut pcm = Vec::new();
+    pcm.try_reserve_exact(byte_len).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!("Failed to allocate {byte_len} PCM16 bytes: {e}"))
+    })?;
+    for &s in samples {
+        let q = if s.is_nan() {
+            0_i16
+        } else {
+            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i16
+        };
+        pcm.extend_from_slice(&q.to_le_bytes());
+    }
+    Ok(pcm)
+}
+
 /// Quantizes `f32` samples (in `[-1.0, 1.0]`) to interleaved 16-bit little-endian PCM bytes,
 /// matching NumPy `np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")`.
 pub fn f32_to_pcm16_bytes(samples: &[f32]) -> Vec<u8> {
@@ -332,6 +390,54 @@ pub fn f32_to_pcm16_bytes(samples: &[f32]) -> Vec<u8> {
         pcm.extend_from_slice(&q.to_le_bytes());
     }
     pcm
+}
+
+/// Fallible single-pass WAV encoder from interleaved `f32` samples (avoids intermediate PCM buffer).
+pub fn try_f32_to_wav_bytes(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, AudioError> {
+    let data_bytes = samples.len().checked_mul(2).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("WAV sample byte length overflow".to_string())
+    })?;
+    let data_len = u32::try_from(data_bytes).map_err(|_| {
+        AudioError::RenderLimitExceeded("WAV payload exceeds 4 GiB RIFF limit".to_string())
+    })?;
+    let total_len = 44usize.checked_add(data_bytes).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("WAV output size overflow".to_string())
+    })?;
+    let ch_u32 = channels as u32;
+    let byte_rate = sample_rate.saturating_mul(ch_u32).saturating_mul(2);
+    let block_align = channels.saturating_mul(2);
+    let riff_size = 36_u32.saturating_add(data_len);
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!("Failed to allocate {total_len} WAV bytes: {e}"))
+    })?;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let q = if s.is_nan() {
+            0_i16
+        } else {
+            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i16
+        };
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// Converts interleaved `f32` audio samples to a standard 16-bit PCM RIFF WAVE byte buffer.

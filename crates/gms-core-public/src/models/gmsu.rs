@@ -67,6 +67,16 @@ impl GMSUEvent {
             force_gear: false,
         }
     }
+
+    /// Clamps event fields into valid invariants after untrusted parsing or deserialization.
+    pub fn sanitize(&mut self) {
+        self.duration_ticks = self.duration_ticks.max(1);
+        self.cell_type = self.cell_type.min(2);
+        self.row_y = self.row_y.min((STAFF_ROWS - 1) as u8);
+        self.vol_pct = self.vol_pct.clamp(1, 100);
+        self.raw_midi = self.raw_midi.min(127);
+        self.raw_eff_vel = self.raw_eff_vel.clamp(1, 127);
+    }
 }
 
 /// Piecewise-linear tempo segment `(start_tick, start_sec, us_per_qn)`.
@@ -77,10 +87,57 @@ pub struct TempoSegment {
     pub us_per_qn: u32,
 }
 
+#[derive(Deserialize)]
+struct GMSUProjectRaw {
+    ver: u8,
+    ppqn: u16,
+    bpm: u16,
+    audio_gear_id: u8,
+    rows: u8,
+    fold_octave: bool,
+    legacy_drums: bool,
+    vel_tolerance: u8,
+    duration_ticks: u32,
+    tempo_map: Vec<(u32, u32)>,
+    base_midi_by_key: BTreeMap<String, i32>,
+    force_gear_keys: BTreeSet<String>,
+    events: Vec<GMSUEvent>,
+    metadata: String,
+    mapping_stats: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    import_quantize_params: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl From<GMSUProjectRaw> for GMSUProject {
+    fn from(raw: GMSUProjectRaw) -> Self {
+        let mut proj = Self {
+            ver: raw.ver,
+            ppqn: raw.ppqn,
+            bpm: raw.bpm,
+            audio_gear_id: raw.audio_gear_id,
+            rows: raw.rows,
+            fold_octave: raw.fold_octave,
+            legacy_drums: raw.legacy_drums,
+            vel_tolerance: raw.vel_tolerance,
+            duration_ticks: raw.duration_ticks,
+            tempo_map: raw.tempo_map,
+            base_midi_by_key: raw.base_midi_by_key,
+            force_gear_keys: raw.force_gear_keys,
+            events: raw.events,
+            metadata: raw.metadata,
+            mapping_stats: raw.mapping_stats,
+            import_quantize_params: raw.import_quantize_params,
+        };
+        proj.sanitize();
+        proj
+    }
+}
+
 /// Unquantized Growtopia Music container (`.GMSU`).
 /// Preserves exact MIDI PPQN, tempo map, and tick timings while binding every event
 /// to Growtopia's 14-row staff and 34 Note IDs.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(from = "GMSUProjectRaw")]
 pub struct GMSUProject {
     pub ver: u8,
     pub ppqn: u16,
@@ -110,7 +167,8 @@ impl Default for GMSUProject {
 impl GMSUProject {
     pub fn new(ppqn: u16, bpm: f64) -> Self {
         let ppqn_clamped = ppqn.max(1);
-        let bpm_clamped = (bpm.round_ties_even() as i64).clamp(1, 1000) as u16;
+        let eff_bpm = if bpm.is_finite() { bpm } else { 120.0 };
+        let bpm_clamped = (eff_bpm.round_ties_even() as i64).clamp(1, 1000) as u16;
         let us_per_qn = (60_000_000.0 / bpm_clamped as f64).round_ties_even().max(1.0) as u32;
         Self {
             ver: 1,
@@ -129,6 +187,29 @@ impl GMSUProject {
             metadata: String::new(),
             mapping_stats: BTreeMap::new(),
             import_quantize_params: None,
+        }
+    }
+
+    /// Clamps header, tempo map, and event fields into safe invariants.
+    pub fn sanitize(&mut self) {
+        self.ver = 1;
+        self.ppqn = self.ppqn.max(24);
+        self.bpm = self.bpm.clamp(1, 1000);
+        if self.audio_gear_id == 0 {
+            self.audio_gear_id = ID_AUDIO_GEAR;
+        }
+        self.rows = self.rows.clamp(1, STAFF_ROWS as u8);
+        self.vel_tolerance = self.vel_tolerance.min(100);
+        let default_us = (60_000_000.0 / self.bpm as f64)
+            .round_ties_even()
+            .max(1.0) as u32;
+        for (_, us_qn) in &mut self.tempo_map {
+            if *us_qn == 0 {
+                *us_qn = default_us;
+            }
+        }
+        for ev in &mut self.events {
+            ev.sanitize();
         }
     }
 
@@ -295,7 +376,7 @@ impl GMSUProject {
     }
 
     /// Re-evaluates `(note_id, row_y, vol_pct)` for all plain note events using caller-supplied
-    /// drum-remapping and auto-BaseMIDI solver callbacks (provided by an optional remote backend).
+    /// drum-remapping and auto-BaseMIDI solver callbacks (provided server-side by `gms-private`).
     pub fn remap_all_pitches_with<FDrum, FSolver>(
         &mut self,
         base_midi_mode: &str,

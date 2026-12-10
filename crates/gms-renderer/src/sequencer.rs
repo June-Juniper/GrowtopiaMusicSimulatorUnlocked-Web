@@ -2,7 +2,7 @@
 //! porting `gms_studio/ui/gui.py` and `gms_studio/ui/gpu_engine.py`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
@@ -243,7 +243,7 @@ impl SequencerViewportState {
 
     /// Zooms by `factor` (> 1 zooms in, < 1 zooms out) matching `gui.py` zoom logic.
     pub fn zoom(&mut self, factor: f32) {
-        if factor <= 0.0 {
+        if !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let st = self.step_ticks.max(1) as f32;
@@ -407,6 +407,8 @@ pub struct SequencerRenderData {
     pub range_start_col: u32,
     pub range_end_col: u32,
     pub legacy_drums: bool,
+    /// Maximum `duration_ticks` across `gmsu_events` (used for viewport culling lookback).
+    pub project_max_dur: u32,
     pub telemetry_fps: f32,
     pub telemetry_frame_ms: f32,
     pub adapter_name: String,
@@ -421,6 +423,8 @@ impl SequencerRenderData {
         step_ticks_override: Option<u32>,
     ) -> Self {
         let st = resolve_project_step_ticks(project, step_ticks_override).max(1);
+        let multi_set: HashSet<usize> = multi_indices.iter().copied().collect();
+        let mut project_max_dur = 0u32;
         let mut events: Vec<SequencerEventItem> = project
             .events
             .iter()
@@ -443,14 +447,16 @@ impl SequencerRenderData {
                 } else {
                     RenderEventKind::from_note_id(ev.note_id, 0)
                 };
+                let dur = ev.duration_ticks.max(1);
+                project_max_dur = project_max_dur.max(dur);
                 SequencerEventItem {
                     tick: ev.tick,
-                    duration_ticks: ev.duration_ticks.max(1),
+                    duration_ticks: dur,
                     row_y: ev.row_y,
                     vol_pct: ev.vol_pct,
                     kind,
                     is_primary_selected: primary_idx == Some(idx),
-                    is_multi_selected: multi_indices.contains(&idx),
+                    is_multi_selected: multi_set.contains(&idx),
                 }
             })
             .collect();
@@ -463,6 +469,7 @@ impl SequencerRenderData {
             target_cols: 295,
             world_limit_cols: 400,
             legacy_drums: project.legacy_drums,
+            project_max_dur,
             ..Default::default()
         }
     }
@@ -477,12 +484,13 @@ impl SequencerRenderData {
         self.gmsf_cells.clear();
         self.gmsf_total_cols = gmsf.columns as u32;
         self.selected_empty_gmsf_cell = None;
+        let multi_set: HashSet<(u8, u32)> = multi_cells.iter().copied().collect();
 
         for (r, row_slice) in gmsf.grid.iter().enumerate().take(gmsf.rows.min(STAFF_ROWS)) {
             for (col, cell) in row_slice.iter().enumerate().take(gmsf.columns) {
                 let pos = (r as u8, col as u32);
                 let is_primary = primary_cell == Some(pos);
-                let is_multi = multi_cells.contains(&pos);
+                let is_multi = multi_set.contains(&pos);
                 match cell {
                     Cell::Note(0) => {
                         if is_primary {
@@ -1491,7 +1499,11 @@ fn draw_gmsu_layers(
     } else {
         (render_end_t as u64).saturating_add(1)
     };
-    let max_dur = 15360u32;
+    let max_dur = if data.project_max_dur > 0 {
+        data.project_max_dur
+    } else {
+        ev_list.iter().map(|e| e.duration_ticks).max().unwrap_or(0)
+    };
     let start_search_t = render_start_t.saturating_sub(max_dur);
     let start_idx = if data.is_dragging_move {
         0
@@ -1559,6 +1571,79 @@ fn draw_gmsu_layers(
             .map(|(i, _)| i)
     });
 
+    // O(N) per-row backward sweep to compute unoccluded horizontal spans against later notes.
+    let mut row_stacks: [Vec<(f32, f32)>; STAFF_ROWS] = Default::default();
+    let mut vis_spans = vec![(0.0f32, 0.0f32); visible.len()];
+    for (idx, item) in visible.iter().enumerate().rev() {
+        let r = item.ev.row_y as usize;
+        if r >= STAFF_ROWS {
+            vis_spans[idx] = (item.x0, item.x1);
+            continue;
+        }
+        let stack = &mut row_stacks[r];
+        let mut vis_x0 = item.x0;
+        let mut vis_x1 = item.x1;
+
+        if stack.last().is_none_or(|&(s, _)| item.x0 <= s) {
+            if let Some(&(s0, e0)) = stack.last() {
+                if s0 <= item.x0 {
+                    vis_x0 = vis_x0.max(e0);
+                    if stack.len() >= 2 {
+                        let (s1, _) = stack[stack.len() - 2];
+                        vis_x1 = vis_x1.min(s1);
+                    }
+                } else {
+                    vis_x1 = vis_x1.min(s0);
+                }
+            }
+            let mut merged_end = item.x1;
+            while let Some(&(ts, te)) = stack.last() {
+                if ts <= merged_end {
+                    merged_end = merged_end.max(te);
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            stack.push((item.x0, merged_end));
+        } else {
+            for &(s, e) in stack.iter().rev() {
+                if e <= vis_x0 {
+                    continue;
+                }
+                if s <= vis_x0 {
+                    vis_x0 = vis_x0.max(e);
+                } else {
+                    vis_x1 = vis_x1.min(s);
+                    break;
+                }
+            }
+            let mut ns = item.x0;
+            let mut ne = item.x1;
+            let mut next = Vec::with_capacity(stack.len() + 1);
+            let mut inserted = false;
+            for &(s, e) in stack.iter() {
+                if e < ns {
+                    if !inserted {
+                        next.push((ns, ne));
+                        inserted = true;
+                    }
+                    next.push((s, e));
+                } else if s > ne {
+                    next.push((s, e));
+                } else {
+                    ns = ns.min(s);
+                    ne = ne.max(e);
+                }
+            }
+            if !inserted {
+                next.push((ns, ne));
+            }
+            *stack = next;
+        }
+        vis_spans[idx] = (vis_x0, vis_x1);
+    }
+
     for (idx, item) in visible.iter().enumerate() {
         let ev = item.ev;
         let x0 = item.x0;
@@ -1569,25 +1654,7 @@ fn draw_gmsu_layers(
         let cell_w = x1 - x0;
         let show_row_text = (raw_y0 + y1) * 0.5 >= hh + 2.0;
 
-        // Compute unoccluded visible horizontal span against later notes on the same row.
-        let mut vis_x0 = x0;
-        let mut vis_x1 = x1;
-        for later in &visible[idx + 1..] {
-            if later.ev.row_y != ev.row_y {
-                continue;
-            }
-            if later.x0 >= vis_x1 || later.x1 <= vis_x0 {
-                continue;
-            }
-            if later.x0 <= vis_x0 && later.x1 >= vis_x1 {
-                vis_x1 = vis_x0;
-                break;
-            } else if later.x0 <= vis_x0 {
-                vis_x0 = later.x1;
-            } else if later.x0 < vis_x1 {
-                vis_x1 = later.x0;
-            }
-        }
+        let (vis_x0, vis_x1) = vis_spans[idx];
         let vis_w = (vis_x1 - vis_x0).max(0.0);
         let is_hovered = hovered_idx == Some(idx);
 
@@ -1763,11 +1830,9 @@ fn draw_gmsu_layers(
                     let dur_str = if ev.duration_ticks != st {
                         let col_len = ev.duration_ticks as f32 / st as f32;
                         if col_len >= 0.25 {
-                            format!(" {:.2}c", col_len)
-                                .trim_end_matches('0')
-                                .trim_end_matches('.')
-                                .to_string()
-                                + if col_len.fract() == 0.0 { "c" } else { "" }
+                            let num = format!("{:.2}", col_len);
+                            let trimmed = num.trim_end_matches('0').trim_end_matches('.');
+                            format!(" {trimmed}c")
                         } else {
                             format!(" {}t", ev.duration_ticks)
                         }
@@ -1966,127 +2031,129 @@ fn draw_gmsf_layers(
     let ruler_tick = color32_to_rgba(p.ruler_tick, 1.0);
     let mut last_gmsf_lbl_x = -9999.0f32;
 
-    for col_idx in start_c..=start_c.max(end_c) {
-        let x0 = vp.col_to_x(col_idx as f32);
-        let is_beat = col_idx % 4 == 0;
-        let is_bar = col_idx % 16 == 0;
-        let is_100_boundary = col_idx > 0 && col_idx % page_sz == 0;
+    if data.gmsf_total_cols > 0 && start_c <= end_c {
+        for col_idx in start_c..=end_c {
+            let x0 = vp.col_to_x(col_idx as f32);
+            let is_beat = col_idx % 4 == 0;
+            let is_bar = col_idx % 16 == 0;
+            let is_100_boundary = col_idx > 0 && col_idx % page_sz == 0;
 
-        let line_col = if is_100_boundary {
-            amber
-        } else if is_bar {
-            color32_to_rgba(p.grid_bar, 1.0)
-        } else if is_beat {
-            color32_to_rgba(p.grid_beat, 1.0)
-        } else {
-            color32_to_rgba(p.grid_cell, 1.0)
-        };
-        out.push_line(
-            0,
-            x0,
-            hh,
-            x0,
-            grid_bottom,
-            line_col,
-            if is_100_boundary { 2.0 } else { 1.0 },
-            None,
-        );
-        let tick_h = if is_bar {
-            10.0
-        } else if is_beat {
-            7.0
-        } else {
-            4.0
-        };
-        out.push_line(
-            0,
-            x0,
-            hh - tick_h,
-            x0,
-            hh - 1.0,
-            ruler_tick,
-            if is_bar { 2.0 } else { 1.0 },
-            None,
-        );
-
-        let note_num_1 = (col_idx as u64).saturating_add(1);
-        let local_num_1 = (col_idx % page_sz) + 1;
-        if vp.pixels_per_col >= 24.0 {
-            let lbl_txt = if is_beat || vp.pixels_per_col >= 32.0 {
-                format!("C{note_num_1}")
-            } else {
-                format!("{note_num_1}")
-            };
-            let style = TextStyle::mono(8);
-            let (est_w, _) = atlas.measure_text(&lbl_txt, style);
-            let lbl_col = if is_bar {
-                color32_to_rgba(p.ruler_bar_fg, 1.0)
+            let line_col = if is_100_boundary {
+                amber
+            } else if is_bar {
+                color32_to_rgba(p.grid_bar, 1.0)
             } else if is_beat {
-                color32_to_rgba(p.ruler_beat_fg, 1.0)
+                color32_to_rgba(p.grid_beat, 1.0)
             } else {
-                color32_to_rgba(p.ruler_sub_fg, 1.0)
+                color32_to_rgba(p.grid_cell, 1.0)
             };
-            if x0 + 2.0 >= last_gmsf_lbl_x && (is_bar || est_w + 2.0 <= vp.pixels_per_col) {
-                if vp.page_mode_100 && vp.current_page > 0 {
-                    atlas.layout_text(
-                        x0 + 2.0,
-                        9.0,
-                        &lbl_txt,
-                        if is_beat {
-                            TextStyle::mono_bold(7)
-                        } else {
-                            TextStyle::mono(7)
-                        },
-                        TextAnchor::W,
-                        lbl_col,
-                        &mut out.layers[0].texts,
-                    );
-                    let local_lbl = format!("#{local_num_1}");
-                    atlas.layout_text(
-                        x0 + 2.0,
-                        21.0,
-                        &local_lbl,
-                        TextStyle::mono(7),
-                        TextAnchor::W,
-                        if is_beat {
-                            amber
-                        } else {
-                            color32_to_rgba(p.ruler_sub_fg, 1.0)
-                        },
-                        &mut out.layers[0].texts,
-                    );
+            out.push_line(
+                0,
+                x0,
+                hh,
+                x0,
+                grid_bottom,
+                line_col,
+                if is_100_boundary { 2.0 } else { 1.0 },
+                None,
+            );
+            let tick_h = if is_bar {
+                10.0
+            } else if is_beat {
+                7.0
+            } else {
+                4.0
+            };
+            out.push_line(
+                0,
+                x0,
+                hh - tick_h,
+                x0,
+                hh - 1.0,
+                ruler_tick,
+                if is_bar { 2.0 } else { 1.0 },
+                None,
+            );
+
+            let note_num_1 = (col_idx as u64).saturating_add(1);
+            let local_num_1 = (col_idx % page_sz) + 1;
+            if vp.pixels_per_col >= 24.0 {
+                let lbl_txt = if is_beat || vp.pixels_per_col >= 32.0 {
+                    format!("C{note_num_1}")
                 } else {
+                    format!("{note_num_1}")
+                };
+                let style = TextStyle::mono(8);
+                let (est_w, _) = atlas.measure_text(&lbl_txt, style);
+                let lbl_col = if is_bar {
+                    color32_to_rgba(p.ruler_bar_fg, 1.0)
+                } else if is_beat {
+                    color32_to_rgba(p.ruler_beat_fg, 1.0)
+                } else {
+                    color32_to_rgba(p.ruler_sub_fg, 1.0)
+                };
+                if x0 + 2.0 >= last_gmsf_lbl_x && (is_bar || est_w + 2.0 <= vp.pixels_per_col) {
+                    if vp.page_mode_100 && vp.current_page > 0 {
+                        atlas.layout_text(
+                            x0 + 2.0,
+                            9.0,
+                            &lbl_txt,
+                            if is_beat {
+                                TextStyle::mono_bold(7)
+                            } else {
+                                TextStyle::mono(7)
+                            },
+                            TextAnchor::W,
+                            lbl_col,
+                            &mut out.layers[0].texts,
+                        );
+                        let local_lbl = format!("#{local_num_1}");
+                        atlas.layout_text(
+                            x0 + 2.0,
+                            21.0,
+                            &local_lbl,
+                            TextStyle::mono(7),
+                            TextAnchor::W,
+                            if is_beat {
+                                amber
+                            } else {
+                                color32_to_rgba(p.ruler_sub_fg, 1.0)
+                            },
+                            &mut out.layers[0].texts,
+                        );
+                    } else {
+                        atlas.layout_text(
+                            x0 + 2.0,
+                            hh * 0.5 - 2.0,
+                            &lbl_txt,
+                            if is_bar {
+                                TextStyle::mono_bold(8)
+                            } else {
+                                TextStyle::mono(8)
+                            },
+                            TextAnchor::W,
+                            lbl_col,
+                            &mut out.layers[0].texts,
+                        );
+                    }
+                    last_gmsf_lbl_x = x0 + 2.0 + est_w + 3.0;
+                }
+            } else if is_bar || (is_beat && vp.pixels_per_col >= 18.0) {
+                let lbl_txt = format!("C{note_num_1}");
+                let style = TextStyle::mono(8);
+                let (est_w, _) = atlas.measure_text(&lbl_txt, style);
+                if x0 + 2.0 >= last_gmsf_lbl_x {
                     atlas.layout_text(
                         x0 + 2.0,
                         hh * 0.5 - 2.0,
                         &lbl_txt,
-                        if is_bar {
-                            TextStyle::mono_bold(8)
-                        } else {
-                            TextStyle::mono(8)
-                        },
+                        style,
                         TextAnchor::W,
-                        lbl_col,
+                        color32_to_rgba(p.ruler_beat_fg, 1.0),
                         &mut out.layers[0].texts,
                     );
+                    last_gmsf_lbl_x = x0 + 2.0 + est_w + 4.0;
                 }
-                last_gmsf_lbl_x = x0 + 2.0 + est_w + 3.0;
-            }
-        } else if is_bar || (is_beat && vp.pixels_per_col >= 18.0) {
-            let lbl_txt = format!("C{note_num_1}");
-            let style = TextStyle::mono(8);
-            let (est_w, _) = atlas.measure_text(&lbl_txt, style);
-            if x0 + 2.0 >= last_gmsf_lbl_x {
-                atlas.layout_text(
-                    x0 + 2.0,
-                    hh * 0.5 - 2.0,
-                    &lbl_txt,
-                    style,
-                    TextAnchor::W,
-                    color32_to_rgba(p.ruler_beat_fg, 1.0),
-                    &mut out.layers[0].texts,
-                );
-                last_gmsf_lbl_x = x0 + 2.0 + est_w + 4.0;
             }
         }
     }
@@ -2098,7 +2165,7 @@ fn draw_gmsf_layers(
     let gold = color32_to_rgba(hex("#ffcc00"), 1.0);
 
     if let Some((er, ec)) = data.selected_empty_gmsf_cell {
-        if ec >= start_c && ec <= end_c {
+        if data.gmsf_total_cols > 0 && ec >= start_c && ec <= end_c && ec < data.gmsf_total_cols {
             let x0 = vp.col_to_x(ec as f32) + 1.0;
             let x1 = x0 + vp.pixels_per_col - 2.0;
             let raw_y0 = vp.row_to_y(er) + 1.0;
@@ -2401,7 +2468,8 @@ impl DynamicGpuBuffer {
         initial_bytes: u64,
         usage: wgpu::BufferUsages,
     ) -> Self {
-        let cap = initial_bytes.max(64);
+        let max_buf = (device.limits().max_buffer_size & !3).max(64);
+        let cap = initial_bytes.max(64).min(max_buf);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: cap,
@@ -2416,14 +2484,33 @@ impl DynamicGpuBuffer {
         }
     }
 
-    fn write_slice<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) {
+    fn write_slice<T: Pod>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[T],
+    ) -> usize {
         if data.is_empty() {
-            return;
+            return 0;
         }
-        let bytes = bytemuck::cast_slice(data);
+        let elem_size = std::mem::size_of::<T>() as u64;
+        let max_buf = (device.limits().max_buffer_size & !3).max(64);
+        let max_elems = if elem_size == 0 {
+            data.len()
+        } else {
+            usize::try_from(max_buf / elem_size).unwrap_or(usize::MAX)
+        };
+        let write_count = data.len().min(max_elems);
+        if write_count == 0 {
+            return 0;
+        }
+        let bytes = bytemuck::cast_slice(&data[..write_count]);
         let needed = bytes.len() as u64;
         if needed > self.capacity_bytes {
-            let next_cap = needed.next_power_of_two().max(self.capacity_bytes * 2);
+            let next_cap = needed
+                .next_power_of_two()
+                .max(self.capacity_bytes.saturating_mul(2))
+                .min(max_buf);
             self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
                 size: next_cap,
@@ -2433,6 +2520,7 @@ impl DynamicGpuBuffer {
             self.capacity_bytes = next_cap;
         }
         queue.write_buffer(&self.buffer, 0, bytes);
+        write_count
     }
 }
 
@@ -2872,6 +2960,7 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
             .expect("SequencerGpuResources inserted");
 
         let dpr = screen_descriptor.pixels_per_point;
+        res.atlas.begin_frame();
         res.atlas.set_dpr(dpr);
 
         let w = self.viewport_size_pt[0].max(1.0);
@@ -2934,13 +3023,33 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
             viewport_info: [w, h, dpr, target_is_srgb],
         };
         queue.write_buffer(&vp_bufs.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        vp_bufs.quad_instances.write_slice(device, queue, &all_quads);
-        vp_bufs
+        let max_q = vp_bufs
+            .quad_instances
+            .write_slice(device, queue, &all_quads)
+            .min(u32::MAX as usize) as u32;
+        let max_s = vp_bufs
             .stipple_instances
-            .write_slice(device, queue, &all_stipples);
-        vp_bufs.line_instances.write_slice(device, queue, &all_lines);
-        vp_bufs.poly_vertices.write_slice(device, queue, &all_polys);
-        vp_bufs.text_instances.write_slice(device, queue, &all_texts);
+            .write_slice(device, queue, &all_stipples)
+            .min(u32::MAX as usize) as u32;
+        let max_l = vp_bufs
+            .line_instances
+            .write_slice(device, queue, &all_lines)
+            .min(u32::MAX as usize) as u32;
+        let max_p = vp_bufs
+            .poly_vertices
+            .write_slice(device, queue, &all_polys)
+            .min(u32::MAX as usize) as u32;
+        let max_t = vp_bufs
+            .text_instances
+            .write_slice(device, queue, &all_texts)
+            .min(u32::MAX as usize) as u32;
+        for r in &mut ranges {
+            r.quads = r.quads.start.min(max_q)..r.quads.end.min(max_q);
+            r.stipples = r.stipples.start.min(max_s)..r.stipples.end.min(max_s);
+            r.lines = r.lines.start.min(max_l)..r.lines.end.min(max_l);
+            r.polys = r.polys.start.min(max_p)..r.polys.end.min(max_p);
+            r.texts = r.texts.start.min(max_t)..r.texts.end.min(max_t);
+        }
         vp_bufs.layer_ranges = ranges;
 
         Vec::new()
@@ -3214,5 +3323,93 @@ mod tests {
         };
         build_sequencer_batches(1280.0, 520.0, &vp_loop, &data, &mut atlas, &mut batch);
         assert!(!batch.layers[0].lines.is_empty());
+    }
+
+    #[test]
+    fn sequencer_regression_fixes_long_note_zoom_nan_zero_gmsf_cols_and_dur_label() {
+        // 1. zoom(NaN / Inf / <= 0) must be a no-op
+        let mut vp = SequencerViewportState::default();
+        vp.sync_square_grid();
+        let orig_rh = vp.row_height;
+        let orig_ppc = vp.pixels_per_col;
+        vp.zoom(f32::NAN);
+        vp.zoom(f32::INFINITY);
+        vp.zoom(0.0);
+        vp.zoom(-2.0);
+        assert_eq!(vp.row_height, orig_rh);
+        assert_eq!(vp.pixels_per_col, orig_ppc);
+
+        // 2. Long note > 15360 ticks stays visible when scrolled past tick + 15360
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.duration_ticks = 60_000;
+        proj.events.push(gms_core_public::models::gmsu::GMSUEvent::new(
+            0,
+            40_000,
+            0,
+            1,
+            0,
+            100,
+            60,
+            100,
+            Some("piano"),
+            None,
+        ));
+        let data = SequencerRenderData::from_gmsu_project(&proj, None, &[], Some(120));
+        assert_eq!(data.project_max_dur, 40_000);
+        let mut vp_scrolled = SequencerViewportState {
+            step_ticks: 120,
+            scroll_x_units: 30_000.0,
+            ..Default::default()
+        };
+        vp_scrolled.sync_square_grid();
+        let mut atlas = GlyphAtlas::new();
+        let mut batch = SequencerBatch::default();
+        build_sequencer_batches(1280.0, 520.0, &vp_scrolled, &data, &mut atlas, &mut batch);
+        assert_eq!(batch.layers[1].quads.len(), 1);
+
+        // 3. Duplicate "cc" duration label fixed (2.00 cols -> " 2c", not " 2.00cc")
+        let mut proj_dur = GMSUProject::new(480, 120.0);
+        proj_dur.duration_ticks = 960;
+        proj_dur.events.push(gms_core_public::models::gmsu::GMSUEvent::new(
+            0,
+            240, // 2 cols at step_ticks=120
+            0,
+            1,
+            0,
+            100,
+            60,
+            100,
+            Some("piano"),
+            None,
+        ));
+        let data_dur = SequencerRenderData::from_gmsu_project(&proj_dur, None, &[], Some(120));
+        let mut vp_dur = SequencerViewportState {
+            step_ticks: 120,
+            pixels_per_col: 96.0,
+            pixels_per_tick: 96.0 / 120.0,
+            square_grid: false,
+            ..Default::default()
+        };
+        vp_dur.clamp_params();
+        let mut atlas_dur = GlyphAtlas::new();
+        let mut batch_dur = SequencerBatch::default();
+        build_sequencer_batches(1280.0, 520.0, &vp_dur, &data_dur, &mut atlas_dur, &mut batch_dur);
+        // "C[1] 2c" -> 6 visible glyphs (space has 0x0 bitmap), NOT 10 ("C[1] 2.00cc")!
+        assert_eq!(batch_dur.layers[1].texts.len(), 6);
+
+        // 4. gmsf_total_cols == 0 draws no phantom column lines
+        let empty_gmsf_data = SequencerRenderData {
+            gmsf_total_cols: 0,
+            ..Default::default()
+        };
+        let vp_gmsf = SequencerViewportState {
+            view_mode: SequencerViewMode::Gmsf,
+            ..Default::default()
+        };
+        let mut batch_gmsf = SequencerBatch::default();
+        build_sequencer_batches(1280.0, 520.0, &vp_gmsf, &empty_gmsf_data, &mut atlas_dur, &mut batch_gmsf);
+        // Only the grid bottom bevel (1) + octave divider (1) + ruler top/bottom bevels (2) = 4 lines (no phantom column lines or labels).
+        assert_eq!(batch_gmsf.layers[0].lines.len(), 4);
+        assert!(batch_gmsf.layers[0].texts.is_empty());
     }
 }

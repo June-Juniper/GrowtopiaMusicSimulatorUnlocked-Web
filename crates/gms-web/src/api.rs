@@ -1,4 +1,4 @@
-//! Typed HTTP API client for the optional remote backend (`/api/*`) with clean `wasm32` (`gloo-net`)
+//! Typed HTTP API client for `gms-server` (`/api/*`) with clean `wasm32` (`gloo-net`)
 //! and native (`#[cfg(not(target_arch = "wasm32"))]`) separation.
 //!
 //! All proprietary algorithms (Smart MIDI routing, sustain-roll synthesis, AudioGear bundling,
@@ -39,7 +39,7 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-/// Configurable API client pointing at the optional remote backend.
+/// Configurable API client pointing at `gms-server`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiClient {
     pub base_url: String,
@@ -60,9 +60,13 @@ pub fn validate_api_base_url(raw: &str) -> Result<String, ApiError> {
     if trimmed.is_empty() {
         return Ok(DEFAULT_API_BASE_URL.to_string());
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains('\\') {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
         return Err(ApiError::Decode(
-            "Server URL must not contain whitespace, backslashes, or control characters"
+            "Server URL must not contain whitespace, backslashes, '?', '#', or control characters"
                 .to_string(),
         ));
     }
@@ -143,7 +147,7 @@ pub fn decode_gmsf_b64(b64: &str) -> Result<GMSFProject, ApiError> {
 }
 
 // ============================================================================
-// JSON Contract DTOs (1:1 with remote backend API)
+// JSON Contract DTOs (1:1 with gms-server)
 // ============================================================================
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -897,6 +901,86 @@ fn default_round() -> String {
 // Typed Endpoint Methods (WASM gloo-net + Native Stubs)
 // ============================================================================
 
+#[cfg(target_arch = "wasm32")]
+const API_REQUEST_TIMEOUT_MS: u32 = 25_000;
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    type JsAbortController;
+    #[wasm_bindgen(constructor, js_class = "AbortController")]
+    fn new() -> JsAbortController;
+    #[wasm_bindgen(method, getter, js_class = "AbortController")]
+    fn signal(this: &JsAbortController) -> web_sys::AbortSignal;
+    #[wasm_bindgen(method, js_class = "AbortController")]
+    fn abort(this: &JsAbortController);
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBodyDto {
+    error: String,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn format_http_error_body(
+    status: u16,
+    raw_body: &str,
+    retry_after: Option<&str>,
+) -> String {
+    let trimmed = raw_body.trim();
+    let mut msg = if let Ok(parsed) = serde_json::from_str::<ApiErrorBodyDto>(trimmed) {
+        let err = parsed.error.trim();
+        if err.is_empty() {
+            format!("HTTP {status} error")
+        } else {
+            err.to_string()
+        }
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let looks_html = lower.starts_with("<!doctype")
+            || lower.starts_with("<html")
+            || lower.contains("<html")
+            || lower.contains("<body");
+        if looks_html || trimmed.is_empty() {
+            if matches!(status, 502..=504) {
+                format!("Server temporarily unavailable (HTTP {status}).")
+            } else if status >= 500 {
+                format!("Server error (HTTP {status}). Please try again shortly.")
+            } else if status == 429 {
+                "Too many requests — rate limit exceeded.".to_string()
+            } else if looks_html {
+                format!("Unexpected HTML error response (HTTP {status}).")
+            } else {
+                format!("HTTP {status} error")
+            }
+        } else if status >= 500
+            && (trimmed.contains("Connection refused")
+                || trimmed.contains("error trying to connect"))
+        {
+            "Server is currently unreachable. Please try again shortly.".to_string()
+        } else if trimmed.chars().count() > 240 {
+            let short: String = trimmed.chars().take(240).collect();
+            format!("{short}…")
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    if status == 429 {
+        if let Some(ra) = retry_after.map(str::trim).filter(|s| !s.is_empty()) {
+            let suffix = if ra.chars().all(|c| c.is_ascii_digit()) {
+                format!("(retry after {ra}s)")
+            } else {
+                format!("(Retry-After: {ra})")
+            };
+            if !msg.contains(ra) {
+                msg = format!("{msg} {suffix}");
+            }
+        }
+    }
+    msg
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 impl ApiClient {
     pub async fn analyze_midi(
@@ -939,29 +1023,79 @@ impl ApiClient {
         Resp: for<'de> Deserialize<'de>,
     {
         use gloo_net::http::Request;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct DoneGuard(Rc<Cell<bool>>);
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
         let url = self.endpoint(path);
+        let controller = JsAbortController::new();
+        let signal = controller.signal();
         let req = Request::post(&url)
+            .abort_signal(Some(&signal))
             .json(body)
             .map_err(|e| ApiError::Decode(format!("Request JSON serialize failed: {e}")))?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ApiError::Network(format!("Unable to reach server: {e}")))?;
+
+        let done = Rc::new(Cell::new(false));
+        let timed_out = Rc::new(Cell::new(false));
+        let _guard = DoneGuard(done.clone());
+
+        let done_c = done.clone();
+        let timed_out_c = timed_out.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(API_REQUEST_TIMEOUT_MS).await;
+            if !done_c.get() {
+                timed_out_c.set(true);
+                controller.abort();
+            }
+        });
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if timed_out.get() {
+                    return Err(ApiError::Network(
+                        "Request timed out after 25s. Server may be busy.".to_string(),
+                    ));
+                }
+                return Err(ApiError::Network(format!("Unable to reach server: {e}")));
+            }
+        };
         let status = resp.status();
         if !(200..300).contains(&status) {
-            let mut text = resp.text().await.unwrap_or_default();
-            if status >= 500
-                && (text.is_empty()
-                    || text.contains("Connection refused")
-                    || text.contains("error trying to connect"))
-            {
-                text = "Server is currently unreachable. Please try again shortly.".to_string();
-            }
-            return Err(ApiError::HttpStatus { status, body: text });
+            let retry_after = resp.headers().get("Retry-After");
+            let raw_text = match resp.text().await {
+                Ok(t) => t,
+                Err(_) if timed_out.get() => {
+                    return Err(ApiError::Network(
+                        "Request timed out after 25s while reading error response.".to_string(),
+                    ));
+                }
+                Err(_) => String::new(),
+            };
+            let formatted = format_http_error_body(status, &raw_text, retry_after.as_deref());
+            return Err(ApiError::HttpStatus {
+                status,
+                body: formatted,
+            });
         }
-        resp.json::<Resp>()
-            .await
-            .map_err(|e| ApiError::Decode(format!("Invalid server response: {e}")))
+        match resp.json::<Resp>().await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if timed_out.get() {
+                    Err(ApiError::Network(
+                        "Request timed out after 25s while reading server response.".to_string(),
+                    ))
+                } else {
+                    Err(ApiError::Decode(format!("Invalid server response: {e}")))
+                }
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1005,6 +1139,8 @@ mod tests {
             "http://",
             "https:///path",
             "/api\nX-Injected: 1",
+            "/api?token=leak",
+            "http://localhost:3000/api#fragment",
         ] {
             assert!(
                 validate_api_base_url(bad).is_err(),
@@ -1012,6 +1148,26 @@ mod tests {
             );
             assert_eq!(ApiClient::new(bad).base_url, DEFAULT_API_BASE_URL);
         }
+    }
+
+    #[test]
+    fn http_error_formatting_parses_json_retry_after_and_summarizes_html() {
+        assert_eq!(
+            format_http_error_body(400, r#"{"error":"Too many events"}"#, None),
+            "Too many events"
+        );
+        assert_eq!(
+            format_http_error_body(429, r#"{"error":"Rate limit exceeded"}"#, Some("12")),
+            "Rate limit exceeded (retry after 12s)"
+        );
+        assert_eq!(
+            format_http_error_body(502, "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>", None),
+            "Server temporarily unavailable (HTTP 502)."
+        );
+        assert_eq!(
+            format_http_error_body(504, "<html><head><title>504 Gateway Time-out</title></head></html>", None),
+            "Server temporarily unavailable (HTTP 504)."
+        );
     }
 
     #[test]

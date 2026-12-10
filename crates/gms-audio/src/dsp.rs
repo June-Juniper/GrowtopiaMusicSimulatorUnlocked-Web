@@ -1,5 +1,7 @@
 use std::f32::consts::PI;
 
+use crate::error::AudioError;
+
 /// Finds the nearest positive-going zero crossing (`seg[i] <= 0.0 && seg[i+1] > 0.0`)
 /// within `base_wav[start_idx..hi_idx]`, returning the sample index `start_idx + i + 1`
 /// closest to `target_idx` (or `target_idx` if none exists).
@@ -208,6 +210,25 @@ pub fn tanh_stereo_interleaved(mono_mix: &[f32]) -> Vec<f32> {
         stereo.push(clipped);
     }
     stereo
+}
+
+/// Fallible version of [`tanh_stereo_interleaved`] using `try_reserve_exact` to avoid OOM traps.
+pub fn try_tanh_stereo_interleaved(mono_mix: &[f32]) -> Result<Vec<f32>, AudioError> {
+    let stereo_len = mono_mix.len().checked_mul(2).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("Stereo sample count overflow".to_string())
+    })?;
+    let mut stereo = Vec::new();
+    stereo.try_reserve_exact(stereo_len).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!(
+            "Failed to allocate {stereo_len} stereo samples: {e}"
+        ))
+    })?;
+    for &s in mono_mix {
+        let clipped = s.tanh();
+        stereo.push(clipped);
+        stereo.push(clipped);
+    }
+    Ok(stereo)
 }
 
 /// Applies a click-free boundary fadeout (`power = 1.5`) to the last `fade_frames` stereo frames

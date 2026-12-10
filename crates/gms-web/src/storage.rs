@@ -20,9 +20,10 @@ pub const IDB_STORE_SAMPLES: &str = "notes_cache";
 pub const IDB_STORE_AUTOSAVE: &str = "autosave";
 pub const AUTOSAVE_KEY: &str = "latest_project";
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub const NOTES_ZIP_RAW_KEY: &str = "notes_zip_raw";
+pub const NOTES_ZIP_RAW_KEY: &str = "notes_zip_raw_v2";
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub const NOTES_ZIP_SHA_KEY: &str = "notes_zip_sha";
+pub const NOTES_ZIP_SHA_KEY: &str = "notes_zip_sha_v2";
+const AUTOSAVE_BIN_MAGIC: &[u8; 4] = b"GMSA";
 
 /// Metadata + raw `.GMSU` bytes stored in IndexedDB autosave.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -32,16 +33,22 @@ pub struct AutosaveRecord {
 }
 
 /// Loads `AppSettings` from `localStorage` (`gms_studio.settings.v1`), falling back to defaults.
+/// Supports both `gloo_storage` JSON-quoted strings and raw JSON objects.
 #[cfg(target_arch = "wasm32")]
 pub fn load_settings() -> AppSettings {
     use gloo_storage::{LocalStorage, Storage as _};
-    match LocalStorage::get::<String>(SETTINGS_STORAGE_KEY) {
-        Ok(raw) => {
+    match LocalStorage::get::<serde_json::Value>(SETTINGS_STORAGE_KEY) {
+        Ok(serde_json::Value::String(raw)) => {
             let mut s = AppSettings::from_json_str_lenient(&raw);
             s.validate();
             s
         }
-        Err(_) => AppSettings::default(),
+        Ok(val @ serde_json::Value::Object(_)) => {
+            let mut s = AppSettings::from_json_str_lenient(&val.to_string());
+            s.validate();
+            s
+        }
+        _ => AppSettings::default(),
     }
 }
 
@@ -66,7 +73,7 @@ pub fn save_settings(_settings: &AppSettings) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads persisted backend server base URL from `localStorage`.
+/// Loads persisted `gms-server` base URL from `localStorage`.
 #[cfg(target_arch = "wasm32")]
 pub fn load_api_base_url() -> String {
     use gloo_storage::{LocalStorage, Storage as _};
@@ -82,15 +89,18 @@ pub fn load_api_base_url() -> String {
     crate::api::DEFAULT_API_BASE_URL.to_string()
 }
 
-/// Persists backend server base URL to `localStorage`.
+/// Persists `gms-server` base URL to `localStorage`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_api_base_url(url: &str) {
+pub fn save_api_base_url(url: &str) -> Result<(), String> {
     use gloo_storage::{LocalStorage, Storage as _};
-    let _ = LocalStorage::set(API_URL_STORAGE_KEY, url.trim().to_string());
+    LocalStorage::set(API_URL_STORAGE_KEY, url.trim().to_string())
+        .map_err(|e| format!("Failed to save server URL to localStorage: {e}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_api_base_url(_url: &str) {}
+pub fn save_api_base_url(_url: &str) -> Result<(), String> {
+    Ok(())
+}
 
 /// Loads user-defined MIDI Import Studio presets & pinned default from `localStorage`.
 #[cfg(target_arch = "wasm32")]
@@ -157,13 +167,28 @@ pub fn trigger_file_download(filename: &str, bytes: &[u8], mime_type: &str) -> R
     let _ = body.append_child(&anchor);
     anchor.click();
     let _ = body.remove_child(&anchor);
-    let _ = web_sys::Url::revoke_object_url(&url);
+    wasm_bindgen_futures::spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(10_000).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn trigger_file_download(_filename: &str, _bytes: &[u8], _mime_type: &str) -> Result<(), String> {
     Err("File download dialog is only available in the browser".to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+const FILE_PICKER_INPUT_ID: &str = "gmsu_file_picker_input";
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static ACTIVE_FILE_PICKER: std::cell::RefCell<Option<(
+        web_sys::HtmlInputElement,
+        wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+        wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+    )>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Opens an invisible `<input type="file">` picker and invokes `on_loaded(filename, bytes)`.
@@ -186,22 +211,43 @@ where
     let Some(body) = document.body() else {
         return;
     };
+
+    // Remove any previous picker node before appending a new one (prevents DOM/closure leaks on cancel).
+    ACTIVE_FILE_PICKER.with(|slot| {
+        if let Some((old_input, old_change, old_cancel)) = slot.borrow_mut().take() {
+            let _ = old_input.remove_event_listener_with_callback(
+                "change",
+                old_change.as_ref().unchecked_ref(),
+            );
+            let _ = old_input.remove_event_listener_with_callback(
+                "cancel",
+                old_cancel.as_ref().unchecked_ref(),
+            );
+            old_input.remove();
+        }
+    });
+    if let Some(existing) = document.get_element_by_id(FILE_PICKER_INPUT_ID) {
+        existing.remove();
+    }
+
     let Ok(el) = document.create_element("input") else {
         return;
     };
     let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else {
         return;
     };
+    input.set_id(FILE_PICKER_INPUT_ID);
     input.set_type("file");
     input.set_accept(accept);
     let _ = input.set_attribute("style", "display:none");
 
     let cb_cell = Rc::new(RefCell::new(Some(on_loaded)));
-    let input_clone = input.clone();
-    let body_clone = body.clone();
+    let cb_cell_cancel = cb_cell.clone();
+    let input_change = input.clone();
+    let input_cancel = input.clone();
 
-    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-        if let Some(files) = input_clone.files() {
+    let on_change = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+        if let Some(files) = input_change.files() {
             if let Some(file) = files.get(0) {
                 let fname = file.name();
                 let blob: web_sys::Blob = file.into();
@@ -218,12 +264,20 @@ where
                 });
             }
         }
-        let _ = body_clone.remove_child(&input_clone);
+        input_change.remove();
     });
 
-    input.set_onchange(Some(closure.as_ref().unchecked_ref()));
-    closure.forget();
+    let on_cancel = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+        let _ = cb_cell_cancel.borrow_mut().take();
+        input_cancel.remove();
+    });
+
+    let _ = input.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref());
+    let _ = input.add_event_listener_with_callback("cancel", on_cancel.as_ref().unchecked_ref());
     let _ = body.append_child(&input);
+    ACTIVE_FILE_PICKER.with(|slot| {
+        *slot.borrow_mut() = Some((input.clone(), on_change, on_cancel));
+    });
     input.click();
 }
 
@@ -276,6 +330,7 @@ async fn open_idb() -> Result<web_sys::IdbDatabase, String> {
     let (tx, rx) = Receiver::new();
     let tx_ok = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
     let tx_err = tx_ok.clone();
+    let tx_blk = tx_ok.clone();
 
     let req_ok = req.clone();
     let on_success = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
@@ -297,16 +352,25 @@ async fn open_idb() -> Result<web_sys::IdbDatabase, String> {
         }
     });
 
+    let on_blocked = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+        if let Some(sender) = tx_blk.borrow_mut().take() {
+            let _ = sender.send(Err("IndexedDB open blocked by another tab".to_string()));
+        }
+    });
+
     req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
     req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    req.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
 
     let result = rx.await_result().await;
     req.set_onupgradeneeded(None);
     req.set_onsuccess(None);
     req.set_onerror(None);
+    req.set_onblocked(None);
     drop(on_upgrade);
     drop(on_success);
     drop(on_error);
+    drop(on_blocked);
     result
 }
 
@@ -386,25 +450,45 @@ pub async fn idb_put_bytes(store_name: &str, key: &str, bytes: &[u8]) -> Result<
         .map_err(|e| format!("IDB put error: {e:?}"))?;
 
     let (sender, rx) = Receiver::new();
-    let s_ok = std::rc::Rc::new(std::cell::RefCell::new(Some(sender)));
-    let s_err = s_ok.clone();
+    let s_complete = std::rc::Rc::new(std::cell::RefCell::new(Some(sender)));
+    let s_req_err = s_complete.clone();
+    let s_tx_abort = s_complete.clone();
+    let s_tx_err = s_complete.clone();
 
-    let on_ok = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-        if let Some(s) = s_ok.borrow_mut().take() {
+    let on_tx_complete = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if let Some(s) = s_complete.borrow_mut().take() {
             let _ = s.send(Ok(()));
         }
     });
-    let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-        if let Some(s) = s_err.borrow_mut().take() {
+    let on_req_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if let Some(s) = s_req_err.borrow_mut().take() {
             let _ = s.send(Err("IDB put failed".to_string()));
         }
     });
+    let on_tx_abort = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if let Some(s) = s_tx_abort.borrow_mut().take() {
+            let _ = s.send(Err("IDB transaction aborted (possible storage quota limit)".to_string()));
+        }
+    });
+    let on_tx_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if let Some(s) = s_tx_err.borrow_mut().take() {
+            let _ = s.send(Err("IDB transaction error (possible storage quota limit)".to_string()));
+        }
+    });
 
-    req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
-    req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+    req.set_onerror(Some(on_req_err.as_ref().unchecked_ref()));
+    tx.set_oncomplete(Some(on_tx_complete.as_ref().unchecked_ref()));
+    tx.set_onabort(Some(on_tx_abort.as_ref().unchecked_ref()));
+    tx.set_onerror(Some(on_tx_err.as_ref().unchecked_ref()));
     let res = rx.await_result().await;
-    req.set_onsuccess(None);
     req.set_onerror(None);
+    tx.set_oncomplete(None);
+    tx.set_onabort(None);
+    tx.set_onerror(None);
+    drop(on_tx_complete);
+    drop(on_req_err);
+    drop(on_tx_abort);
+    drop(on_tx_err);
     db.close();
     res
 }
@@ -469,13 +553,47 @@ pub async fn idb_get_bytes(_store_name: &str, _key: &str) -> Result<Option<Vec<u
     Ok(None)
 }
 
+/// Encodes `AutosaveRecord` compactly as binary (`"GMSA"` + filename_len + filename + raw `.gmsu` bytes).
+pub fn encode_autosave_record(filename: &str, gmsu_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let fname_bytes = filename.as_bytes();
+    let fname_len = u32::try_from(fname_bytes.len())
+        .map_err(|_| "Autosave filename too long".to_string())?;
+    let mut out = Vec::with_capacity(8 + fname_bytes.len() + gmsu_bytes.len());
+    out.extend_from_slice(AUTOSAVE_BIN_MAGIC);
+    out.extend_from_slice(&fname_len.to_le_bytes());
+    out.extend_from_slice(fname_bytes);
+    out.extend_from_slice(gmsu_bytes);
+    Ok(out)
+}
+
+/// Decodes either compact binary (`"GMSA"`) or legacy JSON `AutosaveRecord`.
+pub fn decode_autosave_record(bytes: &[u8]) -> Result<AutosaveRecord, String> {
+    if bytes.len() >= 8 && &bytes[..4] == AUTOSAVE_BIN_MAGIC {
+        let fname_len = u32::from_le_bytes(
+            bytes[4..8]
+                .try_into()
+                .map_err(|_| "Autosave header truncated".to_string())?,
+        ) as usize;
+        let fname_end = 8usize
+            .checked_add(fname_len)
+            .ok_or_else(|| "Autosave filename length overflow".to_string())?;
+        if fname_end > bytes.len() {
+            return Err("Autosave filename truncated".to_string());
+        }
+        let filename = std::str::from_utf8(&bytes[8..fname_end])
+            .map_err(|e| format!("Autosave filename UTF-8 error: {e}"))?
+            .to_string();
+        return Ok(AutosaveRecord {
+            filename,
+            gmsu_bytes: bytes[fname_end..].to_vec(),
+        });
+    }
+    serde_json::from_slice(bytes).map_err(|e| format!("Autosave decode error: {e}"))
+}
+
 /// Saves the current `.GMSU` project bytes and filename to IndexedDB autosave.
 pub async fn save_autosave(filename: &str, gmsu_bytes: &[u8]) -> Result<(), String> {
-    let rec = AutosaveRecord {
-        filename: filename.to_string(),
-        gmsu_bytes: gmsu_bytes.to_vec(),
-    };
-    let encoded = serde_json::to_vec(&rec).map_err(|e| format!("Autosave encode error: {e}"))?;
+    let encoded = encode_autosave_record(filename, gmsu_bytes)?;
     idb_put_bytes(IDB_STORE_AUTOSAVE, AUTOSAVE_KEY, &encoded).await
 }
 
@@ -484,7 +602,31 @@ pub async fn load_autosave() -> Result<Option<AutosaveRecord>, String> {
     let Some(bytes) = idb_get_bytes(IDB_STORE_AUTOSAVE, AUTOSAVE_KEY).await? else {
         return Ok(None);
     };
-    let rec: AutosaveRecord =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Autosave decode error: {e}"))?;
+    let rec = decode_autosave_record(&bytes)?;
     Ok(Some(rec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autosave_binary_roundtrip_and_legacy_json_fallback() {
+        let payload = b"GMSU\x01\x02\x03\x04hello".to_vec();
+        let encoded = encode_autosave_record("test_song.gmsu", &payload).unwrap();
+        assert!(encoded.starts_with(b"GMSA"));
+        assert_eq!(encoded.len(), 8 + "test_song.gmsu".len() + payload.len());
+        let decoded = decode_autosave_record(&encoded).unwrap();
+        assert_eq!(decoded.filename, "test_song.gmsu");
+        assert_eq!(decoded.gmsu_bytes, payload);
+
+        let legacy = serde_json::to_vec(&AutosaveRecord {
+            filename: "legacy.gmsu".to_string(),
+            gmsu_bytes: vec![10, 20, 30],
+        })
+        .unwrap();
+        let dec_legacy = decode_autosave_record(&legacy).unwrap();
+        assert_eq!(dec_legacy.filename, "legacy.gmsu");
+        assert_eq!(dec_legacy.gmsu_bytes, vec![10, 20, 30]);
+    }
 }

@@ -52,8 +52,8 @@ impl LegalDialogState {
         }
 
         let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 16.0).max(260.0);
-        let max_h = (screen.height() - 24.0).max(220.0);
+        let max_w = (screen.width() - 16.0).max(1.0);
+        let max_h = (screen.height() - 16.0).max(1.0);
         let default_w = max_w.min(620.0);
         let default_h = max_h.min(520.0);
 
@@ -76,7 +76,7 @@ impl LegalDialogState {
             .max_size([max_w, max_h])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_max_width((max_w - 16.0).max(240.0));
+                ui.set_max_width((max_w - 16.0).max(1.0));
 
                 let accent = ui.visuals().hyperlink_color;
                 let muted = ui.visuals().widgets.noninteractive.fg_stroke.color;
@@ -110,7 +110,7 @@ impl LegalDialogState {
                 });
                 ui.separator();
 
-                let body_h = (ui.available_height() - 40.0).max(120.0);
+                let body_h = (ui.available_height() - 40.0).max(32.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .max_height(body_h)

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codecs::gmsf_io::{parse_gmsf_bytes, serialize_gmsf_bytes, GMSFProject};
 use crate::codecs::unroll::{
-    compute_cell_midi_note, merge_base_midi_map, resolve_project_step_ticks, unroll_gmsu_events,
+    compute_cell_midi_note, merge_base_midi_map, resolve_project_step_ticks, try_unroll_gmsu_events,
     unroll_repeat_grid_columns, unroll_tempo_map,
 };
 use crate::error::CodecError;
@@ -50,6 +50,35 @@ pub fn read_vlq(data: &[u8], offset: usize) -> (u32, usize) {
     } else {
         (val, length)
     }
+}
+
+fn read_vlq_checked(data: &[u8], offset: usize) -> Result<(u32, usize), CodecError> {
+    if offset >= data.len() {
+        return Err(CodecError::Truncated(
+            "Unexpected EOF reading MIDI VLQ.".to_string(),
+        ));
+    }
+    let mut val = 0u32;
+    let mut length = 0usize;
+    let mut terminated = false;
+    while let Some(&b) = offset.checked_add(length).and_then(|idx| data.get(idx)) {
+        val = (val << 7) | (b & 0x7F) as u32;
+        length += 1;
+        if (b & 0x80) == 0 {
+            terminated = true;
+            break;
+        }
+        if length >= 4 {
+            terminated = true;
+            break;
+        }
+    }
+    if length == 0 || !terminated {
+        return Err(CodecError::Truncated(
+            "Truncated MIDI VLQ in track stream.".to_string(),
+        ));
+    }
+    Ok((val, length))
 }
 
 /// Encodes an integer into a 1..4 byte MIDI Variable-Length Quantity.
@@ -137,7 +166,12 @@ fn parse_smf_bytes_inner(
     }
 
     let hdr_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    if hdr_len < 6 || 8 + hdr_len > data_len {
+    let Some(hdr_end) = 8usize.checked_add(hdr_len) else {
+        return Err(CodecError::InvalidFormat(
+            "Invalid MIDI header length.".to_string(),
+        ));
+    };
+    if hdr_len < 6 || hdr_end > data_len {
         return Err(CodecError::InvalidFormat(
             "Invalid MIDI header length.".to_string(),
         ));
@@ -160,10 +194,12 @@ fn parse_smf_bytes_inner(
     }
 
     let ppqn = (division & 0x7FFF).max(1);
-    let mut offset = 8 + hdr_len;
+    let mut offset = hdr_end;
     let mut raw_tracks: Vec<&[u8]> = Vec::new();
 
-    while raw_tracks.len() < num_tracks && offset + 8 <= data_len {
+    while raw_tracks.len() < num_tracks
+        && offset.checked_add(8).is_some_and(|end| end <= data_len)
+    {
         let chunk_id = &data[offset..offset + 4];
         let chunk_len =
             u32::from_be_bytes([data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]])
@@ -195,46 +231,57 @@ fn parse_smf_bytes_inner(
         let t_len = trk.len();
 
         while p < t_len {
-            let (delta, v_len) = read_vlq(trk, p);
-            if v_len == 0 {
-                break;
-            }
+            let (delta, v_len) = read_vlq_checked(trk, p)?;
             tick = tick.saturating_add(delta);
             p += v_len;
             if p >= t_len {
-                break;
+                return Err(CodecError::Truncated(
+                    "Truncated MIDI event after delta time.".to_string(),
+                ));
             }
 
             let b = trk[p];
             let status = if b < 0x80 {
                 let Some(rs) = running_status else {
-                    break;
+                    return Err(CodecError::InvalidFormat(
+                        "MIDI data byte encountered without running status.".to_string(),
+                    ));
                 };
                 rs
             } else {
                 p += 1;
                 if b < 0xF0 {
                     running_status = Some(b);
-                } else if b < 0xF8 {
+                } else if b < 0xF8 || b == 0xFF {
                     running_status = None;
                 }
                 b
             };
 
             if status == 0xFF {
+                running_status = None;
                 if p >= t_len {
-                    break;
+                    return Err(CodecError::Truncated(
+                        "Truncated MIDI Meta event type.".to_string(),
+                    ));
                 }
                 let meta_type = trk[p];
                 p += 1;
-                let (m_len_u32, v_len) = read_vlq(trk, p);
+                let (m_len_u32, v_len) = read_vlq_checked(trk, p)?;
                 let m_len = m_len_u32 as usize;
-                if v_len == 0 || p + v_len + m_len > t_len {
-                    break;
+                let m_start = p.checked_add(v_len).ok_or_else(|| {
+                    CodecError::Truncated("MIDI Meta event length overflow.".to_string())
+                })?;
+                let m_end = m_start.checked_add(m_len).ok_or_else(|| {
+                    CodecError::Truncated("MIDI Meta event length overflow.".to_string())
+                })?;
+                if m_end > t_len {
+                    return Err(CodecError::Truncated(
+                        "Truncated MIDI Meta event payload.".to_string(),
+                    ));
                 }
-                p += v_len;
-                let m_data = &trk[p..p + m_len];
-                p += m_len;
+                let m_data = &trk[m_start..m_end];
+                p = m_end;
 
                 if meta_type == 0x03 && track_name.is_empty() {
                     track_name = decode_track_name(m_data);
@@ -280,20 +327,36 @@ fn parse_smf_bytes_inner(
             }
 
             if status == 0xF0 || status == 0xF7 {
-                let (s_len_u32, v_len) = read_vlq(trk, p);
+                running_status = None;
+                let (s_len_u32, v_len) = read_vlq_checked(trk, p)?;
                 let s_len = s_len_u32 as usize;
-                if v_len == 0 || p + v_len + s_len > t_len {
-                    break;
+                let s_start = p.checked_add(v_len).ok_or_else(|| {
+                    CodecError::Truncated("MIDI SysEx event length overflow.".to_string())
+                })?;
+                let s_end = s_start.checked_add(s_len).ok_or_else(|| {
+                    CodecError::Truncated("MIDI SysEx event length overflow.".to_string())
+                })?;
+                if s_end > t_len {
+                    return Err(CodecError::Truncated(
+                        "Truncated MIDI SysEx event payload.".to_string(),
+                    ));
                 }
-                p += v_len + s_len;
+                p = s_end;
                 continue;
             }
 
             if let Some(skip_bytes) = system_common_data_bytes(status) {
-                if p + skip_bytes > t_len {
-                    break;
+                let Some(end) = p.checked_add(skip_bytes) else {
+                    return Err(CodecError::Truncated(
+                        "Truncated MIDI System Common event.".to_string(),
+                    ));
+                };
+                if end > t_len {
+                    return Err(CodecError::Truncated(
+                        "Truncated MIDI System Common event.".to_string(),
+                    ));
                 }
-                p += skip_bytes;
+                p = end;
                 continue;
             }
 
@@ -306,8 +369,10 @@ fn parse_smf_bytes_inner(
 
             match high {
                 0x80 => {
-                    if p + 2 > t_len {
-                        break;
+                    if p.checked_add(2).is_none_or(|end| end > t_len) {
+                        return Err(CodecError::Truncated(
+                            "Truncated MIDI NoteOff event.".to_string(),
+                        ));
                     }
                     if let Some(limit) = max_events {
                         if total_events >= limit {
@@ -326,8 +391,10 @@ fn parse_smf_bytes_inner(
                     });
                 }
                 0x90 => {
-                    if p + 2 > t_len {
-                        break;
+                    if p.checked_add(2).is_none_or(|end| end > t_len) {
+                        return Err(CodecError::Truncated(
+                            "Truncated MIDI NoteOn event.".to_string(),
+                        ));
                     }
                     if let Some(limit) = max_events {
                         if total_events >= limit {
@@ -353,8 +420,10 @@ fn parse_smf_bytes_inner(
                     }
                 }
                 0xC0 => {
-                    if p + 1 > t_len {
-                        break;
+                    if p.checked_add(1).is_none_or(|end| end > t_len) {
+                        return Err(CodecError::Truncated(
+                            "Truncated MIDI Program Change event.".to_string(),
+                        ));
                     }
                     if let Some(limit) = max_events {
                         if total_events >= limit {
@@ -372,8 +441,10 @@ fn parse_smf_bytes_inner(
                     });
                 }
                 0xB0 => {
-                    if p + 2 > t_len {
-                        break;
+                    if p.checked_add(2).is_none_or(|end| end > t_len) {
+                        return Err(CodecError::Truncated(
+                            "Truncated MIDI Control Change event.".to_string(),
+                        ));
                     }
                     if let Some(limit) = max_events {
                         if total_events >= limit {
@@ -392,18 +463,26 @@ fn parse_smf_bytes_inner(
                     });
                 }
                 0xA0 | 0xE0 => {
-                    if p + 2 > t_len {
-                        break;
+                    if p.checked_add(2).is_none_or(|end| end > t_len) {
+                        return Err(CodecError::Truncated(
+                            "Truncated MIDI 2-byte channel event.".to_string(),
+                        ));
                     }
                     p += 2;
                 }
                 0xD0 => {
-                    if p + 1 > t_len {
-                        break;
+                    if p.checked_add(1).is_none_or(|end| end > t_len) {
+                        return Err(CodecError::Truncated(
+                            "Truncated MIDI Channel Pressure event.".to_string(),
+                        ));
                     }
                     p += 1;
                 }
-                _ => break,
+                _ => {
+                    return Err(CodecError::InvalidFormat(format!(
+                        "Unsupported MIDI status byte 0x{status:02X}."
+                    )));
+                }
             }
         }
 
@@ -462,7 +541,9 @@ pub fn encode_gmsf_sideband_meta(gmsf: &GMSFProject) -> Result<Vec<u8>, CodecErr
 /// Searches a parsed SMF byte stream for a `GMSFside` (`0xFF 0x7F` `"GMSFside"`) sideband payload
 /// and decodes it as a `GMSFProject`.
 pub fn read_gmsf_sideband_from_smf(smf_bytes: &[u8]) -> Result<Option<GMSFProject>, CodecError> {
-    let smf = parse_smf_bytes(smf_bytes)?;
+    const SIDEBAND_MAX_TRACKS: usize = 256;
+    const SIDEBAND_MAX_EVENTS: usize = 500_000;
+    let smf = parse_smf_bytes_with_limits(smf_bytes, SIDEBAND_MAX_TRACKS, SIDEBAND_MAX_EVENTS)?;
     for trk in &smf.tracks {
         for ev in &trk.events {
             if let SmfEventKind::GmsfSideband { data } = &ev.kind {
@@ -737,7 +818,7 @@ pub fn gmsu_to_midi_bytes(
     let st = resolve_project_step_ticks(project, step_ticks);
 
     let (events_to_export, col_timeline) = if unroll_loops {
-        let (evs, tl, _) = unroll_gmsu_events(project, 0, None, Some(st));
+        let (evs, tl, _) = try_unroll_gmsu_events(project, 0, None, Some(st))?;
         (evs, tl)
     } else {
         let evs = project

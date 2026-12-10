@@ -8,9 +8,30 @@
 //! - 3 `gms_renderer::import_canvases` diagnostic strips (`mini`, `pitch`, `heatmap`) + 14-row sheet preview
 //! - 4-bar slice auditioning (`gms_audio::render::render_gmsu_slice_pcm`)
 
-use std::cell::RefCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Maximum raw `.mid` file size accepted by client pre-validation so base64 stays under the 2 MiB server limit.
+pub const MAX_CLIENT_MIDI_BYTES: usize = 1_450_000;
+
+/// Validates a raw `.mid` file before opening MIDI Import Studio or uploading to `/api/import/*`.
+pub fn validate_midi_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("MIDI file is empty.".to_string());
+    }
+    if bytes.len() > MAX_CLIENT_MIDI_BYTES {
+        return Err(format!(
+            "MIDI file is too large ({:.2} MiB > {:.2} MiB limit).",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            MAX_CLIENT_MIDI_BYTES as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    if !bytes.starts_with(b"MThd") {
+        return Err("Invalid MIDI file (missing 'MThd' header).".to_string());
+    }
+    Ok(())
+}
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use gms_audio::render::SliceRenderOptions;
@@ -68,8 +89,8 @@ pub struct TrackImportRow {
 /// Async result messages delivered into the modal state.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub enum MidiImportAsyncMsg {
-    AnalyzeOk(AnalyzeTracksResponse),
-    AnalyzeErr(String),
+    AnalyzeOk { gen: u64, resp: AnalyzeTracksResponse },
+    AnalyzeErr { gen: u64, err: String },
     StageOk { gen: u64, resp: ImportStageResponse },
     StageErr { gen: u64, err: String },
     PresetsJsonLoaded { filename: String, bytes: Vec<u8> },
@@ -102,6 +123,8 @@ pub struct MidiImportState {
     pub inspector_tab: ImportInspectorTab,
     pub viewport_col_start: u32,
     pub is_analyzing: bool,
+    pub analyze_succeeded: bool,
+    pub analyze_generation: u64,
     pub is_staging: bool,
     pub status_text: String,
     pub error_text: Option<String>,
@@ -118,7 +141,7 @@ pub struct MidiImportState {
     pub pitch_counts: HashMap<(u8, String), u32>,
     pub active_instruments: Vec<String>,
 
-    pub stage_generation: u64,
+    pub stage_generation: Rc<StdCell<u64>>,
     pub inbox: Rc<RefCell<Vec<MidiImportAsyncMsg>>>,
     pub auditioning_slice: bool,
 }
@@ -130,10 +153,17 @@ impl MidiImportState {
         api: &ApiClient,
         ctx: &egui::Context,
     ) -> Self {
-        let midi_b64 = encode_bytes_b64(&midi_bytes);
+        let validation_err = validate_midi_bytes(&midi_bytes).err();
+        let midi_b64 = if validation_err.is_none() {
+            encode_bytes_b64(&midi_bytes)
+        } else {
+            String::new()
+        };
         let inbox = Rc::new(RefCell::new(Vec::new()));
         let custom_presets = load_custom_import_presets();
         let initial_preset_name = custom_presets.effective_default_name().to_string();
+        let analyze_gen = 1u64;
+        let is_valid = validation_err.is_none();
         let mut st = Self {
             open: true,
             filename: filename.clone(),
@@ -157,10 +187,16 @@ impl MidiImportState {
             preview_tab: ImportPreviewTab::SheetMatrix,
             inspector_tab: ImportInspectorTab::Tracks,
             viewport_col_start: 0,
-            is_analyzing: true,
+            is_analyzing: is_valid,
+            analyze_succeeded: false,
+            analyze_generation: analyze_gen,
             is_staging: false,
-            status_text: format!("Analyzing {filename}..."),
-            error_text: None,
+            status_text: if let Some(ref e) = validation_err {
+                format!("MIDI validation failed: {e}")
+            } else {
+                format!("Analyzing {filename}...")
+            },
+            error_text: validation_err,
             ppqn: 480,
             bpm: 120,
             duration_ticks: 0,
@@ -171,31 +207,45 @@ impl MidiImportState {
             mini_notes: Vec::new(),
             pitch_counts: HashMap::new(),
             active_instruments: Vec::new(),
-            stage_generation: 0,
+            stage_generation: Rc::new(StdCell::new(0)),
             inbox: inbox.clone(),
             auditioning_slice: false,
         };
         if !st.apply_preset_by_name(&initial_preset_name, false) {
             st.apply_preset(&MIDI_IMPORT_PRESETS[0], false);
         }
-        spawn_analyze(api.clone(), filename, midi_b64, inbox, ctx.clone());
+        if is_valid {
+            spawn_analyze(api.clone(), analyze_gen, filename, midi_b64, inbox, ctx.clone());
+        }
         st
+    }
+
+    fn bump_stage_generation(&self) -> u64 {
+        let next = self.stage_generation.get().wrapping_add(1);
+        self.stage_generation.set(next);
+        next
     }
 
     pub fn apply_preset(&mut self, p: &ImportPresetDef, trigger_stage: bool) {
         self.preset_name = p.name.to_string();
         self.quantize.subdivision = p.subdivision.to_string();
         self.quantize.time_scale = p.time_scale;
+        self.quantize.quantize_mode = "round".to_string();
         self.quantize.velocity_cluster_step = p.vel_cluster;
         self.quantize.normalize_lead_velocity = p.norm_lead;
         self.quantize.sustain_roll_mode = p.sustain_roll.to_string();
         self.quantize.compress_empty_repeats = p.compress_repeats;
+        self.quantize.max_world_cols = 300;
         self.fold_octave = p.fold_octave;
         self.smart_drums = p.smart_drums;
         self.smart_synths = p.smart_synths;
         self.legacy_drums = p.legacy_drums;
+        self.prefer_sideband = true;
+        self.vel_tolerance = 5;
+        self.global_base_midi_auto = true;
+        self.global_base_midi_val = 50;
         if trigger_stage {
-            self.stage_generation = self.stage_generation.wrapping_add(1);
+            let _ = self.bump_stage_generation();
         }
     }
 
@@ -225,7 +275,7 @@ impl MidiImportState {
             }
         }
         if trigger_stage {
-            self.stage_generation = self.stage_generation.wrapping_add(1);
+            let _ = self.bump_stage_generation();
         }
     }
 
@@ -276,14 +326,19 @@ impl MidiImportState {
         {
             return self.quantize.subdivision != builtin.subdivision
                 || (self.quantize.time_scale - builtin.time_scale).abs() > 1e-6
+                || self.quantize.quantize_mode != "round"
                 || self.quantize.velocity_cluster_step != builtin.vel_cluster
                 || self.quantize.normalize_lead_velocity != builtin.norm_lead
                 || self.quantize.sustain_roll_mode != builtin.sustain_roll
                 || self.quantize.compress_empty_repeats != builtin.compress_repeats
+                || self.quantize.max_world_cols != 300
                 || self.fold_octave != builtin.fold_octave
                 || self.smart_drums != builtin.smart_drums
                 || self.smart_synths != builtin.smart_synths
-                || self.legacy_drums != builtin.legacy_drums;
+                || self.legacy_drums != builtin.legacy_drums
+                || !self.prefer_sideband
+                || self.vel_tolerance != 5
+                || !self.global_base_midi_auto;
         }
         if let Some(custom) = self.custom_presets.find(&self.preset_name) {
             let cur_base = if self.global_base_midi_auto {
@@ -439,8 +494,11 @@ impl MidiImportState {
     }
 
     pub fn trigger_debounced_stage(&mut self, api: &ApiClient, ctx: &egui::Context) {
-        self.stage_generation = self.stage_generation.wrapping_add(1);
-        let gen = self.stage_generation;
+        if !self.analyze_succeeded || self.is_analyzing {
+            return;
+        }
+        let gen = self.bump_stage_generation();
+        let shared_gen = self.stage_generation.clone();
         self.is_staging = true;
         self.error_text = None;
         self.status_text = "Staging preview (350ms debounce)...".to_string();
@@ -453,6 +511,9 @@ impl MidiImportState {
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(350).await;
+            if gen != shared_gen.get() {
+                return;
+            }
             let msg = match api_c.stage_midi(&req).await {
                 Ok(resp) => MidiImportAsyncMsg::StageOk { gen, resp },
                 Err(e) => MidiImportAsyncMsg::StageErr {
@@ -466,15 +527,18 @@ impl MidiImportState {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api_c, req, inbox, ctx_c, gen);
+            let _ = (api_c, req, inbox, ctx_c, gen, shared_gen);
             self.is_staging = false;
             self.status_text = "MIDI staging is available in the web browser build.".to_string();
         }
     }
 
     pub fn trigger_immediate_stage(&mut self, api: &ApiClient, ctx: &egui::Context) {
-        self.stage_generation = self.stage_generation.wrapping_add(1);
-        let gen = self.stage_generation;
+        if !self.analyze_succeeded || self.is_analyzing {
+            return;
+        }
+        let gen = self.bump_stage_generation();
+        let shared_gen = self.stage_generation.clone();
         self.is_staging = true;
         self.error_text = None;
         self.status_text = "Staging preview...".to_string();
@@ -486,6 +550,9 @@ impl MidiImportState {
 
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
+            if gen != shared_gen.get() {
+                return;
+            }
             let msg = match api_c.stage_midi(&req).await {
                 Ok(resp) => MidiImportAsyncMsg::StageOk { gen, resp },
                 Err(e) => MidiImportAsyncMsg::StageErr {
@@ -499,7 +566,7 @@ impl MidiImportState {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api_c, req, inbox, ctx_c, gen);
+            let _ = (api_c, req, inbox, ctx_c, gen, shared_gen);
             self.is_staging = false;
         }
     }
@@ -508,8 +575,12 @@ impl MidiImportState {
         let msgs: Vec<MidiImportAsyncMsg> = self.inbox.borrow_mut().drain(..).collect();
         for msg in msgs {
             match msg {
-                MidiImportAsyncMsg::AnalyzeOk(resp) => {
+                MidiImportAsyncMsg::AnalyzeOk { gen, resp } => {
+                    if gen != self.analyze_generation {
+                        continue;
+                    }
                     self.is_analyzing = false;
+                    self.analyze_succeeded = true;
                     self.ppqn = resp.ppqn;
                     self.bpm = resp.bpm;
                     self.duration_ticks = resp.duration_ticks;
@@ -545,13 +616,17 @@ impl MidiImportState {
                     }
                     self.trigger_immediate_stage(api, ctx);
                 }
-                MidiImportAsyncMsg::AnalyzeErr(err) => {
+                MidiImportAsyncMsg::AnalyzeErr { gen, err } => {
+                    if gen != self.analyze_generation {
+                        continue;
+                    }
                     self.is_analyzing = false;
+                    self.analyze_succeeded = false;
                     self.error_text = Some(err.clone());
                     self.status_text = format!("Analyze failed: {err}");
                 }
                 MidiImportAsyncMsg::StageOk { gen, resp } => {
-                    if gen != self.stage_generation {
+                    if gen != self.stage_generation.get() {
                         continue;
                     }
                     self.is_staging = false;
@@ -584,6 +659,9 @@ impl MidiImportState {
                             .insert((p.pitch_class, p.instrument_key), p.count);
                     }
                     self.active_instruments = resp.active_instruments;
+                    let total_cols = (resp.diagnostic.total_columns as u32).max(1);
+                    self.viewport_col_start =
+                        self.viewport_col_start.min(total_cols.saturating_sub(1));
                     self.status_text = format!(
                         "Staged: {} plain, {} gear notes ({} cols / {} worlds)",
                         resp.diagnostic.mapped_plain_notes,
@@ -594,7 +672,7 @@ impl MidiImportState {
                     self.diagnostic = Some(resp.diagnostic);
                 }
                 MidiImportAsyncMsg::StageErr { gen, err } => {
-                    if gen != self.stage_generation {
+                    if gen != self.stage_generation.get() {
                         continue;
                     }
                     self.is_staging = false;
@@ -648,6 +726,7 @@ impl MidiImportState {
 
 fn spawn_analyze(
     api: ApiClient,
+    gen: u64,
     filename: String,
     midi_b64: String,
     inbox: Rc<RefCell<Vec<MidiImportAsyncMsg>>>,
@@ -660,8 +739,11 @@ fn spawn_analyze(
             filename: Some(filename),
         };
         let msg = match api.analyze_midi(&req).await {
-            Ok(resp) => MidiImportAsyncMsg::AnalyzeOk(resp),
-            Err(e) => MidiImportAsyncMsg::AnalyzeErr(e.to_string()),
+            Ok(resp) => MidiImportAsyncMsg::AnalyzeOk { gen, resp },
+            Err(e) => MidiImportAsyncMsg::AnalyzeErr {
+                gen,
+                err: e.to_string(),
+            },
         };
         inbox.borrow_mut().push(msg);
         ctx.request_repaint();
@@ -670,9 +752,10 @@ fn spawn_analyze(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (api, filename, midi_b64);
-        inbox.borrow_mut().push(MidiImportAsyncMsg::AnalyzeErr(
-            "MIDI analysis is available in the web browser build.".to_string(),
-        ));
+        inbox.borrow_mut().push(MidiImportAsyncMsg::AnalyzeErr {
+            gen,
+            err: "MIDI analysis is available in the web browser build.".to_string(),
+        });
         ctx.request_repaint();
     }
 }
@@ -696,8 +779,8 @@ pub fn show_midi_import_dialog(
     let mut immediate_stage = false;
 
     let screen = ctx.screen_rect();
-    let max_w = (screen.width() - 16.0).max(260.0);
-    let max_h = (screen.height() - 24.0).max(220.0);
+    let max_w = (screen.width() - 16.0).max(1.0);
+    let max_h = (screen.height() - 16.0).max(1.0);
     let stacked_mobile = screen.width() < 740.0 || screen.height() < 500.0;
     let win_w = if stacked_mobile {
         max_w
@@ -724,12 +807,12 @@ pub fn show_midi_import_dialog(
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 160.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
-            ui.set_max_height((max_h - 36.0).max(180.0));
+            ui.set_max_width((max_w - 16.0).max(1.0));
+            ui.set_max_height((max_h - 36.0).max(1.0));
             // 1. Header Bar: Preset selector + custom preset actions + global routing toggles
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Import Preset:").strong());
@@ -984,14 +1067,14 @@ pub fn show_midi_import_dialog(
 
             // 2. Main Split Body: Side-by-side on desktop, vertically stacked inside ScrollArea on mobile
             let footer_reserve = if stacked_mobile { 78.0 } else { 46.0 };
-            let body_h = (ui.available_height() - footer_reserve).max(140.0);
-            let total_w = ui.available_width().min(win_w - 16.0).max(240.0);
+            let body_h = (ui.available_height() - footer_reserve).max(40.0);
+            let total_w = ui.available_width().min(win_w - 16.0).max(1.0);
 
             if stacked_mobile {
                 egui::ScrollArea::vertical()
                     .max_height(body_h)
                     .show(ui, |ui| {
-                        let vp_w = ui.available_width().max(240.0);
+                        let vp_w = ui.available_width().max(1.0);
                         show_import_viewport_column(ui, state, audio, vp_w, 340.0);
                         ui.separator();
                         show_import_inspector_column(ui, state, &mut trigger_stage, false);
@@ -1039,6 +1122,9 @@ pub fn show_midi_import_dialog(
             };
 
             let render_audition_btn = |ui: &mut Ui, state: &mut MidiImportState| {
+                if state.auditioning_slice && !audio.borrow().is_playing() {
+                    state.auditioning_slice = false;
+                }
                 let is_playing = audio.borrow().is_playing() && state.auditioning_slice;
                 if is_playing {
                     if ui.button("[] Stop Slice").clicked() {
@@ -1055,9 +1141,15 @@ pub fn show_midi_import_dialog(
                     if let Some(ref proj) = state.staged_project {
                         let st = resolve_project_step_ticks(proj, None).max(1);
                         let start_tick = state.viewport_col_start.saturating_mul(st);
+                        let ppqn = (proj.ppqn as u32).max(24);
+                        let four_bars_ticks = ppqn.saturating_mul(16);
+                        let bpm = (proj.bpm as f64).clamp(1.0, 1000.0);
+                        let ticks_per_sec = (bpm / 60.0) * ppqn as f64;
+                        let max_20s_ticks = (ticks_per_sec * 20.0).floor().max(1.0) as u32;
+                        let capped_ticks = four_bars_ticks.min(max_20s_ticks).max(1);
                         let opts = SliceRenderOptions {
                             start_tick,
-                            duration_ticks: None, // 4 bars = 16 * ppqn
+                            duration_ticks: Some(capped_ticks),
                             step_ticks: Some(st),
                             ..Default::default()
                         };
@@ -1081,11 +1173,15 @@ pub fn show_midi_import_dialog(
                 }
             };
 
+            let can_stage = state.analyze_succeeded && !state.is_analyzing;
             if stacked_mobile || ui.available_width() < 760.0 {
                 render_status(ui, state);
                 ui.horizontal_wrapped(|ui| {
                     render_audition_btn(ui, state);
-                    if ui.button("Stage Now").clicked() {
+                    if ui
+                        .add_enabled(can_stage, egui::Button::new("Stage Now"))
+                        .clicked()
+                    {
                         immediate_stage = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1127,7 +1223,10 @@ pub fn show_midi_import_dialog(
                             should_close = true;
                         }
 
-                        if ui.button("Stage Now").clicked() {
+                        if ui
+                            .add_enabled(can_stage, egui::Button::new("Stage Now"))
+                            .clicked()
+                        {
                             immediate_stage = true;
                         }
 
@@ -1138,10 +1237,8 @@ pub fn show_midi_import_dialog(
         });
 
     if !open_flag || should_close {
-        if state.auditioning_slice {
-            audio.borrow_mut().stop();
-            state.auditioning_slice = false;
-        }
+        audio.borrow_mut().stop();
+        state.auditioning_slice = false;
         state.open = false;
     } else if immediate_stage {
         state.trigger_immediate_stage(api, ctx);
@@ -1166,6 +1263,7 @@ fn show_import_viewport_column(
         .or_else(|| state.staged_gmsf.as_ref().map(|g| g.columns as u32))
         .unwrap_or(100)
         .max(1);
+    state.viewport_col_start = state.viewport_col_start.min(total_cols.saturating_sub(1));
     let visible_cols = ((vp_w - IMPORT_HEADER_WIDTH).max(120.0) / IMPORT_COL_WIDTH).floor() as u32;
     let lanes: Vec<MiniRollLane> = state
         .tracks
@@ -1444,7 +1542,7 @@ fn show_import_sheet_preview(
                 Stroke::new(1.0_f32, hex("#15202a")),
                 StrokeKind::Inside,
             );
-            let cell = row_slice[c];
+            let cell = row_slice.get(c).copied().unwrap_or(Cell::Note(0));
             match cell {
                 Cell::Note(0) => {}
                 Cell::Note(nid) => {
@@ -1491,26 +1589,28 @@ fn show_import_sheet_preview(
                 let c = col_start + (lx / col_w) as usize;
                 let r = (ly / row_h) as usize;
                 if c < gmsf.columns && r < gmsf.rows {
-                    match gmsf.grid[r][c] {
-                        Cell::Note(nid) if nid > 0 => {
-                            let mut eng = audio.borrow_mut();
-                            eng.resume_on_gesture();
-                            eng.audition_cell(nid, r as u8, 100, None, None, None, None);
+                    if let Some(cell) = gmsf.grid.get(r).and_then(|row| row.get(c)).copied() {
+                        match cell {
+                            Cell::Note(nid) if nid > 0 => {
+                                let mut eng = audio.borrow_mut();
+                                eng.resume_on_gesture();
+                                eng.audition_cell(nid, r as u8, 100, None, None, None, None);
+                            }
+                            Cell::AudioGear(gear) => {
+                                let mut eng = audio.borrow_mut();
+                                eng.resume_on_gesture();
+                                eng.audition_cell(
+                                    15,
+                                    r as u8,
+                                    gear.volume,
+                                    Some(&gear.gear_data),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            _ => {}
                         }
-                        Cell::AudioGear(gear) => {
-                            let mut eng = audio.borrow_mut();
-                            eng.resume_on_gesture();
-                            eng.audition_cell(
-                                15,
-                                r as u8,
-                                gear.volume,
-                                Some(&gear.gear_data),
-                                None,
-                                None,
-                                None,
-                            );
-                        }
-                        _ => {}
                     }
                 }
             }

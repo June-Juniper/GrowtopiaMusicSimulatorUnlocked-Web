@@ -10,7 +10,37 @@ use crate::models::cells::{AudioGearCell, Cell};
 use crate::registry::{ID_AUDIO_GEAR, STAFF_ROWS};
 use crate::truncate_utf8_bytes;
 
+#[derive(Deserialize)]
+struct GMSFProjectRaw {
+    ver: u8,
+    magic: u16,
+    audio_gear_id: u8,
+    bpm: u16,
+    columns: usize,
+    rows: usize,
+    grid: Vec<Vec<Cell>>,
+    metadata: String,
+}
+
+impl From<GMSFProjectRaw> for GMSFProject {
+    fn from(raw: GMSFProjectRaw) -> Self {
+        let mut proj = Self {
+            ver: raw.ver,
+            magic: raw.magic,
+            audio_gear_id: raw.audio_gear_id,
+            bpm: raw.bpm,
+            columns: raw.columns,
+            rows: raw.rows,
+            grid: raw.grid,
+            metadata: raw.metadata,
+        };
+        proj.sanitize();
+        proj
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(from = "GMSFProjectRaw")]
 pub struct GMSFProject {
     pub ver: u8,
     pub magic: u16,
@@ -20,6 +50,42 @@ pub struct GMSFProject {
     pub rows: usize,
     pub grid: Vec<Vec<Cell>>,
     pub metadata: String,
+}
+
+impl GMSFProject {
+    /// Clamps header fields and normalizes jagged grid rows into safe invariants.
+    pub fn sanitize(&mut self) {
+        self.bpm = self.bpm.clamp(1, 1000);
+        if self.audio_gear_id == 0 {
+            self.audio_gear_id = ID_AUDIO_GEAR;
+        }
+        self.rows = self.rows.clamp(1, STAFF_ROWS);
+        self.columns = self.columns.min(65_535);
+        if self.columns == 0 {
+            self.columns = self
+                .grid
+                .iter()
+                .map(|r| r.len())
+                .max()
+                .unwrap_or(0)
+                .clamp(1, 65_535);
+        }
+        if self.grid.len() < self.rows {
+            self.grid.resize(self.rows, vec![Cell::Note(0); self.columns]);
+        } else if self.grid.len() > STAFF_ROWS {
+            self.grid.truncate(STAFF_ROWS);
+        }
+        for row in self.grid.iter_mut().take(self.rows) {
+            if row.len() < self.columns {
+                row.resize(self.columns, Cell::Note(0));
+            }
+            for cell in row.iter_mut().take(self.columns) {
+                if let Cell::AudioGear(gear) = cell {
+                    gear.volume = gear.volume.clamp(1, 100);
+                }
+            }
+        }
+    }
 }
 
 pub type GMSFData = GMSFProject;
@@ -86,6 +152,11 @@ pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
     let audio_gear_id = if data[5] != 0 { data[5] } else { ID_AUDIO_GEAR };
     let bpm = u16::from_le_bytes([data[6], data[7]]);
     let total_cols = u16::from_le_bytes([data[8], data[9]]) as usize;
+    if total_cols == 0 {
+        return Err(CodecError::InvalidData(
+            "Invalid GMSF file: columns must be >= 1.".to_string(),
+        ));
+    }
     let file_rows = u16::from_le_bytes([data[10], data[11]]) as usize;
     let rows = STAFF_ROWS;
     let read_rows = if file_rows > 0 { file_rows } else { STAFF_ROWS };
@@ -115,7 +186,12 @@ pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
             let cell_id = data[offset];
             offset += 1;
             if cell_id == audio_gear_id {
-                if offset + 11 > data_len {
+                let Some(gear_end) = offset.checked_add(11) else {
+                    return Err(CodecError::Truncated(
+                        "Corrupted or truncated GMSF AudioGear payload.".to_string(),
+                    ));
+                };
+                if gear_end > data_len {
                     return Err(CodecError::Truncated(
                         "Corrupted or truncated GMSF AudioGear payload.".to_string(),
                     ));
@@ -138,24 +214,42 @@ pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
     }
 
     let mut metadata_str = String::new();
-    if offset + 5 <= data_len && &data[offset..offset + 4] == b"META" {
-        let meta_len = data[offset + 4] as usize;
-        let meta_start = offset + 5;
-        if meta_start + meta_len > data_len {
+    if offset
+        .checked_add(4)
+        .is_some_and(|end| end <= data_len && &data[offset..end] == b"META")
+    {
+        let Some(meta_start) = offset.checked_add(5) else {
+            return Err(CodecError::Truncated(
+                "Corrupted or truncated GMSF metadata block.".to_string(),
+            ));
+        };
+        if meta_start > data_len {
             return Err(CodecError::Truncated(
                 "Corrupted or truncated GMSF metadata block.".to_string(),
             ));
         }
-        metadata_str = decode_utf8_ignore(&data[meta_start..meta_start + meta_len]);
-        let trailer_pos = meta_start + meta_len;
-        if trailer_pos + 4 <= data_len && &data[trailer_pos..trailer_pos + 4] != b"FSMG" {
-            return Err(CodecError::InvalidFormat(
-                "Invalid GMSF trailer: expected 'FSMG'.".to_string(),
+        let meta_len = data[offset + 4] as usize;
+        let Some(trailer_pos) = meta_start.checked_add(meta_len) else {
+            return Err(CodecError::Truncated(
+                "Corrupted or truncated GMSF metadata block.".to_string(),
             ));
+        };
+        if trailer_pos > data_len {
+            return Err(CodecError::Truncated(
+                "Corrupted or truncated GMSF metadata block.".to_string(),
+            ));
+        }
+        metadata_str = decode_utf8_ignore(&data[meta_start..trailer_pos]);
+        if let Some(trailer_end) = trailer_pos.checked_add(4) {
+            if trailer_end <= data_len && &data[trailer_pos..trailer_end] != b"FSMG" {
+                return Err(CodecError::InvalidFormat(
+                    "Invalid GMSF trailer: expected 'FSMG'.".to_string(),
+                ));
+            }
         }
     }
 
-    Ok(GMSFProject {
+    let mut proj = GMSFProject {
         ver,
         magic: u16::from_le_bytes([data[0], data[1]]),
         audio_gear_id,
@@ -164,7 +258,9 @@ pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
         rows,
         grid,
         metadata: metadata_str,
-    })
+    };
+    proj.sanitize();
+    Ok(proj)
 }
 
 /// Serializes a quantized 14-row grid into binary `.GMSF` v1 bytes.

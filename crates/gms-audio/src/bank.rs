@@ -206,11 +206,14 @@ impl SampleBank {
         }
 
         let loaded = new_samples.len();
-        self.zip_sha256 = Some(sha);
-        if loaded > 0 {
-            self.samples = new_samples;
-            self.loaded_source = format!("ZIP ({loaded} WAVs)");
+        if loaded == 0 {
+            return Err(AudioError::ZipError(
+                "No valid WAV samples found in ZIP archive".to_string(),
+            ));
         }
+        self.zip_sha256 = Some(sha);
+        self.samples = new_samples;
+        self.loaded_source = format!("ZIP ({loaded} WAVs)");
         Ok(loaded)
     }
 

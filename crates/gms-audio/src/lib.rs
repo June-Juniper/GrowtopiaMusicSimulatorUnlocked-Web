@@ -15,7 +15,7 @@ pub use bank::{
 };
 pub use dsp::{
     apply_power_fadeout, apply_stereo_boundary_fadeout, mix_add_waveform,
-    shape_waveform_for_duration, tanh_stereo_interleaved,
+    shape_waveform_for_duration, tanh_stereo_interleaved, try_tanh_stereo_interleaved,
 };
 pub use error::AudioError;
 pub use export::{encode_flac_stereo_f32, encode_wav_stereo_f32};
@@ -28,5 +28,6 @@ pub use render::{
 pub use riff::{
     decode_riff_wav_bytes, f32_ieee_to_wav_bytes, f32_to_pcm16_bytes, f32_to_wav_bytes,
     inst_key_to_prefix, linear_resample_interp, pcm16_to_wav_bytes, prefix_to_inst_key,
-    MAX_SAMPLE_FRAMES, MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, SAMPLE_PREFIX_BY_KEY,
+    try_f32_to_pcm16_bytes, try_f32_to_wav_bytes, try_pcm16_to_wav_bytes, MAX_SAMPLE_FRAMES,
+    MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, SAMPLE_PREFIX_BY_KEY,
 };

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use gms_core_public::codecs::gmsf_io::GMSFProject;
 use gms_core_public::codecs::unroll::{
-    resolve_project_step_ticks, unroll_gmsu_events, unroll_repeat_grid_columns,
+    resolve_project_step_ticks, try_unroll_gmsu_events, unroll_repeat_grid_columns,
 };
 use gms_core_public::models::cells::{is_musical_note_id, Cell};
 use gms_core_public::models::gmsu::{GMSUEvent, GMSUProject, TempoSegment};
@@ -14,14 +14,23 @@ use gms_core_public::registry::{
 use crate::bank::SampleBank;
 use crate::dsp::{
     apply_stereo_boundary_fadeout, mix_add_waveform, shape_waveform_for_duration,
-    tanh_stereo_interleaved,
+    tanh_stereo_interleaved, try_tanh_stereo_interleaved,
 };
 use crate::error::AudioError;
-use crate::riff::{f32_to_pcm16_bytes, pcm16_to_wav_bytes};
+use crate::riff::{pcm16_to_wav_bytes, try_f32_to_pcm16_bytes, try_pcm16_to_wav_bytes};
+
+/// Maximum rendered timeline duration in seconds on WASM (10 minutes).
+#[cfg(target_arch = "wasm32")]
+pub const MAX_RENDER_SECONDS: f64 = 600.0;
+/// Maximum mono mix-buffer frame count on WASM (`48_000 * 600` = 28.8M frames).
+#[cfg(target_arch = "wasm32")]
+pub const MAX_RENDER_SAMPLES: usize = 48_000 * 600;
 
 /// Maximum rendered timeline duration in seconds (30 minutes).
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_RENDER_SECONDS: f64 = 1800.0;
 /// Maximum mono mix-buffer frame count (`48_000 * 1800` = 86.4M frames).
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_RENDER_SAMPLES: usize = 48_000 * 1800;
 
 fn checked_render_frames(span_sec: f64, sr: u32) -> Result<usize, AudioError> {
@@ -260,7 +269,8 @@ pub fn try_render_gmsu_events(
     let st = resolve_project_step_ticks(project, step_ticks);
     let timing = TickTiming::new(project);
 
-    let (active_evs, _, _) = unroll_gmsu_events(project, start_tick, end_tick, Some(st));
+    let (active_evs, _, _) = try_unroll_gmsu_events(project, start_tick, end_tick, Some(st))
+        .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?;
     if active_evs.is_empty() {
         let frames = checked_render_frames(0.25, sr)?;
         let stereo_len = frames.checked_mul(2).ok_or_else(|| {
@@ -334,8 +344,13 @@ pub fn try_render_gmsu_events(
         }
     }
 
+    drop(wav_cache);
+    drop(shaped_cache);
+    let stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
+    drop(mix_buffer);
+
     Ok(RenderedAudio {
-        stereo_interleaved: tanh_stereo_interleaved(&mix_buffer),
+        stereo_interleaved,
         duration_seconds: (total_frames as f64) / sr_f,
         sample_rate: sr,
     })
@@ -454,8 +469,12 @@ pub fn try_render_gmsf_grid(
         }
     }
 
+    drop(wav_cache);
+    let stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
+    drop(mix_buffer);
+
     Ok(RenderedGmsfAudio {
-        stereo_interleaved: tanh_stereo_interleaved(&mix_buffer),
+        stereo_interleaved,
         duration_seconds: (total_frames as f64) / sr_f,
         sample_rate: sr,
         col_timeline,
@@ -532,7 +551,9 @@ fn render_gmsu_slice_internal(
         .any(|e| e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END);
     let unrolled_owned;
     let cand_evs: &[GMSUEvent] = if has_repeats {
-        unrolled_owned = unroll_gmsu_events(project, 0, None, Some(step_ticks)).0;
+        unrolled_owned = try_unroll_gmsu_events(project, 0, None, Some(step_ticks))
+            .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?
+            .0;
         &unrolled_owned
     } else {
         &project.events
@@ -633,14 +654,18 @@ fn render_gmsu_slice_internal(
         }
     }
 
-    let mut stereo = tanh_stereo_interleaved(&mix_buffer);
+    drop(wav_cache);
+    drop(shaped_cache);
+    let mut stereo = try_tanh_stereo_interleaved(&mix_buffer)?;
+    drop(mix_buffer);
     if tail_sec <= 0.0 && total_frames > 64 {
         let fade_len = 32.min(total_frames / 4);
         apply_stereo_boundary_fadeout(&mut stereo, fade_len, 1.5);
     }
 
-    let raw_pcm = f32_to_pcm16_bytes(&stereo);
-    let wav_bytes = pcm16_to_wav_bytes(&raw_pcm, sr, 2);
+    let raw_pcm = try_f32_to_pcm16_bytes(&stereo)?;
+    drop(stereo);
+    let wav_bytes = try_pcm16_to_wav_bytes(&raw_pcm, sr, 2)?;
 
     Ok(AudioSliceBuffer {
         raw_pcm,

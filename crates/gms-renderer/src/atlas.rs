@@ -115,6 +115,7 @@ pub struct GlyphAtlas {
     glyphs: HashMap<GlyphKey, CachedGlyph>,
     line_metrics: HashMap<(AtlasFontFamily, u8), LineMetricsPt>,
     dirty: bool,
+    needs_reset: bool,
     gpu: Option<GpuAtlasResources>,
 }
 
@@ -196,6 +197,7 @@ impl GlyphAtlas {
             glyphs: HashMap::new(),
             line_metrics: HashMap::new(),
             dirty: true,
+            needs_reset: false,
             gpu: None,
         }
     }
@@ -230,6 +232,13 @@ impl GlyphAtlas {
         self.gpu.as_ref().map(|g| &g.bind_group)
     }
 
+    /// Applies any deferred atlas repack before a frame begins emitting `TextInstance`s.
+    pub fn begin_frame(&mut self) {
+        if self.needs_reset {
+            self.reset_packing();
+        }
+    }
+
     /// Updates the active device pixel ratio (`pixels_per_point`). Clears and re-rasterizes
     /// cached glyphs on the next draw when DPR changes materially.
     pub fn set_dpr(&mut self, pixels_per_point: f32) {
@@ -248,6 +257,7 @@ impl GlyphAtlas {
         self.glyphs.clear();
         self.line_metrics.clear();
         self.dirty = true;
+        self.needs_reset = false;
     }
 
     fn font_for(&self, family: AtlasFontFamily) -> &Font {
@@ -340,24 +350,29 @@ impl GlyphAtlas {
             (raw_w, raw_h, buf)
         };
 
-        let cached = if gw == 0 || gh == 0 {
-            CachedGlyph {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 0.0,
-                v1: 0.0,
-                width_pt: 0.0,
-                height_pt: 0.0,
-                offset_x_pt: 0.0,
-                offset_y_pt: 0.0,
-                advance_pt: metrics.advance_width / self.dpr,
-            }
-        } else {
-            self.pack_glyph_bitmap(gw, gh, &processed, &metrics, lm, style.bold)
+        let empty_glyph = CachedGlyph {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.0,
+            v1: 0.0,
+            width_pt: 0.0,
+            height_pt: 0.0,
+            offset_x_pt: 0.0,
+            offset_y_pt: 0.0,
+            advance_pt: metrics.advance_width / self.dpr,
         };
 
-        self.glyphs.insert(key, cached);
-        cached
+        if gw == 0 || gh == 0 {
+            self.glyphs.insert(key, empty_glyph);
+            empty_glyph
+        } else if let Some(cached) =
+            self.pack_glyph_bitmap(gw, gh, &processed, &metrics, lm, style.bold)
+        {
+            self.glyphs.insert(key, cached);
+            cached
+        } else {
+            empty_glyph
+        }
     }
 
     #[inline]
@@ -378,10 +393,28 @@ impl GlyphAtlas {
         metrics: &fontdue::Metrics,
         lm: LineMetricsPt,
         bold: bool,
-    ) -> CachedGlyph {
+    ) -> Option<CachedGlyph> {
         const PAD: u32 = 1;
-        let need_w = gw + PAD * 2;
-        let need_h = gh + PAD * 2;
+        let need_w = gw.saturating_add(PAD * 2);
+        let need_h = gh.saturating_add(PAD * 2);
+
+        // Guard against glyphs larger than `atlas_size - 2` (plus left/top 1px margin).
+        if gw > self.atlas_size.saturating_sub(2)
+            || gh > self.atlas_size.saturating_sub(2)
+            || need_w + PAD > self.atlas_size
+            || need_h + PAD > self.atlas_size
+        {
+            if self.atlas_size < self.max_atlas_size
+                && gw <= self.max_atlas_size.saturating_sub(2)
+                && gh <= self.max_atlas_size.saturating_sub(2)
+                && need_w + PAD <= self.max_atlas_size
+                && need_h + PAD <= self.max_atlas_size
+            {
+                self.grow_atlas();
+                return self.pack_glyph_bitmap(gw, gh, bitmap, metrics, lm, bold);
+            }
+            return None;
+        }
 
         if self.cursor_x + need_w > self.atlas_size {
             self.cursor_x = 1;
@@ -394,13 +427,18 @@ impl GlyphAtlas {
                 self.grow_atlas();
                 return self.pack_glyph_bitmap(gw, gh, bitmap, metrics, lm, bold);
             }
-            // Atlas saturated at max_atlas_size; reset cleanly rather than panicking.
-            self.reset_packing();
+            // Atlas saturated at max_atlas_size; defer reset until the next frame
+            // so earlier TextInstance UVs from this frame remain valid.
+            self.needs_reset = true;
+            return None;
         }
 
         let gx = self.cursor_x;
         let gy = self.cursor_y;
         let atlas_w = self.atlas_size;
+        if gx + gw > atlas_w || gy + gh > atlas_w {
+            return None;
+        }
 
         for row in 0..gh {
             let dst_start = ((gy + row) * atlas_w + gx) as usize;
@@ -427,7 +465,7 @@ impl GlyphAtlas {
         let offset_x_pt = metrics.xmin as f32 / self.dpr;
         let adv_extra = if bold { 0.35 } else { 0.0 };
 
-        CachedGlyph {
+        Some(CachedGlyph {
             u0,
             v0,
             u1,
@@ -437,7 +475,7 @@ impl GlyphAtlas {
             offset_x_pt,
             offset_y_pt,
             advance_pt: (metrics.advance_width / self.dpr) + adv_extra,
-        }
+        })
     }
 
     fn grow_atlas(&mut self) {
@@ -659,5 +697,78 @@ mod tests {
             &mut hi_dpi,
         );
         assert!(hi_dpi.len() >= 10);
+    }
+
+    #[test]
+    fn oversized_glyph_and_midframe_saturation_do_not_panic_or_wipe() {
+        let mut atlas = GlyphAtlas::new();
+        atlas.max_atlas_size = 256;
+        atlas.atlas_size = 256;
+        atlas.pixels = vec![0u8; 256 * 256];
+
+        // Oversized glyph (> atlas_size - 2) must be rejected cleanly without panicking.
+        let mut insts = Vec::new();
+        atlas.layout_text(
+            0.0,
+            0.0,
+            "W",
+            TextStyle::sans_bold(255),
+            TextAnchor::W,
+            [1.0; 4],
+            &mut insts,
+        );
+        assert!(insts.is_empty());
+
+        // Pack an initial glyph in the current frame, then saturate the 256x256 atlas.
+        atlas.layout_text(
+            0.0,
+            0.0,
+            "A",
+            TextStyle::mono_bold(10),
+            TextAnchor::W,
+            [1.0; 4],
+            &mut insts,
+        );
+        assert_eq!(insts.len(), 1);
+        let first_uv = insts[0].uv_rect;
+        let u0_px = (first_uv[0] * 256.0).round() as usize;
+        let v0_px = (first_uv[1] * 256.0).round() as usize;
+        let u1_px = (first_uv[2] * 256.0).round() as usize;
+        let v1_px = (first_uv[3] * 256.0).round() as usize;
+        assert!(u1_px > u0_px && v1_px > v0_px);
+
+        let before_region: Vec<u8> = (v0_px..v1_px)
+            .flat_map(|y| &atlas.pixels()[y * 256 + u0_px..y * 256 + u1_px])
+            .copied()
+            .collect();
+        assert!(before_region.iter().any(|&b| b > 0));
+
+        // Force saturation using large glyphs so packing overflows mid-frame.
+        for ch in ('\u{00C0}'..='\u{024F}').take(120) {
+            let mut s = [0u8; 4];
+            let txt = ch.encode_utf8(&mut s);
+            atlas.layout_text(
+                0.0,
+                0.0,
+                txt,
+                TextStyle::sans_bold(32),
+                TextAnchor::W,
+                [1.0; 4],
+                &mut insts,
+            );
+        }
+
+        // Earlier glyph region must still be intact (not wiped mid-frame).
+        let after_region: Vec<u8> = (v0_px..v1_px)
+            .flat_map(|y| &atlas.pixels()[y * 256 + u0_px..y * 256 + u1_px])
+            .copied()
+            .collect();
+        assert_eq!(before_region, after_region);
+        assert!(atlas.needs_reset);
+
+        // Next frame's begin_frame() applies the deferred reset cleanly.
+        atlas.begin_frame();
+        assert!(!atlas.needs_reset);
+        assert_eq!(atlas.cached_glyph_count(), 0);
     }
 }

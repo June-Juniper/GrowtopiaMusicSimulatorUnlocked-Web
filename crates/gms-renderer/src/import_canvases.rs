@@ -71,12 +71,14 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
 
     let painter = ui.painter_at(rect);
     let w = rect.width();
-    let h = rect.height();
     let bg_canvas = hex("#080b0e");
     painter.rect_filled(rect, 0.0, bg_canvas);
 
     let num_lanes = data.lanes.len().max(1);
-    let lane_h = ((h - 8.0) / num_lanes as f32).max(3.0);
+    let inner_top = rect.top() + 4.0;
+    let inner_bottom = (rect.bottom() - 4.0).max(inner_top + 1.0);
+    let inner_h = inner_bottom - inner_top;
+    let lane_h = inner_h / num_lanes as f32;
 
     let mut trk_to_lane = HashMap::with_capacity(data.lanes.len());
     let mut inst_to_lane = HashMap::with_capacity(data.lanes.len());
@@ -86,8 +88,11 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
             .entry(lane.instrument_key.as_str())
             .or_insert(idx);
 
-        let y0 = rect.top() + 4.0 + idx as f32 * lane_h;
-        let y1 = (y0 + lane_h).min(rect.bottom() - 2.0);
+        let y0 = inner_top + idx as f32 * lane_h;
+        let y1 = (inner_top + (idx + 1) as f32 * lane_h).min(inner_bottom);
+        if y1 <= y0 {
+            continue;
+        }
         let lane_rect = Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1));
         let bg_lane = if !lane.enabled {
             hex("#05070a")
@@ -97,12 +102,14 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
             hex("#10161d")
         };
         painter.rect_filled(lane_rect, 0.0, bg_lane);
-        painter.rect_stroke(
-            lane_rect,
-            0.0,
-            Stroke::new(1.0_f32, hex("#16202a")),
-            StrokeKind::Inside,
-        );
+        if lane_h >= 2.5 {
+            painter.rect_stroke(
+                lane_rect,
+                0.0,
+                Stroke::new(1.0_f32, hex("#16202a")),
+                StrokeKind::Inside,
+            );
+        }
     }
 
     if data.is_staging && data.notes.is_empty() {
@@ -147,20 +154,33 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
             .and_then(|t| trk_to_lane.get(&t).copied())
             .or_else(|| inst_to_lane.get(note.instrument_key.as_str()).copied())
             .unwrap_or(0);
-        let ny = rect.top() + 4.0 + lane_idx as f32 * lane_h;
+        let ny = inner_top + lane_idx as f32 * lane_h;
+        let note_y0 = if lane_h >= 2.5 { ny + 1.0 } else { ny }.min(inner_bottom - 1.0);
+        let note_y1 = (if lane_h >= 2.5 {
+            ny + lane_h - 1.0
+        } else {
+            ny + lane_h
+        })
+        .max(note_y0 + 1.0)
+        .min(inner_bottom);
         let col = instrument_color(&note.instrument_key);
         let note_rect = Rect::from_min_max(
-            Pos2::new(x, ny + 1.0),
-            Pos2::new(x + 2.0, (ny + lane_h - 1.0).max(ny + 2.0)),
+            Pos2::new(x, note_y0),
+            Pos2::new(x + 2.0, note_y1),
         );
         painter.rect_filled(note_rect, 0.0, col);
     }
 
     // Draggable #00ffff viewport lens
     let total_cols = data.total_cols.max(1) as f32;
-    let lens_x0 = rect.left() + 6.0 + (data.viewport_col_start as f32 / total_cols) * span_x;
+    let clamped_start = (data.viewport_col_start as f32).min(total_cols);
     let lens_w = ((data.viewport_col_span as f32 / total_cols) * span_x).max(16.0);
-    let lens_x1 = (lens_x0 + lens_w).min(rect.right() - 2.0);
+    let lens_x0 = (rect.left() + 6.0 + (clamped_start / total_cols) * span_x)
+        .min((rect.right() - 18.0).max(rect.left() + 6.0))
+        .max(rect.left() + 6.0);
+    let lens_x1 = (lens_x0 + lens_w)
+        .min(rect.right() - 2.0)
+        .max(lens_x0 + 2.0);
     let lens_rect = Rect::from_min_max(
         Pos2::new(lens_x0, rect.top() + 2.0),
         Pos2::new(lens_x1, rect.bottom() - 2.0),
@@ -374,8 +394,9 @@ fn format_instrument_header(inst: &str, col_w: f32) -> String {
     if inst == "electric guitar" || inst == "eguitar" {
         return "E.Guitar".to_string();
     }
-    if inst.len() > 9 && col_w < 85.0 {
-        return format!("{}.", &inst[..8]);
+    if inst.chars().count() > 9 && col_w < 85.0 {
+        let trunc: String = inst.chars().take(8).collect();
+        return format!("{trunc}.");
     }
     let mut chars = inst.chars();
     match chars.next() {
@@ -474,12 +495,13 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
         return HeatmapResponse::default();
     }
 
-    let total_cols = data.collision_heatmap.len() as u32;
+    let total_cols = u32::try_from(data.collision_heatmap.len()).unwrap_or(u32::MAX);
+    let col_start = data.viewport_col_start.min(total_cols.saturating_sub(1));
     let visible_cols = ((w - header_w).max(0.0) / col_w) as u32 + 1;
-    let col_end = total_cols.min(data.viewport_col_start.saturating_add(visible_cols));
+    let col_end = total_cols.min(col_start.saturating_add(visible_cols));
 
-    for col_idx in data.viewport_col_start..col_end {
-        let x0 = rect.left() + header_w + (col_idx - data.viewport_col_start) as f32 * col_w;
+    for col_idx in col_start..col_end {
+        let x0 = rect.left() + header_w + (col_idx - col_start) as f32 * col_w;
         let x1 = x0 + col_w;
         let cell_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
         painter.rect_filled(cell_rect, 0.0, hex("#080b0e"));
@@ -520,9 +542,13 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
     let col_from_pos = |pos: Pos2| -> Option<u32> {
         let lx = pos.x - (rect.left() + header_w);
         if lx >= 0.0 {
-            let col = data.viewport_col_start + (lx / col_w) as u32;
-            if col < total_cols {
-                return Some(col);
+            let offset = (lx / col_w).floor();
+            if offset.is_finite() && offset >= 0.0 && offset < total_cols as f32 {
+                if let Some(col) = col_start.checked_add(offset as u32) {
+                    if col < total_cols {
+                        return Some(col);
+                    }
+                }
             }
         }
         None
@@ -606,6 +632,60 @@ mod tests {
                     &HeatmapData {
                         collision_heatmap: &heatmap,
                         viewport_col_start: 0,
+                        is_staging: false,
+                        staging_error: None,
+                    },
+                );
+                assert_eq!(heat_res.clicked_col, None);
+            });
+        });
+    }
+
+    #[test]
+    fn utf8_instrument_header_many_lanes_and_clamped_heatmap_do_not_panic() {
+        assert_eq!(format_instrument_header("pianoforte🎹", 60.0), "pianofor.");
+        assert_eq!(format_instrument_header("αβγδεζηθικλμ", 60.0), "αβγδεζηθ.");
+
+        let ctx = egui::Context::default();
+        let lanes: Vec<MiniRollLane> = (0..36)
+            .map(|i| MiniRollLane {
+                track_idx: i,
+                instrument_key: "piano".to_string(),
+                enabled: true,
+            })
+            .collect();
+        let notes: Vec<MiniRollNote> = (0..36)
+            .map(|i| MiniRollNote {
+                tick: i as u32 * 60,
+                source_track_idx: Some(i),
+                instrument_key: "piano".to_string(),
+                raw_midi: 60,
+            })
+            .collect();
+        let heatmap = vec![5, 20, 40];
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mini_res = show_mini_roll(
+                    ui,
+                    &MiniRollData {
+                        lanes: &lanes,
+                        notes: &notes,
+                        duration_ticks: 2400,
+                        total_cols: 16,
+                        viewport_col_start: 999,
+                        viewport_col_span: 16,
+                        is_staging: false,
+                        staging_error: None,
+                    },
+                );
+                assert_eq!(mini_res.seek_col, None);
+
+                let heat_res = show_collision_heatmap(
+                    ui,
+                    &HeatmapData {
+                        collision_heatmap: &heatmap,
+                        viewport_col_start: u32::MAX,
                         is_staging: false,
                         staging_error: None,
                     },

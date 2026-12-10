@@ -1,6 +1,6 @@
 //! Main `GmsWebStudioApp` implementing `eframe::App` with dual-projection `GMSU` / `GMSF`
 //! GPU sequencer (`gms-renderer`), 4-tab workstation notebook, Web Audio playback,
-//! MIDI Import Studio modal, and typed remote backend integration.
+//! MIDI Import Studio modal, and typed `gms-server` integration.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -36,17 +36,21 @@ use crate::api::{
 };
 use crate::dialogs::{show_dialogs, DialogAction, StudioDialogs};
 use crate::legal::{
-    show_disclaimer_strip, show_disclaimer_strip_inline, show_legal_modal, LegalDialogState,
-    LegalTab,
+    show_disclaimer_strip_inline, show_legal_modal, LegalDialogState, LegalTab,
 };
 use crate::midi_import::{show_midi_import_dialog, MidiImportState};
 use crate::storage::{
     load_api_base_url, load_autosave, load_settings, open_file_picker, save_api_base_url,
     save_autosave, save_settings, trigger_file_download, AutosaveRecord,
 };
-use crate::web_audio::{load_custom_notes_zip, spawn_load_default_sample_bank, WebAudioEngine};
+use crate::web_audio::{
+    load_custom_notes_zip, spawn_load_default_sample_bank, SampleBankStatus, WebAudioEngine,
+};
 
 const MAX_UNDO_DEPTH: usize = 25;
+const MAX_LARGE_UNDO_DEPTH: usize = 5;
+const LARGE_PROJECT_UNDO_THRESHOLD: usize = 10_000;
+const MAX_CLIENT_EVENTS: usize = 50_000;
 const MAX_GMSF_CACHE_COLS: usize = 20_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,19 +121,28 @@ enum DragOperation {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub enum AppAsyncMsg {
     BundleOk {
+        epoch: u64,
         resp: BundleResponse,
         push_undo: bool,
     },
-    GrooveOk(GrooveResponse),
+    GrooveOk {
+        epoch: u64,
+        resp: GrooveResponse,
+    },
     CompactOk {
+        epoch: u64,
         resp: CompactTrackResultDto,
         download_gmsf: bool,
     },
     AutoSweepOk {
+        epoch: u64,
         resp: AutoSweepResponse,
         download_gmsf: bool,
     },
-    ApiErr(String),
+    ApiErr {
+        epoch: u64,
+        err: String,
+    },
     FileOpened {
         filename: String,
         bytes: Vec<u8>,
@@ -139,6 +152,7 @@ pub enum AppAsyncMsg {
         bytes: Vec<u8>,
     },
     AutosaveRestored(Option<AutosaveRecord>),
+    AutosaveErr(String),
 }
 
 /// 100%-Rust GMSU Studio Web Application (`eframe::App`).
@@ -148,10 +162,13 @@ pub struct GmsWebStudioApp {
     pub audio: Rc<RefCell<WebAudioEngine>>,
 
     pub project: GMSUProject,
+    pub project_epoch: u64,
+    pub user_initialized_project: bool,
     pub current_path: String,
     pub is_dirty: bool,
     pub gmsf_cache: Option<GMSFProject>,
     pub gmsf_dirty: bool,
+    gmsf_playback_bpm: u16,
 
     pub vp: SequencerViewportState,
     pub tool: StudioTool,
@@ -208,6 +225,7 @@ pub struct GmsWebStudioApp {
     manual_base_midi: i32,
     rep_from_id: u8,
     rep_to_id: u8,
+    replace_in_range: bool,
     bundle_win_ticks: u32,
     unbundle_mode: String,
     unbundle_lock_inst: bool,
@@ -245,6 +263,7 @@ pub struct GmsWebStudioApp {
     pub midi_import: Option<MidiImportState>,
     pub inbox: Rc<RefCell<Vec<AppAsyncMsg>>>,
     pub imported_settings_slot: Rc<RefCell<Option<Result<AppSettings, String>>>>,
+    egui_ctx: egui::Context,
 
     // Mobile / Touch & Telemetry
     mobile_inspector_open: bool,
@@ -272,7 +291,7 @@ impl GmsWebStudioApp {
         let api_url = load_api_base_url();
         let api = ApiClient::new(api_url);
         let audio = WebAudioEngine::new(settings.audio.sample_rate);
-        spawn_load_default_sample_bank(audio.clone());
+        spawn_load_default_sample_bank(audio.clone(), Some(cc.egui_ctx.clone()));
 
         let mut adapter_name = "Software / WebGPU".to_string();
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
@@ -334,10 +353,13 @@ impl GmsWebStudioApp {
             api,
             audio,
             project,
+            project_epoch: 0,
+            user_initialized_project: false,
             current_path: "untitled.gmsu".to_string(),
             is_dirty: false,
             gmsf_cache: None,
             gmsf_dirty: true,
+            gmsf_playback_bpm: bpm,
             vp,
             tool,
             snap_to_grid: settings.ui.snap_to_grid,
@@ -386,6 +408,7 @@ impl GmsWebStudioApp {
             manual_base_midi: 50,
             rep_from_id: 1,
             rep_to_id: 20,
+            replace_in_range: false,
             bundle_win_ticks: 0,
             unbundle_mode: "safe".to_string(),
             unbundle_lock_inst: settings.quantizer.unbundle_lock_instrument,
@@ -417,6 +440,7 @@ impl GmsWebStudioApp {
             midi_import: None,
             inbox: inbox.clone(),
             imported_settings_slot: Rc::new(RefCell::new(None)),
+            egui_ctx: cc.egui_ctx.clone(),
             mobile_inspector_open: false,
             mobile_edit_bar_open: false,
             multi_touch_active: false,
@@ -555,7 +579,22 @@ impl GmsWebStudioApp {
         }
     }
 
+    fn max_undo_depth(&self) -> usize {
+        if self.project.events.len() > LARGE_PROJECT_UNDO_THRESHOLD {
+            MAX_LARGE_UNDO_DEPTH
+        } else {
+            MAX_UNDO_DEPTH
+        }
+    }
+
+    fn bump_project_epoch(&mut self) {
+        self.project_epoch = self.project_epoch.wrapping_add(1);
+        self.busy_api = false;
+    }
+
     fn mark_project_mutated(&mut self) {
+        self.user_initialized_project = true;
+        self.bump_project_epoch();
         self.is_dirty = true;
         self.gmsf_dirty = true;
         self.render_cache = None;
@@ -572,7 +611,8 @@ impl GmsWebStudioApp {
             range_end_tick: self.range_end_tick,
         };
         self.undo_stack.push(snap);
-        if self.undo_stack.len() > MAX_UNDO_DEPTH {
+        let cap = self.max_undo_depth();
+        while self.undo_stack.len() > cap {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
@@ -759,6 +799,7 @@ impl GmsWebStudioApp {
                 };
                 let sec_per_step = 15.0 / gmsf.bpm.clamp(1, 1000) as f64;
                 let span_sec = (rendered.col_timeline.len() as f64 * sec_per_step).max(0.25);
+                self.gmsf_playback_bpm = gmsf.bpm.clamp(1, 1000);
                 self.playback_timeline_cols = rendered.col_timeline;
                 match eng.play_stereo_f32(
                     &rendered.stereo_interleaved,
@@ -805,7 +846,7 @@ impl GmsWebStudioApp {
                     tick
                 }
                 SequencerViewMode::Gmsf => {
-                    let bpm = self.project.bpm.clamp(1, 1000) as f64;
+                    let bpm = self.gmsf_playback_bpm.clamp(1, 1000) as f64;
                     let sec_per_step = 15.0 / bpm;
                     let step_pos = (sec / sec_per_step).max(0.0);
                     let idx = (step_pos as usize)
@@ -832,7 +873,8 @@ impl GmsWebStudioApp {
                     let target_page = col / page_size;
                     if self.vp.current_page != target_page {
                         self.vp.current_page = target_page;
-                        self.vp.scroll_x_units = (target_page * page_size) as f32 * units_per_col;
+                        self.vp.scroll_x_units =
+                            target_page.saturating_mul(page_size) as f32 * units_per_col;
                         self.render_cache = None;
                     }
                 } else {
@@ -1012,6 +1054,12 @@ impl GmsWebStudioApp {
             self.status_text = "Clipboard is empty.".to_string();
             return;
         }
+        if self.project.events.len().saturating_add(self.clipboard.len()) > MAX_CLIENT_EVENTS {
+            self.status_text = format!(
+                "Cannot paste: would exceed {MAX_CLIENT_EVENTS} note limit."
+            );
+            return;
+        }
         let anchor = self.range_start_tick;
         self.push_undo();
         let mut new_indices = Vec::with_capacity(self.clipboard.len());
@@ -1032,6 +1080,12 @@ impl GmsWebStudioApp {
     fn action_duplicate(&mut self) {
         let targets = self.active_selection_indices();
         if targets.is_empty() {
+            return;
+        }
+        if self.project.events.len().saturating_add(targets.len()) > MAX_CLIENT_EVENTS {
+            self.status_text = format!(
+                "Cannot duplicate: would exceed {MAX_CLIENT_EVENTS} note limit."
+            );
             return;
         }
         let min_t = targets
@@ -1159,8 +1213,21 @@ impl GmsWebStudioApp {
         if targets.is_empty() {
             return;
         }
+        let mut projected_total = self.project.events.len();
+        for (i, ev) in self.project.events.iter().enumerate() {
+            if targets.contains(&i) && ev.cell_type != 2 && ev.duration_ticks > st {
+                let steps = (ev.duration_ticks / st).max(1) as usize;
+                projected_total = projected_total.saturating_add(steps.saturating_sub(1));
+                if projected_total > MAX_CLIENT_EVENTS {
+                    self.status_text = format!(
+                        "Cannot slice notes: would exceed {MAX_CLIENT_EVENTS} note limit."
+                    );
+                    return;
+                }
+            }
+        }
         self.push_undo();
-        let mut out = Vec::with_capacity(self.project.events.len());
+        let mut out = Vec::with_capacity(projected_total);
         let mut added = 0usize;
         for (i, ev) in self.project.events.iter().enumerate() {
             if !targets.contains(&i) || ev.cell_type == 2 || ev.duration_ticks <= st {
@@ -1170,7 +1237,7 @@ impl GmsWebStudioApp {
             let steps = (ev.duration_ticks / st).max(1);
             for s in 0..steps {
                 let mut piece = ev.clone();
-                piece.tick = ev.tick.saturating_add(s * st);
+                piece.tick = ev.tick.saturating_add(s.saturating_mul(st));
                 piece.duration_ticks = st;
                 out.push(piece);
                 if s > 0 {
@@ -1196,6 +1263,17 @@ impl GmsWebStudioApp {
             "triad" => &[4, 7],
             _ => &[],
         };
+        let projected = self
+            .project
+            .events
+            .len()
+            .saturating_add(targets.len().saturating_mul(intervals.len()));
+        if projected > MAX_CLIENT_EVENTS {
+            self.status_text = format!(
+                "Cannot stack chord: would exceed {MAX_CLIENT_EVENTS} note limit."
+            );
+            return;
+        }
         self.push_undo();
         let mut created = 0usize;
         let orig_evs: Vec<GMSUEvent> = targets
@@ -1355,7 +1433,8 @@ impl GmsWebStudioApp {
         self.push_undo();
         let mut count = 0usize;
         for ev in &mut self.project.events {
-            if self.range_end_tick > self.range_start_tick
+            if self.replace_in_range
+                && self.range_end_tick > self.range_start_tick
                 && (ev.tick < self.range_start_tick || ev.tick >= self.range_end_tick)
             {
                 continue;
@@ -1377,9 +1456,9 @@ impl GmsWebStudioApp {
             .max(1);
         let next = (self.vp.current_page as i32 + delta).clamp(0, total_pages as i32 - 1) as u32;
         self.vp.current_page = next;
-        let start_col = next * self.vp.page_size_cols;
+        let start_col = next.saturating_mul(self.vp.page_size_cols);
         self.vp.scroll_x_units = match self.vp.view_mode {
-            SequencerViewMode::Gmsu => (start_col * self.vp.step_ticks) as f32,
+            SequencerViewMode::Gmsu => start_col.saturating_mul(self.vp.step_ticks) as f32,
             SequencerViewMode::Gmsf => start_col as f32,
         };
     }
@@ -1431,22 +1510,33 @@ impl GmsWebStudioApp {
 
         let api = self.api.clone();
         let inbox = self.inbox.clone();
+        let epoch = self.project_epoch;
+        let ctx_c = self.egui_ctx.clone();
 
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
             let msg = match api.bundle(&req).await {
-                Ok(resp) => AppAsyncMsg::BundleOk { resp, push_undo },
-                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+                Ok(resp) => AppAsyncMsg::BundleOk {
+                    epoch,
+                    resp,
+                    push_undo,
+                },
+                Err(e) => AppAsyncMsg::ApiErr {
+                    epoch,
+                    err: e.to_string(),
+                },
             };
             inbox.borrow_mut().push(msg);
+            ctx_c.request_repaint();
         });
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api, req, push_undo);
-            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
-                "HTTP API calls require WASM browser build".to_string(),
-            ));
+            let _ = (api, req, push_undo, ctx_c);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr {
+                epoch,
+                err: "HTTP API calls require WASM browser build".to_string(),
+            });
         }
     }
 
@@ -1466,22 +1556,29 @@ impl GmsWebStudioApp {
         };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
+        let epoch = self.project_epoch;
+        let ctx_c = self.egui_ctx.clone();
 
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
             let msg = match api.groove(&req).await {
-                Ok(resp) => AppAsyncMsg::GrooveOk(resp),
-                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+                Ok(resp) => AppAsyncMsg::GrooveOk { epoch, resp },
+                Err(e) => AppAsyncMsg::ApiErr {
+                    epoch,
+                    err: e.to_string(),
+                },
             };
             inbox.borrow_mut().push(msg);
+            ctx_c.request_repaint();
         });
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api, req);
-            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
-                "HTTP API calls require WASM browser build".to_string(),
-            ));
+            let _ = (api, req, ctx_c);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr {
+                epoch,
+                err: "HTTP API calls require WASM browser build".to_string(),
+            });
         }
     }
 
@@ -1511,25 +1608,33 @@ impl GmsWebStudioApp {
         };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
+        let epoch = self.project_epoch;
+        let ctx_c = self.egui_ctx.clone();
 
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
             let msg = match api.compact(&req).await {
                 Ok(resp) => AppAsyncMsg::CompactOk {
+                    epoch,
                     resp,
                     download_gmsf,
                 },
-                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+                Err(e) => AppAsyncMsg::ApiErr {
+                    epoch,
+                    err: e.to_string(),
+                },
             };
             inbox.borrow_mut().push(msg);
+            ctx_c.request_repaint();
         });
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api, req, download_gmsf);
-            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
-                "HTTP API calls require WASM browser build".to_string(),
-            ));
+            let _ = (api, req, download_gmsf, ctx_c);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr {
+                epoch,
+                err: "HTTP API calls require WASM browser build".to_string(),
+            });
         }
     }
 
@@ -1557,25 +1662,33 @@ impl GmsWebStudioApp {
         };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
+        let epoch = self.project_epoch;
+        let ctx_c = self.egui_ctx.clone();
 
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
             let msg = match api.compact_auto_sweep(&req).await {
                 Ok(resp) => AppAsyncMsg::AutoSweepOk {
+                    epoch,
                     resp,
                     download_gmsf,
                 },
-                Err(e) => AppAsyncMsg::ApiErr(e.to_string()),
+                Err(e) => AppAsyncMsg::ApiErr {
+                    epoch,
+                    err: e.to_string(),
+                },
             };
             inbox.borrow_mut().push(msg);
+            ctx_c.request_repaint();
         });
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api, req, download_gmsf);
-            inbox.borrow_mut().push(AppAsyncMsg::ApiErr(
-                "HTTP API calls require WASM browser build".to_string(),
-            ));
+            let _ = (api, req, download_gmsf, ctx_c);
+            inbox.borrow_mut().push(AppAsyncMsg::ApiErr {
+                epoch,
+                err: "HTTP API calls require WASM browser build".to_string(),
+            });
         }
     }
 
@@ -1583,7 +1696,14 @@ impl GmsWebStudioApp {
         let msgs: Vec<AppAsyncMsg> = self.inbox.borrow_mut().drain(..).collect();
         for msg in msgs {
             match msg {
-                AppAsyncMsg::BundleOk { resp, push_undo } => {
+                AppAsyncMsg::BundleOk {
+                    epoch,
+                    resp,
+                    push_undo,
+                } => {
+                    if epoch != self.project_epoch {
+                        continue;
+                    }
                     self.busy_api = false;
                     match decode_gmsu_b64(&resp.gmsu_base64) {
                         Ok(proj) => {
@@ -1600,12 +1720,17 @@ impl GmsWebStudioApp {
                         Err(e) => self.status_text = format!("Bundle decode error: {e}"),
                     }
                 }
-                AppAsyncMsg::GrooveOk(resp) => {
+                AppAsyncMsg::GrooveOk { epoch, resp } => {
+                    if epoch != self.project_epoch {
+                        continue;
+                    }
                     self.busy_api = false;
                     match decode_gmsu_b64(&resp.gmsu_base64) {
                         Ok(proj) => {
                             self.push_undo();
                             self.project = proj;
+                            self.selected_idx = None;
+                            self.multi_indices.clear();
                             self.mark_project_mutated();
                             self.sync_ui_from_project();
                             self.status_text = format!(
@@ -1617,22 +1742,33 @@ impl GmsWebStudioApp {
                     }
                 }
                 AppAsyncMsg::CompactOk {
+                    epoch,
                     resp,
                     download_gmsf,
                 } => {
+                    if epoch != self.project_epoch {
+                        continue;
+                    }
                     self.busy_api = false;
                     self.c5_leaderboard = vec![resp.clone()];
                     self.apply_compact_result(&resp, download_gmsf);
                 }
                 AppAsyncMsg::AutoSweepOk {
+                    epoch,
                     resp,
                     download_gmsf,
                 } => {
+                    if epoch != self.project_epoch {
+                        continue;
+                    }
                     self.busy_api = false;
                     self.c5_leaderboard = resp.leaderboard.clone();
                     self.apply_compact_result(&resp.best, download_gmsf);
                 }
-                AppAsyncMsg::ApiErr(err) => {
+                AppAsyncMsg::ApiErr { epoch, err } => {
+                    if epoch != self.project_epoch {
+                        continue;
+                    }
                     self.busy_api = false;
                     self.status_text = format!("Server error: {err}");
                 }
@@ -1649,10 +1785,14 @@ impl GmsWebStudioApp {
                     }
                 }
                 AppAsyncMsg::AutosaveRestored(Some(rec)) => {
-                    if let Ok(proj) = parse_gmsu_bytes(&rec.gmsu_bytes) {
-                        if self.project.events.is_empty() && !self.is_dirty {
+                    if !self.user_initialized_project
+                        && self.project.events.is_empty()
+                        && !self.is_dirty
+                    {
+                        if let Ok(proj) = parse_gmsu_bytes(&rec.gmsu_bytes) {
                             self.project = proj;
                             self.current_path = rec.filename;
+                            self.bump_project_epoch();
                             self.gmsf_dirty = true;
                             self.render_cache = None;
                             self.sync_ui_from_project();
@@ -1664,6 +1804,9 @@ impl GmsWebStudioApp {
                     }
                 }
                 AppAsyncMsg::AutosaveRestored(None) => {}
+                AppAsyncMsg::AutosaveErr(err) => {
+                    self.status_text = format!("Autosave failed: {err}");
+                }
             }
         }
     }
@@ -1690,15 +1833,18 @@ impl GmsWebStudioApp {
         if download_gmsf && res.output_format.eq_ignore_ascii_case("gmsf") {
             if let Ok(bytes) = crate::api::decode_bytes_b64(&res.output_base64) {
                 let out_name = replace_ext(&self.current_path, "GMSF");
-                let _ = trigger_file_download(&out_name, &bytes, "application/octet-stream");
+                if let Err(e) = trigger_file_download(&out_name, &bytes, "application/octet-stream") {
+                    self.status_text = e;
+                    return;
+                }
                 if let Ok(gmsf) = parse_gmsf_bytes(&bytes) {
-                    self.gmsf_cache = Some(gmsf.clone());
-                    self.gmsf_dirty = false;
                     self.push_undo();
                     self.project = gmsf_to_gmsu(&gmsf, self.project.ppqn, self.project.legacy_drums);
                     self.selected_idx = None;
                     self.multi_indices.clear();
-                    self.render_cache = None;
+                    self.mark_project_mutated();
+                    self.gmsf_cache = Some(gmsf);
+                    self.gmsf_dirty = false;
                     self.sync_ui_from_project();
                 }
                 self.status_text = format!("Compressed & exported {out_name} ({} cols).", res.final_cols);
@@ -1734,6 +1880,11 @@ impl GmsWebStudioApp {
     fn handle_opened_bytes(&mut self, filename: String, bytes: Vec<u8>, ctx: &egui::Context) {
         let lower = filename.to_ascii_lowercase();
         if lower.ends_with(".mid") || lower.ends_with(".midi") {
+            self.stop_playback();
+            if let Err(e) = crate::midi_import::validate_midi_bytes(&bytes) {
+                self.status_text = format!("Cannot open {filename}: {e}");
+                return;
+            }
             self.midi_import = Some(MidiImportState::open_for_file(
                 filename,
                 bytes,
@@ -1769,6 +1920,8 @@ impl GmsWebStudioApp {
             match parse_gmsf_bytes(&bytes) {
                 Ok(gmsf) => {
                     self.stop_playback();
+                    self.user_initialized_project = true;
+                    self.bump_project_epoch();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     let proj = gmsf_to_gmsu(&gmsf, self.project.ppqn, self.project.legacy_drums);
@@ -1778,9 +1931,18 @@ impl GmsWebStudioApp {
                     self.current_path = filename.clone();
                     self.selected_idx = None;
                     self.multi_indices.clear();
+                    self.selected_gmsf_cell = None;
+                    self.multi_gmsf_cells.clear();
+                    self.c5_leaderboard.clear();
+                    self.vp.current_page = 0;
+                    self.vp.scroll_x_units = 0.0;
                     self.vp.view_mode = SequencerViewMode::Gmsf;
+                    self.is_dirty = false;
                     self.render_cache = None;
                     self.sync_ui_from_project();
+                    let st = self.active_step_ticks().max(1);
+                    self.range_start_tick = 0;
+                    self.range_end_tick = self.project.duration_ticks.min(st.saturating_mul(16));
                     self.autosave_pending = true;
                     self.status_text = format!("Opened GMSF sheet: {filename}");
                 }
@@ -1792,17 +1954,27 @@ impl GmsWebStudioApp {
         match parse_gmsu_bytes(&bytes) {
             Ok(proj) => {
                 self.stop_playback();
+                self.user_initialized_project = true;
+                self.bump_project_epoch();
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.project = proj;
                 self.current_path = filename.clone();
                 self.selected_idx = None;
                 self.multi_indices.clear();
+                self.selected_gmsf_cell = None;
+                self.multi_gmsf_cells.clear();
+                self.c5_leaderboard.clear();
+                self.vp.current_page = 0;
+                self.vp.scroll_x_units = 0.0;
                 self.vp.view_mode = SequencerViewMode::Gmsu;
                 self.is_dirty = false;
                 self.gmsf_dirty = true;
                 self.render_cache = None;
                 self.sync_ui_from_project();
+                let st = self.active_step_ticks().max(1);
+                self.range_start_tick = 0;
+                self.range_end_tick = self.project.duration_ticks.min(st.saturating_mul(16));
                 self.autosave_pending = true;
                 self.status_text = format!("Opened GMSU project: {filename}");
             }
@@ -1949,7 +2121,7 @@ impl GmsWebStudioApp {
     fn apply_settings(&mut self, mut s: AppSettings, ctx: &egui::Context) {
         s.validate();
         self.settings = s.clone();
-        let _ = save_settings(&self.settings);
+        let save_err = save_settings(&self.settings).err();
 
         let theme = if s.ui.theme.eq_ignore_ascii_case("light") {
             ThemeMode::Light
@@ -1997,13 +2169,16 @@ impl GmsWebStudioApp {
         let sr_changed = self.audio.borrow().sample_rate != s.audio.sample_rate;
         if sr_changed {
             self.audio.borrow_mut().set_sample_rate(s.audio.sample_rate);
-            spawn_load_default_sample_bank(self.audio.clone());
+            spawn_load_default_sample_bank(self.audio.clone(), Some(ctx.clone()));
         }
 
         self.sync_snap_division();
         self.sync_draw_duration_preset();
         self.render_cache = None;
-        self.status_text = "Preferences saved & applied.".to_string();
+        self.status_text = match save_err {
+            Some(e) => format!("Preferences applied, but save failed: {e}"),
+            None => "Preferences saved & applied.".to_string(),
+        };
     }
 
     // ========================================================================
@@ -2011,6 +2186,56 @@ impl GmsWebStudioApp {
     // ========================================================================
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            let mut closed_modal = false;
+            if let Some(ref mut imp) = self.midi_import {
+                if imp.open {
+                    self.audio.borrow_mut().stop();
+                    imp.auditioning_slice = false;
+                    imp.open = false;
+                    closed_modal = true;
+                }
+            }
+            if self.midi_import.as_ref().is_some_and(|m| !m.open) {
+                self.midi_import = None;
+            }
+            if self.legal.open {
+                self.legal.open = false;
+                closed_modal = true;
+            }
+            if self.dialogs.prefs.open {
+                self.dialogs.prefs.open = false;
+                closed_modal = true;
+            }
+            if self.dialogs.new_song.open {
+                self.dialogs.new_song.open = false;
+                closed_modal = true;
+            }
+            if self.dialogs.health_check_open {
+                self.dialogs.health_check_open = false;
+                closed_modal = true;
+            }
+            if self.dialogs.shortcuts_open {
+                self.dialogs.shortcuts_open = false;
+                closed_modal = true;
+            }
+            if self.dialogs.api_config.open {
+                self.dialogs.api_config.open = false;
+                closed_modal = true;
+            }
+            if self.dialogs.about_open {
+                self.dialogs.about_open = false;
+                closed_modal = true;
+            }
+            if self.mobile_inspector_open {
+                self.mobile_inspector_open = false;
+                closed_modal = true;
+            }
+            if closed_modal {
+                return;
+            }
+        }
+
         if ctx.wants_keyboard_input() || self.midi_import.as_ref().is_some_and(|m| m.open) {
             return;
         }
@@ -2166,7 +2391,7 @@ impl GmsWebStudioApp {
                     let x0 = self.vp.tick_to_x(ev.tick as f32);
                     let x1 = self
                         .vp
-                        .tick_to_x((ev.tick + ev.duration_ticks.max(1)) as f32)
+                        .tick_to_x(ev.tick.saturating_add(ev.duration_ticks.max(1)) as f32)
                         .max(x0 + 6.0);
                     (x0, x1)
                 }
@@ -2200,8 +2425,37 @@ impl GmsWebStudioApp {
                     self.mark_project_mutated();
                 }
             }
-            DragOperation::MoveNotes { .. } | DragOperation::ResizeNotes { .. } => {
-                // Nothing committed yet because pending_drag_undo wasn't pushed; restore if needed
+            DragOperation::MoveNotes {
+                orig_positions,
+                moved: true,
+                ..
+            } => {
+                for (idx, ot, orow) in orig_positions {
+                    let Some(nid) = self.project.events.get(idx).map(|e| e.note_id) else {
+                        continue;
+                    };
+                    let raw_midi = self.project.compute_raw_midi_for_cell(nid, orow as usize);
+                    if let Some(ev) = self.project.events.get_mut(idx) {
+                        ev.tick = ot;
+                        ev.row_y = orow;
+                        ev.raw_midi = raw_midi;
+                    }
+                }
+                self.mark_project_mutated();
+                self.sync_selected_inspector();
+            }
+            DragOperation::ResizeNotes {
+                orig_durs,
+                resized: true,
+                ..
+            } => {
+                for (idx, od) in orig_durs {
+                    if let Some(ev) = self.project.events.get_mut(idx) {
+                        ev.duration_ticks = od;
+                    }
+                }
+                self.mark_project_mutated();
+                self.sync_selected_inspector();
             }
             _ => {}
         }
@@ -2334,7 +2588,7 @@ impl GmsWebStudioApp {
                         SequencerViewMode::Gmsf => {
                             let col = self.vp.x_to_col(local.x);
                             self.vp.hover_col = Some(col);
-                            self.vp.hover_tick = Some(col * st);
+                            self.vp.hover_tick = Some(col.saturating_mul(st));
                         }
                     }
                 } else {
@@ -2385,7 +2639,9 @@ impl GmsWebStudioApp {
                     } else {
                         self.draw_vol_pct = (self.draw_vol_pct as i32 + dv).clamp(1, 100) as u8;
                     }
-                } else if modifiers.shift && !self.active_selection_indices().is_empty() {
+                } else if modifiers.shift
+                    && (self.selected_idx.is_some() || !self.multi_indices.is_empty())
+                {
                     let dir = if wheel > 0.0 { 1 } else { -1 };
                     self.action_adjust_duration(dir, false);
                 } else {
@@ -2447,7 +2703,7 @@ impl GmsWebStudioApp {
                     let st = self.vp.step_ticks.max(1);
                     let tick = match self.vp.view_mode {
                         SequencerViewMode::Gmsu => self.snap_tick(self.vp.x_to_tick(local.x)),
-                        SequencerViewMode::Gmsf => self.vp.x_to_col(local.x) * st,
+                        SequencerViewMode::Gmsf => self.vp.x_to_col(local.x).saturating_mul(st),
                     };
                     let span = self.range_end_tick.saturating_sub(self.range_start_tick).max(st);
                     self.range_start_tick = tick;
@@ -2461,7 +2717,7 @@ impl GmsWebStudioApp {
                     let st = self.vp.step_ticks.max(1);
                     let tick = match self.vp.view_mode {
                         SequencerViewMode::Gmsu => self.snap_tick(self.vp.x_to_tick(local.x)),
-                        SequencerViewMode::Gmsf => self.vp.x_to_col(local.x) * st,
+                        SequencerViewMode::Gmsf => self.vp.x_to_col(local.x).saturating_mul(st),
                     };
 
                     if response.drag_started_by(PointerButton::Primary) {
@@ -2558,6 +2814,12 @@ impl GmsWebStudioApp {
                 self.drag_op = DragOperation::EraseNotes { erased_any: erased };
             }
             StudioTool::Draw => {
+                if self.project.events.len() >= MAX_CLIENT_EVENTS {
+                    self.status_text = format!(
+                        "Cannot draw note: {MAX_CLIENT_EVENTS} note limit reached."
+                    );
+                    return;
+                }
                 self.push_undo();
                 if self.vp.view_mode == SequencerViewMode::Gmsf {
                     let col = tick / st;
@@ -2629,7 +2891,9 @@ impl GmsWebStudioApp {
 
                     let cur_tick = match self.vp.view_mode {
                         SequencerViewMode::Gmsu => self.vp.x_to_tick(local.x),
-                        SequencerViewMode::Gmsf => (self.vp.x_to_col(local.x) * st) as i64,
+                        SequencerViewMode::Gmsf => {
+                            (self.vp.x_to_col(local.x).saturating_mul(st)) as i64
+                        }
                     };
                     self.pending_drag_undo = Some(UndoSnapshot {
                         project: self.project.clone(),
@@ -2706,7 +2970,7 @@ impl GmsWebStudioApp {
         let st = self.vp.step_ticks.max(1);
         let cur_raw_tick = match self.vp.view_mode {
             SequencerViewMode::Gmsu => self.vp.x_to_tick(local.x),
-            SequencerViewMode::Gmsf => (self.vp.x_to_col(local.x) * st) as i64,
+            SequencerViewMode::Gmsf => (self.vp.x_to_col(local.x).saturating_mul(st)) as i64,
         };
         let cur_snapped_tick = self.snap_tick(cur_raw_tick);
         let snap_div = if self.snap_to_grid {
@@ -2733,7 +2997,7 @@ impl GmsWebStudioApp {
                     if let DragOperation::DrawGmsfPaint { last_cell: lc } = &mut self.drag_op {
                         *lc = Some((row, col));
                     }
-                    let _ = self.place_gmsf_cell_if_absent(col * st, row);
+                    let _ = self.place_gmsf_cell_if_absent(col.saturating_mul(st), row);
                 }
             }
             return;
@@ -2766,7 +3030,7 @@ impl GmsWebStudioApp {
                         .saturating_add(step)
                         .max(anchor_tick.saturating_add(step))
                 } else {
-                    cur_snapped_tick.max(*anchor_tick + 1)
+                    cur_snapped_tick.max(anchor_tick.saturating_add(1))
                 };
                 let new_dur = end_t.saturating_sub(*anchor_tick).max(1);
                 if let Some(ev) = self.project.events.get_mut(*event_idx) {
@@ -2842,7 +3106,7 @@ impl GmsWebStudioApp {
                     let (ex0, ex1) = match self.vp.view_mode {
                         SequencerViewMode::Gmsu => (
                             self.vp.tick_to_x(ev.tick as f32),
-                            self.vp.tick_to_x((ev.tick + ev.duration_ticks) as f32),
+                            self.vp.tick_to_x(ev.tick.saturating_add(ev.duration_ticks) as f32),
                         ),
                         SequencerViewMode::Gmsf => {
                             let c = (ev.tick as f64 / st as f64).round() as f32;
@@ -2861,9 +3125,9 @@ impl GmsWebStudioApp {
             DragOperation::RangeSelect { anchor_tick } => {
                 let t = cur_snapped_tick;
                 let (a, b) = if t >= *anchor_tick {
-                    (*anchor_tick, t.max(*anchor_tick + st))
+                    (*anchor_tick, t.max(anchor_tick.saturating_add(st)))
                 } else {
-                    (t, *anchor_tick + st)
+                    (t, anchor_tick.saturating_add(st))
                 };
                 self.range_start_tick = a;
                 self.range_end_tick = b;
@@ -2882,7 +3146,8 @@ impl GmsWebStudioApp {
             | DragOperation::EraseNotes { erased_any: true } => {
                 if let Some(snap) = self.pending_drag_undo.take() {
                     self.undo_stack.push(snap);
-                    if self.undo_stack.len() > MAX_UNDO_DEPTH {
+                    let cap = self.max_undo_depth();
+                    while self.undo_stack.len() > cap {
                         self.undo_stack.remove(0);
                     }
                     self.redo_stack.clear();
@@ -3049,6 +3314,14 @@ impl GmsWebStudioApp {
                             ThemeMode::Light => ThemeMode::Dark,
                         };
                         self.vp.theme = next;
+                        self.settings.ui.theme = match next {
+                            ThemeMode::Dark => "dark",
+                            ThemeMode::Light => "light",
+                        }
+                        .to_string();
+                        if let Err(e) = save_settings(&self.settings) {
+                            self.status_text = e;
+                        }
                         apply_theme(ctx, next);
                         self.last_theme_applied = Some(next);
                         ui.close_menu();
@@ -3340,6 +3613,14 @@ impl GmsWebStudioApp {
                         ThemeMode::Light => ThemeMode::Dark,
                     };
                     self.vp.theme = next;
+                    self.settings.ui.theme = match next {
+                        ThemeMode::Dark => "dark",
+                        ThemeMode::Light => "light",
+                    }
+                    .to_string();
+                    if let Err(e) = save_settings(&self.settings) {
+                        self.status_text = e;
+                    }
                     apply_theme(ctx, next);
                     self.last_theme_applied = Some(next);
                 }
@@ -3355,6 +3636,21 @@ impl GmsWebStudioApp {
 
     fn show_status_bar(&mut self, ctx: &egui::Context) {
         let is_compact = Self::is_compact_layout(ctx);
+        let (sample_badge, sample_has_error) = {
+            let eng = self.audio.borrow();
+            (
+                eng.status.badge_text(),
+                matches!(eng.status, SampleBankStatus::Error(_)),
+            )
+        };
+        let short_adapter: String = if self.adapter_name.chars().count() > 26 {
+            let mut s: String = self.adapter_name.chars().take(25).collect();
+            s.push('…');
+            s
+        } else {
+            self.adapter_name.clone()
+        };
+
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             if is_compact {
                 ui.horizontal_wrapped(|ui| {
@@ -3372,8 +3668,10 @@ impl GmsWebStudioApp {
                         format!("{cols}/{} cols", self.world_limit),
                     );
                     ui.separator();
-                    let sample_badge = self.audio.borrow().status.badge_text();
-                    ui.colored_label(ui.visuals().hyperlink_color, sample_badge);
+                    ui.colored_label(ui.visuals().hyperlink_color, &sample_badge);
+                    if sample_has_error && ui.small_button("Retry Audio").clicked() {
+                        spawn_load_default_sample_bank(self.audio.clone(), Some(ctx.clone()));
+                    }
                     ui.separator();
                     show_disclaimer_strip_inline(ui, &mut self.legal, true);
                 });
@@ -3385,7 +3683,7 @@ impl GmsWebStudioApp {
                     if self.busy_api {
                         ui.spinner();
                     }
-                    ui.label(&self.status_text);
+                    ui.add(egui::Label::new(&self.status_text).truncate());
                     ui.separator();
 
                     let cols = self.total_project_cols();
@@ -3403,17 +3701,17 @@ impl GmsWebStudioApp {
                     );
                     ui.separator();
 
-                    let sample_badge = self.audio.borrow().status.badge_text();
                     let accent = ui.visuals().hyperlink_color;
-                    ui.colored_label(accent, sample_badge);
+                    ui.colored_label(accent, &sample_badge);
+                    if sample_has_error && ui.small_button("Retry Audio").clicked() {
+                        spawn_load_default_sample_bank(self.audio.clone(), Some(ctx.clone()));
+                    }
                     ui.separator();
 
                     let fps_clamped = self.telemetry_fps.clamp(0.0, 999.0).round() as u32;
-                    let hud_lbl = egui::RichText::new(format!(
-                        "GPU: {} ({fps_clamped:>3} FPS)",
-                        self.adapter_name
-                    ))
-                    .monospace();
+                    let hud_lbl =
+                        egui::RichText::new(format!("GPU: {short_adapter} ({fps_clamped:>3} FPS)"))
+                            .monospace();
                     if ui.small_button(hud_lbl).clicked() {
                         self.vp.show_gpu_hud = !self.vp.show_gpu_hud;
                         self.render_cache = None;
@@ -3434,57 +3732,66 @@ impl GmsWebStudioApp {
                 return;
             }
 
-            ui.horizontal(|ui| {
-                if self.busy_api {
-                    ui.spinner();
+            let compact_disclaimer = ui.available_width() < 1360.0;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                show_disclaimer_strip_inline(ui, &mut self.legal, compact_disclaimer);
+                ui.separator();
+
+                if ui
+                    .small_button("Server")
+                    .on_hover_text("Configure server connection settings")
+                    .clicked()
+                {
+                    self.dialogs.api_config.base_url_input = self.api.base_url.clone();
+                    self.dialogs.api_config.open = true;
                 }
-                ui.label(&self.status_text);
+                ui.separator();
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    show_disclaimer_strip(ui, &mut self.legal);
-                    ui.separator();
+                let fps_clamped = self.telemetry_fps.clamp(0.0, 999.0).round() as u32;
+                let hud_lbl =
+                    egui::RichText::new(format!("GPU: {short_adapter} ({fps_clamped:>3} FPS)"))
+                        .monospace();
+                if ui.small_button(hud_lbl).clicked() {
+                    self.vp.show_gpu_hud = !self.vp.show_gpu_hud;
+                    self.render_cache = None;
+                }
+                ui.separator();
 
-                    if ui
-                        .small_button("Server")
-                        .on_hover_text("Configure server connection settings")
-                        .clicked()
-                    {
-                        self.dialogs.api_config.base_url_input = self.api.base_url.clone();
-                        self.dialogs.api_config.open = true;
-                    }
-                    ui.separator();
+                if sample_has_error && ui.small_button("Retry Audio").clicked() {
+                    spawn_load_default_sample_bank(self.audio.clone(), Some(ctx.clone()));
+                }
+                let accent = ui.visuals().hyperlink_color;
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&sample_badge).color(accent)).truncate(),
+                );
+                ui.separator();
 
-                    let fps_clamped = self.telemetry_fps.clamp(0.0, 999.0).round() as u32;
-                    let hud_lbl = egui::RichText::new(format!(
-                        "GPU: {} ({fps_clamped:>3} FPS)",
-                        self.adapter_name
-                    ))
-                    .monospace();
-                    if ui.small_button(hud_lbl).clicked() {
-                        self.vp.show_gpu_hud = !self.vp.show_gpu_hud;
-                        self.render_cache = None;
-                    }
-                    ui.separator();
+                let cols = self.total_project_cols();
+                let fits = cols <= self.world_limit;
+                let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
+                let ok_col = p.ok_fg;
+                let err_col = ui.visuals().error_fg_color;
+                ui.colored_label(
+                    if fits { ok_col } else { err_col },
+                    if fits {
+                        format!("Fits World ({cols}/{})", self.world_limit)
+                    } else {
+                        format!("Over Limit ({cols}/{})", self.world_limit)
+                    },
+                );
+                ui.separator();
 
-                    let sample_badge = self.audio.borrow().status.badge_text();
-                    let accent = ui.visuals().hyperlink_color;
-                    ui.colored_label(accent, sample_badge);
-                    ui.separator();
-
-                    let cols = self.total_project_cols();
-                    let fits = cols <= self.world_limit;
-                    let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
-                    let ok_col = p.ok_fg;
-                    let err_col = ui.visuals().error_fg_color;
-                    ui.colored_label(
-                        if fits { ok_col } else { err_col },
-                        if fits {
-                            format!("Fits World ({cols}/{})", self.world_limit)
-                        } else {
-                            format!("Over Limit ({cols}/{})", self.world_limit)
-                        },
-                    );
-                });
+                let left_w = ui.available_width().max(40.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if self.busy_api {
+                            ui.spinner();
+                        }
+                        ui.add(egui::Label::new(&self.status_text).truncate());
+                    },
+                );
             });
         });
     }
@@ -3530,8 +3837,8 @@ impl GmsWebStudioApp {
                 return;
             }
             let screen = ctx.screen_rect();
-            let max_w = (screen.width() - 16.0).max(260.0);
-            let max_h = (screen.height() - 28.0).max(220.0);
+            let max_w = (screen.width() - 16.0).max(1.0);
+            let max_h = (screen.height() - 16.0).max(1.0);
             let win_w = max_w.min(460.0);
             let win_h = max_h.min(620.0);
             let mut open = self.mobile_inspector_open;
@@ -3542,13 +3849,13 @@ impl GmsWebStudioApp {
                 .resizable(true)
                 .constrain(true)
                 .default_size([win_w, win_h])
-                .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+                .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
                 .max_size([max_w, max_h])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_max_width((max_w - 16.0).max(240.0));
-                    ui.set_max_height((max_h - 40.0).max(160.0));
-                    let body_h = (ui.available_height() - 36.0).max(120.0);
+                    ui.set_max_width((max_w - 16.0).max(1.0));
+                    ui.set_max_height((max_h - 40.0).max(1.0));
+                    let body_h = (ui.available_height() - 36.0).max(32.0);
                     ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
                         self.show_notebook_tabs_content(ui);
                     });
@@ -3642,8 +3949,8 @@ impl GmsWebStudioApp {
                     ui.add(egui::DragValue::new(&mut self.ev_dur).range(1..=999_999));
                     ui.end_row();
 
-                    ui.label("Inst ID (1..35):");
-                    ui.add(egui::DragValue::new(&mut self.ev_nid).range(1..=35));
+                    ui.label("Inst ID (1..34):");
+                    ui.add(egui::DragValue::new(&mut self.ev_nid).range(1..=34));
                     if narrow_inspector {
                         ui.end_row();
                     }
@@ -3656,8 +3963,8 @@ impl GmsWebStudioApp {
                     if narrow_inspector {
                         ui.end_row();
                     }
-                    ui.label("MIDI (0..127):");
-                    ui.add(egui::DragValue::new(&mut self.ev_midi).range(0..=127));
+                    ui.label("MIDI (derived):");
+                    ui.add_enabled(false, egui::DragValue::new(&mut self.ev_midi).range(0..=127));
                     ui.end_row();
                 });
 
@@ -3668,9 +3975,10 @@ impl GmsWebStudioApp {
                 {
                     if let Some(idx) = self.selected_idx {
                         self.push_undo();
-                        let nid = self.ev_nid;
+                        let nid = self.ev_nid.clamp(1, 34);
                         let row = self.ev_row.min(13);
                         let raw_midi = self.project.compute_raw_midi_for_cell(nid, row as usize);
+                        self.ev_midi = raw_midi;
                         if let Some(ev) = self.project.events.get_mut(idx) {
                             ev.tick = self.ev_tick;
                             ev.duration_ticks = self.ev_dur.max(1);
@@ -3742,6 +4050,7 @@ impl GmsWebStudioApp {
                         if let Some(ev) = self.project.events.get_mut(idx) {
                             ev.cell_type = 1;
                             ev.note_id = ID_AUDIO_GEAR;
+                            ev.key = "audio_gear".to_string();
                             ev.gear_data = gd;
                             ev.vol_pct = self.gear_vol.clamp(1, 100);
                         }
@@ -3835,6 +4144,10 @@ impl GmsWebStudioApp {
                     self.action_replace_note_id();
                 }
             });
+            ui.checkbox(
+                &mut self.replace_in_range,
+                "Only Swap Notes Inside Selected Range",
+            );
         });
 
         ui.add_space(6.0);
@@ -4652,9 +4965,8 @@ impl GmsWebStudioApp {
 
             // Sequencer WGPU Viewport + Horizontal Scrollbar
             let scrollbar_h = if is_compact { 26.0 } else { 22.0 };
-            let min_vp_h = if is_compact { 120.0 } else { 200.0 };
-            let avail_w = ui.available_width().max(200.0);
-            let avail_h = (ui.available_height() - scrollbar_h - 4.0).max(min_vp_h);
+            let avail_w = ui.available_width().max(1.0);
+            let avail_h = (ui.available_height() - scrollbar_h - 4.0).max(1.0);
 
             let (vp_rect, vp_response) =
                 ui.allocate_exact_size(Vec2::new(avail_w, avail_h), Sense::click_and_drag());
@@ -4739,9 +5051,16 @@ impl eframe::App for GmsWebStudioApp {
             let bytes = serialize_gmsu_bytes(&self.project);
             let fname = self.current_path.clone();
             #[cfg(target_arch = "wasm32")]
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = save_autosave(&fname, &bytes).await;
-            });
+            {
+                let inbox_c = self.inbox.clone();
+                let ctx_c = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(err) = save_autosave(&fname, &bytes).await {
+                        inbox_c.borrow_mut().push(AppAsyncMsg::AutosaveErr(err));
+                        ctx_c.request_repaint();
+                    }
+                });
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let _ = (save_autosave, fname, bytes);
         }
@@ -4777,14 +5096,22 @@ impl eframe::App for GmsWebStudioApp {
             self.midi_import = None;
         }
 
-        let sample_status_text = self.audio.borrow().status.badge_text();
+        let (sample_status_text, sample_has_error) = {
+            let eng = self.audio.borrow();
+            (
+                eng.status.badge_text(),
+                matches!(eng.status, SampleBankStatus::Error(_)),
+            )
+        };
         let actions = show_dialogs(
             ctx,
             &mut self.dialogs,
             &self.project,
+            self.project_epoch,
             &self.current_path,
             self.world_limit,
             &sample_status_text,
+            sample_has_error,
             &self.adapter_name,
             &self.imported_settings_slot,
         );
@@ -4810,6 +5137,8 @@ impl eframe::App for GmsWebStudioApp {
                 }
                 DialogAction::CreateNewSong { cols, bpm, ppqn } => {
                     self.stop_playback();
+                    self.user_initialized_project = true;
+                    self.bump_project_epoch();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     let st = (ppqn as u32 / 4).max(1);
@@ -4823,6 +5152,9 @@ impl eframe::App for GmsWebStudioApp {
                     self.current_path = "untitled.gmsu".to_string();
                     self.selected_idx = None;
                     self.multi_indices.clear();
+                    self.selected_gmsf_cell = None;
+                    self.multi_gmsf_cells.clear();
+                    self.c5_leaderboard.clear();
                     self.range_start_tick = 0;
                     self.range_end_tick = cols.saturating_mul(st).min(st.saturating_mul(16));
                     self.vp.current_page = 0;
@@ -4837,8 +5169,11 @@ impl eframe::App for GmsWebStudioApp {
                 DialogAction::SaveApiBaseUrl(url) => match ApiClient::try_new(url) {
                     Ok(client) => {
                         self.api = client;
-                        save_api_base_url(&self.api.base_url);
-                        self.status_text = "Server connection URL updated.".to_string();
+                        if let Err(e) = save_api_base_url(&self.api.base_url) {
+                            self.status_text = e;
+                        } else {
+                            self.status_text = "Server connection URL updated.".to_string();
+                        }
                     }
                     Err(e) => {
                         self.status_text = format!("Invalid server URL: {e}");
@@ -4846,6 +5181,9 @@ impl eframe::App for GmsWebStudioApp {
                 },
                 DialogAction::TriggerLoadSampleZip => {
                     self.trigger_open_sample_zip_dialog(ctx);
+                }
+                DialogAction::RetryLoadDefaultSamples => {
+                    spawn_load_default_sample_bank(self.audio.clone(), Some(ctx.clone()));
                 }
                 DialogAction::OpenLegalModal => {
                     self.legal.open_tab(LegalTab::Notice);

@@ -36,8 +36,8 @@ fn build_wgpu_options(pref: &str) -> egui_wgpu::WgpuConfiguration {
     let mut create_new = egui_wgpu::WgpuSetupCreateNew::default();
     create_new.instance_descriptor.backends = backends;
     create_new.power_preference = power_preference;
-    // Clamp requested texture dimension to the adapter's actual limit so mobile WebGL2
-    // GPUs with MAX_TEXTURE_SIZE=4096 don't fail device creation.
+    // Clamp requested limits to the adapter's actual limits so WebGL2 adapters
+    // (e.g. max_color_attachments=6 or MAX_TEXTURE_SIZE=4096) don't fail device creation.
     create_new.device_descriptor = std::sync::Arc::new(|adapter| {
         let adapter_limits = adapter.limits();
         let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
@@ -45,13 +45,31 @@ fn build_wgpu_options(pref: &str) -> egui_wgpu::WgpuConfiguration {
         } else {
             wgpu::Limits::default()
         };
+        let mut required_limits = base_limits.using_resolution(adapter_limits.clone());
+        required_limits.max_texture_dimension_2d =
+            adapter_limits.max_texture_dimension_2d.min(8192);
+        required_limits.max_color_attachments = required_limits
+            .max_color_attachments
+            .min(adapter_limits.max_color_attachments);
+        required_limits.max_color_attachment_bytes_per_sample = required_limits
+            .max_color_attachment_bytes_per_sample
+            .min(adapter_limits.max_color_attachment_bytes_per_sample);
+        required_limits.max_bind_groups = required_limits
+            .max_bind_groups
+            .min(adapter_limits.max_bind_groups);
+        required_limits.max_uniform_buffer_binding_size = required_limits
+            .max_uniform_buffer_binding_size
+            .min(adapter_limits.max_uniform_buffer_binding_size);
+        required_limits.max_storage_buffer_binding_size = required_limits
+            .max_storage_buffer_binding_size
+            .min(adapter_limits.max_storage_buffer_binding_size);
+        required_limits.max_buffer_size = required_limits
+            .max_buffer_size
+            .min(adapter_limits.max_buffer_size);
         wgpu::DeviceDescriptor {
             label: Some("gmsu wgpu device"),
             required_features: wgpu::Features::default(),
-            required_limits: wgpu::Limits {
-                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(8192).max(2048),
-                ..base_limits
-            },
+            required_limits,
             memory_hints: wgpu::MemoryHints::default(),
         }
     });
@@ -81,6 +99,7 @@ fn install_browser_shortcut_guards() {
             let is_ctrl_reserved =
                 ctrl && matches!(lower.as_str(), "s" | "o" | "d" | "n" | "w");
             let is_tab = key == "Tab";
+            let is_f1 = key == "F1";
             let is_space_on_canvas = key == " "
                 && doc_for_kd
                     .as_ref()
@@ -91,7 +110,7 @@ fn install_browser_shortcut_guards() {
                     })
                     .unwrap_or(true);
 
-            if is_tab || is_ctrl_reserved || is_space_on_canvas {
+            if is_tab || is_f1 || is_ctrl_reserved || is_space_on_canvas {
                 ev.prevent_default();
             }
         },
@@ -164,7 +183,44 @@ fn main() {
             }
         };
 
-        let settings = storage::load_settings();
+        let show_fatal_gpu_error = |doc: &web_sys::Document, win: &web_sys::Window, msg: &str| {
+            let Some(status_el) = doc.get_element_by_id("gmsu_status") else {
+                return;
+            };
+            status_el.set_class_name("gmsu_fatal");
+            let _ = status_el.set_attribute("style", "pointer-events: auto;");
+            status_el.set_text_content(None);
+
+            if let Ok(msg_div) = doc.create_element("div") {
+                msg_div.set_text_content(Some(msg));
+                let _ = status_el.append_child(&msg_div);
+            } else {
+                status_el.set_text_content(Some(msg));
+            }
+
+            if let Ok(btn) = doc.create_element("button") {
+                btn.set_id("gmsu_reset_gpu_btn");
+                btn.set_text_content(Some("Reset GPU Settings & Reload"));
+                let win_c = win.clone();
+                let on_click = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
+                    move |_ev: web_sys::Event| {
+                        let mut s = storage::load_settings();
+                        s.gpu.preferred_gpu = "auto".to_string();
+                        let _ = storage::save_settings(&s);
+                        let _ = win_c.location().reload();
+                    },
+                );
+                let _ = btn.add_event_listener_with_callback(
+                    "click",
+                    on_click.as_ref().unchecked_ref(),
+                );
+                on_click.forget();
+                let _ = status_el.append_child(&btn);
+            }
+        };
+
+        let mut settings = storage::load_settings();
+        let norm_pref = settings.gpu.preferred_gpu.trim().to_ascii_lowercase();
         let web_options = eframe::WebOptions {
             wgpu_options: build_wgpu_options(&settings.gpu.preferred_gpu),
             ..Default::default()
@@ -172,7 +228,7 @@ fn main() {
         let runner = eframe::WebRunner::new();
         match runner
             .start(
-                canvas,
+                canvas.clone(),
                 web_options,
                 Box::new(|cc| Ok(Box::new(GmsWebStudioApp::new(cc)))),
             )
@@ -183,11 +239,61 @@ fn main() {
             }
             Err(err) => {
                 web_sys::console::error_2(&"eframe::WebRunner::start failed:".into(), &err);
+                if !norm_pref.starts_with("webgl") {
+                    let fallback_pref = if norm_pref.contains("low") {
+                        "webgl:low_power"
+                    } else {
+                        "webgl:high_performance"
+                    };
+                    set_status(
+                        &document,
+                        Some(&format!(
+                            "GPU backend ({}) failed to initialize; retrying with WebGL2 fallback...",
+                            settings.gpu.preferred_gpu
+                        )),
+                    );
+                    settings.gpu.preferred_gpu = fallback_pref.to_string();
+                    let _ = storage::save_settings(&settings);
+                    let fallback_options = eframe::WebOptions {
+                        wgpu_options: build_wgpu_options(fallback_pref),
+                        ..Default::default()
+                    };
+                    let fallback_runner = eframe::WebRunner::new();
+                    match fallback_runner
+                        .start(
+                            canvas,
+                            fallback_options,
+                            Box::new(|cc| {
+                                let mut app = GmsWebStudioApp::new(cc);
+                                app.status_text = "Preferred GPU backend failed; switched to WebGL2 fallback.".to_string();
+                                Ok(Box::new(app))
+                            }),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            set_status(&document, None);
+                            return;
+                        }
+                        Err(fallback_err) => {
+                            web_sys::console::error_2(
+                                &"WebGL2 fallback WebRunner::start failed:".into(),
+                                &fallback_err,
+                            );
+                            let msg = format!(
+                                "Failed to start GMSU Studio renderer (tried {} and WebGL2 fallback):\n{:?}\n\nCheck browser DevTools console for details.",
+                                norm_pref, fallback_err
+                            );
+                            show_fatal_gpu_error(&document, &window, &msg);
+                            return;
+                        }
+                    }
+                }
                 let msg = format!(
                     "Failed to start GMSU Studio renderer (WebGPU/WebGL2):\n{:?}\n\nCheck browser DevTools console for details.",
                     err
                 );
-                set_status(&document, Some(&msg));
+                show_fatal_gpu_error(&document, &window, &msg);
             }
         }
     });

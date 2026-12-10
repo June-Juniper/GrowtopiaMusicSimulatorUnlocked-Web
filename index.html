@@ -58,6 +58,8 @@
             position: fixed;
             inset: 0;
             display: flex;
+            flex-direction: column;
+            gap: 14px;
             align-items: center;
             justify-content: center;
             padding: 24px;
@@ -68,6 +70,23 @@
             text-align: center;
             z-index: 10;
             pointer-events: none;
+        }
+        #gmsu_status.gmsu_fatal {
+            pointer-events: auto;
+        }
+        #gmsu_status button {
+            pointer-events: auto;
+            padding: 8px 14px;
+            background: #1a2634;
+            color: #d8ecff;
+            border: 1px solid #4a78a8;
+            border-radius: 4px;
+            font-family: monospace;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        #gmsu_status button:hover {
+            background: #24364a;
         }
     </style>
 </head>

@@ -537,3 +537,56 @@ fn sample_bank_load_zip_enforces_entry_and_total_byte_caps() {
         Err(AudioError::ZipError(_))
     ));
 }
+
+#[test]
+fn sample_bank_rejects_zero_valid_wav_zip_and_export_rejects_empty() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    // 1. ZIP containing no valid WAVs returns Err (H15)
+    let mut empty_wav_zip = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut empty_wav_zip);
+        let mut zw = zip::ZipWriter::new(cursor);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("readme.txt", opts).unwrap();
+        zw.write_all(b"not a wav").unwrap();
+        zw.start_file("piano_0.wav", opts).unwrap();
+        zw.write_all(b"CORRUPT").unwrap();
+        zw.finish().unwrap();
+    }
+    assert!(matches!(
+        SampleBank::from_zip_bytes(&empty_wav_zip, 44100),
+        Err(AudioError::ZipError(_))
+    ));
+
+    // 2. Empty stereo buffer rejected on WAV / FLAC export
+    assert!(matches!(
+        encode_wav_stereo_f32(&[], 44100),
+        Err(AudioError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        encode_flac_stereo_f32(&[], 44100),
+        Err(AudioError::InvalidInput(_))
+    ));
+
+    // 3. Repeat marker at tick 4B returns RenderLimitExceeded cleanly without OOM
+    let bank = SampleBank::new(44100);
+    let mut repeat_oom_proj = GMSUProject::new(480, 120.0);
+    repeat_oom_proj.events.push(GMSUEvent::new(
+        4_000_000_000,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    assert!(matches!(
+        try_render_gmsu_events(&repeat_oom_proj, &bank, 0, None, Some(120)),
+        Err(AudioError::RenderLimitExceeded(_))
+    ));
+}

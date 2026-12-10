@@ -88,11 +88,28 @@ pub struct ApiConfigDialogState {
     pub info_msg: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct HealthCheckCache {
+    pub epoch: u64,
+    pub path: String,
+    pub world_limit: u32,
+    pub plain_count: usize,
+    pub gear_count: usize,
+    pub rep_count: usize,
+    pub sub100: usize,
+    pub mins: u64,
+    pub secs: u64,
+    pub est_cols: u32,
+    pub fits_world: bool,
+    pub report: String,
+}
+
 #[derive(Default)]
 pub struct StudioDialogs {
     pub prefs: PreferencesDialogState,
     pub new_song: NewSongDialogState,
     pub health_check_open: bool,
+    pub health_cache: Option<HealthCheckCache>,
     pub shortcuts_open: bool,
     pub api_config: ApiConfigDialogState,
     pub about_open: bool,
@@ -106,13 +123,14 @@ pub enum DialogAction {
     CreateNewSong { cols: u32, bpm: u16, ppqn: u16 },
     SaveApiBaseUrl(String),
     TriggerLoadSampleZip,
+    RetryLoadDefaultSamples,
     OpenLegalModal,
 }
 
 fn clamp_window_size(ctx: &egui::Context, ideal_w: f32, ideal_h: f32) -> (f32, f32, f32, f32) {
     let screen = ctx.screen_rect();
-    let max_w = (screen.width() - 16.0).max(260.0);
-    let max_h = (screen.height() - 24.0).max(200.0);
+    let max_w = (screen.width() - 16.0).max(1.0);
+    let max_h = (screen.height() - 16.0).max(1.0);
     (ideal_w.min(max_w), ideal_h.min(max_h), max_w, max_h)
 }
 
@@ -134,9 +152,11 @@ pub fn show_dialogs(
     ctx: &egui::Context,
     dialogs: &mut StudioDialogs,
     project: &GMSUProject,
+    project_epoch: u64,
     current_path: &str,
     world_limit: u32,
     sample_status_text: &str,
+    sample_has_error: bool,
     active_adapter: &str,
     imported_settings_slot: &std::rc::Rc<std::cell::RefCell<Option<Result<AppSettings, String>>>>,
 ) -> Vec<DialogAction> {
@@ -159,12 +179,21 @@ pub fn show_dialogs(
         ctx,
         &mut dialogs.prefs,
         sample_status_text,
+        sample_has_error,
         active_adapter,
         imported_settings_slot,
         &mut actions,
     );
     show_new_song_dialog(ctx, &mut dialogs.new_song, &mut actions);
-    show_health_check_dialog(ctx, &mut dialogs.health_check_open, project, current_path, world_limit);
+    show_health_check_dialog(
+        ctx,
+        &mut dialogs.health_check_open,
+        &mut dialogs.health_cache,
+        project,
+        project_epoch,
+        current_path,
+        world_limit,
+    );
     show_shortcuts_dialog(ctx, &mut dialogs.shortcuts_open);
     show_api_config_dialog(ctx, &mut dialogs.api_config, &mut actions);
     show_about_dialog(ctx, &mut dialogs.about_open, &mut actions);
@@ -176,6 +205,7 @@ fn show_preferences_dialog(
     ctx: &egui::Context,
     st: &mut PreferencesDialogState,
     sample_status_text: &str,
+    sample_has_error: bool,
     active_adapter: &str,
     imported_settings_slot: &std::rc::Rc<std::cell::RefCell<Option<Result<AppSettings, String>>>>,
     actions: &mut Vec<DialogAction>,
@@ -202,11 +232,11 @@ fn show_preferences_dialog(
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            let inner_max_w = (max_w - 16.0).max(240.0);
+            let inner_max_w = (max_w - 16.0).max(1.0);
             ui.set_max_width(inner_max_w);
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut st.active_tab, PrefsTab::Ui, "1. UI & Theme");
@@ -222,17 +252,21 @@ fn show_preferences_dialog(
             });
             ui.separator();
 
-            let body_h = (ui.available_height() - 56.0).clamp(110.0, (win_h - 90.0).max(110.0));
+            let body_h = (ui.available_height() - 56.0).max(32.0);
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
-                    ui.set_max_width((inner_max_w - 12.0).max(220.0));
+                    ui.set_max_width((inner_max_w - 12.0).max(1.0));
                     match st.active_tab {
                         PrefsTab::Ui => show_prefs_ui(ui, &mut st.draft),
                         PrefsTab::Gpu => show_prefs_gpu(ui, &mut st.draft, active_adapter, actions),
-                        PrefsTab::Audio => {
-                            show_prefs_audio(ui, &mut st.draft, sample_status_text, actions)
-                        }
+                        PrefsTab::Audio => show_prefs_audio(
+                            ui,
+                            &mut st.draft,
+                            sample_status_text,
+                            sample_has_error,
+                            actions,
+                        ),
                         PrefsTab::ProjectDefaults => show_prefs_project_defaults(ui, st),
                         PrefsTab::Quantizer => show_prefs_quantizer(ui, &mut st.draft),
                         PrefsTab::Compact5 => show_prefs_compact5(ui, &mut st.draft),
@@ -526,6 +560,7 @@ fn show_prefs_audio(
     ui: &mut Ui,
     s: &mut AppSettings,
     sample_status_text: &str,
+    sample_has_error: bool,
     actions: &mut Vec<DialogAction>,
 ) {
     ui.horizontal(|ui| {
@@ -540,9 +575,14 @@ fn show_prefs_audio(
     });
     ui.add_space(6.0);
     ui.label(format!("Current Sample Bank: {sample_status_text}"));
-    if ui.button("Load Custom notes.zip...").clicked() {
-        actions.push(DialogAction::TriggerLoadSampleZip);
-    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Load Custom notes.zip...").clicked() {
+            actions.push(DialogAction::TriggerLoadSampleZip);
+        }
+        if sample_has_error && ui.button("Retry Default notes.zip").clicked() {
+            actions.push(DialogAction::RetryLoadDefaultSamples);
+        }
+    });
 }
 
 fn show_prefs_project_defaults(ui: &mut Ui, st: &mut PreferencesDialogState) {
@@ -722,12 +762,12 @@ fn show_new_song_dialog(
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 180.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
-            let body_h = (ui.available_height() - 44.0).clamp(100.0, (win_h - 60.0).max(100.0));
+            ui.set_max_width((max_w - 16.0).max(1.0));
+            let body_h = (ui.available_height() - 44.0).max(32.0);
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
@@ -791,7 +831,9 @@ fn show_new_song_dialog(
 fn show_health_check_dialog(
     ctx: &egui::Context,
     open_flag: &mut bool,
+    cache_slot: &mut Option<HealthCheckCache>,
     proj: &GMSUProject,
+    project_epoch: u64,
     current_path: &str,
     world_limit: u32,
 ) {
@@ -799,80 +841,108 @@ fn show_health_check_dialog(
         return;
     }
 
-    let plain_count = proj.events.iter().filter(|e| e.cell_type == 0).count();
-    let gear_count = proj.events.iter().filter(|e| e.cell_type == 1).count();
-    let rep_count = proj
-        .events
-        .iter()
-        .filter(|e| e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END)
-        .count();
-    let sub100 = proj.events.iter().filter(|e| e.vol_pct < 100).count();
+    let cache_valid = cache_slot.as_ref().is_some_and(|c| {
+        c.epoch == project_epoch && c.world_limit == world_limit && c.path == current_path
+    });
+    if !cache_valid {
+        let plain_count = proj.events.iter().filter(|e| e.cell_type == 0).count();
+        let gear_count = proj.events.iter().filter(|e| e.cell_type == 1).count();
+        let rep_count = proj
+            .events
+            .iter()
+            .filter(|e| e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END)
+            .count();
+        let sub100 = proj.events.iter().filter(|e| e.vol_pct < 100).count();
 
-    let mut inst_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut nid_counts: BTreeMap<u8, usize> = BTreeMap::new();
-    for e in &proj.events {
-        *inst_counts.entry(e.key.as_str()).or_insert(0) += 1;
-        *nid_counts.entry(e.note_id).or_insert(0) += 1;
-    }
+        let mut inst_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut nid_counts: BTreeMap<u8, usize> = BTreeMap::new();
+        for e in &proj.events {
+            *inst_counts.entry(e.key.as_str()).or_insert(0) += 1;
+            *nid_counts.entry(e.note_id).or_insert(0) += 1;
+        }
 
-    let dur_sec = proj.duration_seconds();
-    let mins = (dur_sec as u64) / 60;
-    let secs = (dur_sec as u64) % 60;
-    let st_ticks = resolve_project_step_ticks(proj, None).max(1);
-    let max_ev_t = proj
-        .events
-        .iter()
-        .map(|e| e.tick.saturating_add(e.duration_ticks.max(1)))
-        .max()
-        .unwrap_or(0);
-    let total_t = if proj.events.is_empty() {
-        proj.duration_ticks
-    } else {
-        proj.duration_ticks.max(max_ev_t)
-    };
-    let est_cols = total_t.div_ceil(st_ticks).max(1);
-    let fits_world = est_cols <= world_limit;
+        let dur_sec = proj.duration_seconds();
+        let mins = (dur_sec as u64) / 60;
+        let secs = (dur_sec as u64) % 60;
+        let st_ticks = resolve_project_step_ticks(proj, None).max(1);
+        let max_ev_t = proj
+            .events
+            .iter()
+            .map(|e| e.tick.saturating_add(e.duration_ticks.max(1)))
+            .max()
+            .unwrap_or(0);
+        let total_t = if proj.events.is_empty() {
+            proj.duration_ticks
+        } else {
+            proj.duration_ticks.max(max_ev_t)
+        };
+        let est_cols = total_t.div_ceil(st_ticks).max(1);
+        let fits_world = est_cols <= world_limit;
 
-    let mut lines = vec![
-        format!("Song: {current_path}"),
-        format!(
-            "Tempo & Timing: {} BPM ({} PPQN) | Length: ~{}m {:02}s ({} ticks)",
-            proj.bpm, proj.ppqn, mins, secs, proj.duration_ticks
-        ),
-        format!(
-            "Sheet Size: ~{} cols ({} ticks/col) | World Limit: {} cols",
-            est_cols, st_ticks, world_limit
-        ),
-        String::new(),
-        "=== INSTRUMENT BREAKDOWN & BASE MIDI ===".to_string(),
-        format!("{:<14} {:<8} {:<10} {}", "Instrument", "Notes", "Share", "Base MIDI"),
-    ];
-    let tot = proj.events.len().max(1) as f64;
-    let mut sorted_inst: Vec<(&&str, &usize)> = inst_counts.iter().collect();
-    sorted_inst.sort_by(|a, b| b.1.cmp(a.1));
-    for (k, cnt) in sorted_inst {
-        let pct = (*cnt as f64 / tot) * 100.0;
-        let bm = proj
-            .base_midi_by_key
-            .get(*k)
-            .copied()
-            .unwrap_or_else(|| default_base_midi_for_key(k));
-        lines.push(format!("{:<14} {:<8} {:6.2}%    {}", k, cnt, pct, bm));
-    }
-    lines.push(String::new());
-    lines.push("=== GROWTOPIA NOTE BLOCK USAGE ===".to_string());
-    for (nid, cnt) in &nid_counts {
-        let info = GT_REGISTRY.notes.get(*nid as usize);
-        let name = info.map(|i| i.name).unwrap_or("Unknown");
-        let letter = info.and_then(|i| i.letter).unwrap_or('-');
-        lines.push(format!("[{:02}] {:<24} ({}) : {}", nid, name, letter, cnt));
-    }
-    if !proj.metadata.trim().is_empty() {
+        let mut lines = vec![
+            format!("Song: {current_path}"),
+            format!(
+                "Tempo & Timing: {} BPM ({} PPQN) | Length: ~{}m {:02}s ({} ticks)",
+                proj.bpm, proj.ppqn, mins, secs, proj.duration_ticks
+            ),
+            format!(
+                "Sheet Size: ~{} cols ({} ticks/col) | World Limit: {} cols",
+                est_cols, st_ticks, world_limit
+            ),
+            String::new(),
+            "=== INSTRUMENT BREAKDOWN & BASE MIDI ===".to_string(),
+            format!("{:<14} {:<8} {:<10} {}", "Instrument", "Notes", "Share", "Base MIDI"),
+        ];
+        let tot = proj.events.len().max(1) as f64;
+        let mut sorted_inst: Vec<(&&str, &usize)> = inst_counts.iter().collect();
+        sorted_inst.sort_by(|a, b| b.1.cmp(a.1));
+        for (k, cnt) in sorted_inst {
+            let pct = (*cnt as f64 / tot) * 100.0;
+            let bm = proj
+                .base_midi_by_key
+                .get(*k)
+                .copied()
+                .unwrap_or_else(|| default_base_midi_for_key(k));
+            lines.push(format!("{:<14} {:<8} {:6.2}%    {}", k, cnt, pct, bm));
+        }
         lines.push(String::new());
-        lines.push("=== SONG METADATA ===".to_string());
-        lines.push(proj.metadata.trim().to_string());
+        lines.push("=== GROWTOPIA NOTE BLOCK USAGE ===".to_string());
+        for (nid, cnt) in &nid_counts {
+            let info = GT_REGISTRY.notes.get(*nid as usize);
+            let name = info.map(|i| i.name).unwrap_or("Unknown");
+            let letter = info.and_then(|i| i.letter).unwrap_or('-');
+            lines.push(format!("[{:02}] {:<24} ({}) : {}", nid, name, letter, cnt));
+        }
+        if !proj.metadata.trim().is_empty() {
+            lines.push(String::new());
+            lines.push("=== SONG METADATA ===".to_string());
+            lines.push(proj.metadata.trim().to_string());
+        }
+        *cache_slot = Some(HealthCheckCache {
+            epoch: project_epoch,
+            path: current_path.to_string(),
+            world_limit,
+            plain_count,
+            gear_count,
+            rep_count,
+            sub100,
+            mins,
+            secs,
+            est_cols,
+            fits_world,
+            report: lines.join("\n"),
+        });
     }
-    let report = lines.join("\n");
+    let cached = cache_slot.as_ref().unwrap();
+    let plain_count = cached.plain_count;
+    let gear_count = cached.gear_count;
+    let rep_count = cached.rep_count;
+    let sub100 = cached.sub100;
+    let mins = cached.mins;
+    let secs = cached.secs;
+    let est_cols = cached.est_cols;
+    let fits_world = cached.fits_world;
+    let report = cached.report.clone();
 
     let mut open = *open_flag;
     let mut should_close = false;
@@ -889,11 +959,11 @@ fn show_health_check_dialog(
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
+            ui.set_max_width((max_w - 16.0).max(1.0));
             let p = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
             ui.add(
                 egui::Label::new(
@@ -940,7 +1010,7 @@ fn show_health_check_dialog(
             });
             ui.separator();
 
-            let body_h = (ui.available_height() - 44.0).clamp(110.0, (win_h - 140.0).max(110.0));
+            let body_h = (ui.available_height() - 44.0).max(32.0);
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
@@ -999,12 +1069,12 @@ fn show_shortcuts_dialog(ctx: &egui::Context, open_flag: &mut bool) {
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 200.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
-            let body_h = (ui.available_height() - 40.0).clamp(110.0, (win_h - 60.0).max(110.0));
+            ui.set_max_width((max_w - 16.0).max(1.0));
+            let body_h = (ui.available_height() - 40.0).max(32.0);
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
@@ -1096,12 +1166,12 @@ fn show_api_config_dialog(
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 180.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
-            let body_h = (ui.available_height() - 44.0).clamp(100.0, (win_h - 60.0).max(100.0));
+            ui.set_max_width((max_w - 16.0).max(1.0));
+            let body_h = (ui.available_height() - 44.0).max(32.0);
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
@@ -1207,12 +1277,12 @@ fn show_about_dialog(
         .resizable(true)
         .constrain(true)
         .default_size([win_w, win_h])
-        .min_size([260.0_f32.min(max_w), 160.0_f32.min(max_h)])
+        .min_size([260.0_f32.min(max_w), 140.0_f32.min(max_h)])
         .max_size([max_w, max_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width((max_w - 16.0).max(240.0));
-            let body_h = (ui.available_height() - 40.0).clamp(90.0, (win_h - 56.0).max(90.0));
+            ui.set_max_width((max_w - 16.0).max(1.0));
+            let body_h = (ui.available_height() - 40.0).max(32.0);
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(ui, |ui| {
