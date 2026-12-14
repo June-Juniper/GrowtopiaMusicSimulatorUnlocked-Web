@@ -4935,7 +4935,7 @@ impl GmsWebStudioApp {
                 } else {
                     format!("Note ({}% | {})", self.draw_vol_pct, short_dur)
                 };
-                ui.menu_button(note_btn_lbl, |ui| {
+                dropdown_menu_button(ui, &note_btn_lbl, |ui| {
                     ui.label(RichText::new("Note Volume").strong());
                     ui.horizontal(|ui| {
                         ui.label("Vol%:");
@@ -5022,7 +5022,7 @@ impl GmsWebStudioApp {
 
                 // 2. Edit & Chords Dropdown
                 let edit_btn_lbl = if is_narrow { "Edit" } else { "Edit & Chords" };
-                ui.menu_button(edit_btn_lbl, |ui| {
+                dropdown_menu_button(ui, edit_btn_lbl, |ui| {
                     ui.label(RichText::new("Clipboard & Selection").strong());
                     ui.horizontal(|ui| {
                         if ui.button("Cut").clicked() {
@@ -5100,7 +5100,7 @@ impl GmsWebStudioApp {
                 } else {
                     format!("Song & View ({})", total_cols)
                 };
-                ui.menu_button(song_btn_lbl, |ui| {
+                dropdown_menu_button(ui, &song_btn_lbl, |ui| {
                     ui.label(RichText::new("Song Length").strong());
                     ui.horizontal(|ui| {
                         ui.label("Cols:");
@@ -5990,6 +5990,54 @@ fn compress_grid_empty_repeats(grid: Vec<Vec<Cell>>) -> (Vec<Vec<Cell>>, usize) 
         .map(|r| (0..new_width).map(|c| out_cols[c][r]).collect())
         .collect();
     (new_grid, new_width)
+}
+
+/// Renders an `egui` menu button with a painted downward triangle indicator on the right,
+/// matching `egui::ComboBox` and the active theme visuals (Dark CRT / Light Win98).
+fn dropdown_menu_button<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let icon_w = 7.0_f32;
+    let icon_h = 4.5_f32;
+    let icon_gap = 5.0_f32;
+
+    let space_w = ui
+        .fonts(|f| f.glyph_width(&egui::TextStyle::Button.resolve(ui.style()), ' '))
+        .max(3.0);
+    let n_spaces = (((icon_gap + icon_w) / space_w).ceil() as usize).clamp(2, 6);
+
+    let mut padded = String::with_capacity(label.len() + n_spaces);
+    padded.push_str(label);
+    for _ in 0..n_spaces {
+        padded.push(' ');
+    }
+
+    let inner = ui.menu_button(padded, add_contents);
+    let is_open = inner.inner.is_some();
+    let visuals = if is_open {
+        &ui.visuals().widgets.open
+    } else {
+        ui.style().interact(&inner.response)
+    };
+
+    let rect = inner.response.rect;
+    let pad_x = ui.spacing().button_padding.x;
+    let icon_center = Pos2::new(rect.right() - pad_x - icon_w * 0.5, rect.center().y + 0.5);
+    let icon_rect = Rect::from_center_size(icon_center, Vec2::new(icon_w, icon_h));
+
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            icon_rect.left_top(),
+            icon_rect.right_top(),
+            icon_rect.center_bottom(),
+        ],
+        visuals.fg_stroke.color,
+        egui::Stroke::NONE,
+    ));
+
+    inner
 }
 
 #[cfg(test)]
