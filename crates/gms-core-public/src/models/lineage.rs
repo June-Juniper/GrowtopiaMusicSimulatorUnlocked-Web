@@ -8,8 +8,30 @@ use serde::{Deserialize, Serialize};
 use crate::models::cells::{get_cell_id, is_musical_note, is_musical_note_id, AudioGearCell, Cell};
 use crate::models::gmsu::GMSUEvent;
 use crate::registry::{
-    note_id_to_instrument_key, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS, STAFF_ROWS,
+    default_base_midi_for_key, note_id_to_instrument_key, DRUM_MIDI_NOTES, DRUM_ROWS_FIXED,
+    GT_REGISTRY, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS, NATURAL_PITCHES, STAFF_ROWS,
 };
+
+fn compute_default_raw_midi(note_id: u8, row_y: usize) -> u8 {
+    let r = row_y.min(STAFF_ROWS - 1);
+    let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
+    if ikey == "drum" || note_id == 7 {
+        let d_idx = DRUM_ROWS_FIXED
+            .iter()
+            .position(|&dr| dr == r)
+            .unwrap_or(r % DRUM_MIDI_NOTES.len());
+        return DRUM_MIDI_NOTES[d_idx];
+    }
+    let pitches = GT_REGISTRY
+        .notes
+        .get(note_id as usize)
+        .and_then(|n| n.pitches)
+        .unwrap_or(NATURAL_PITCHES);
+    let semi = pitches.get(r).copied().unwrap_or(0) as i32;
+    let lookup_key = if ikey == "other" { "piano" } else { ikey };
+    let base_m = default_base_midi_for_key(lookup_key);
+    base_m.saturating_add(semi).clamp(0, 127) as u8
+}
 
 fn extract_gear_slot_pairs(cells: &[Cell], num_rows: usize) -> BTreeSet<(u8, u8)> {
     let mut pairs = BTreeSet::new();
@@ -191,14 +213,19 @@ impl LineageColumn {
                     let any_covered_slot = (0..MAX_GEAR_SLOTS).any(|s| {
                         let nid = gear.gear_data[s * 2];
                         let s_row = gear.gear_data[s * 2 + 1];
-                        is_musical_note_id(nid) && covered_plain.contains(&(nid, s_row))
+                        is_musical_note_id(nid) && covered_plain.contains(&(s_row, nid))
                     });
                     if !covered_gears.contains(&(r as u8)) && !any_covered_slot {
-                        let first_nid = (0..MAX_GEAR_SLOTS)
-                            .map(|s| gear.gear_data[s * 2])
-                            .find(|&nid| is_musical_note_id(nid))
-                            .unwrap_or(1);
+                        let (first_nid, first_row) = (0..MAX_GEAR_SLOTS)
+                            .filter_map(|s| {
+                                let nid = gear.gear_data[s * 2];
+                                let s_row = gear.gear_data[s * 2 + 1] as usize;
+                                is_musical_note_id(nid).then_some((nid, s_row))
+                            })
+                            .next()
+                            .unwrap_or((1, r));
                         let ikey = note_id_to_instrument_key(first_nid).unwrap_or("piano");
+                        let raw_midi = compute_default_raw_midi(first_nid, first_row);
                         let raw_vel = ((gear.volume as f64 * 127.0) / 100.0)
                             .round_ties_even()
                             .clamp(1.0, 127.0) as i32;
@@ -211,7 +238,7 @@ impl LineageColumn {
                                 gear.gear_id as i32,
                                 r as i32,
                                 gear.volume as i32,
-                                60,
+                                raw_midi as i32,
                                 raw_vel,
                                 Some(ikey),
                                 Some(&gear.gear_data),
@@ -225,6 +252,7 @@ impl LineageColumn {
                         && !gear_slot_pairs.contains(&(cid, r_u8))
                     {
                         let ikey = note_id_to_instrument_key(cid).unwrap_or("piano");
+                        let raw_midi = compute_default_raw_midi(cid, r);
                         filtered.push((
                             0,
                             GMSUEvent::new(
@@ -234,7 +262,7 @@ impl LineageColumn {
                                 cid as i32,
                                 r as i32,
                                 100,
-                                60,
+                                raw_midi as i32,
                                 127,
                                 Some(ikey),
                                 None,
@@ -263,7 +291,8 @@ pub fn merge_window_sub_events(
         return None;
     }
     let span = window.len().max(1);
-    let step_i = step_ticks as i64;
+    let eff_step_ticks = step_ticks.max(1);
+    let step_i = eff_step_ticks as i64;
     let limit = num_rows.min(merged_cells.len());
     let mut valid_rows: BTreeMap<usize, Cell> = BTreeMap::new();
     for (r, &cell) in merged_cells.iter().take(limit).enumerate() {
@@ -315,7 +344,7 @@ pub fn merge_window_sub_events(
         &mut merged_subs,
         merged_cells,
         if num_rows == 0 { STAFF_ROWS } else { num_rows },
-        step_ticks,
+        eff_step_ticks,
     );
     Some(merged_subs)
 }

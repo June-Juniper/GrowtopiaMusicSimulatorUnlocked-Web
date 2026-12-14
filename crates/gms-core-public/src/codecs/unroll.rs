@@ -8,7 +8,7 @@ use crate::error::CodecError;
 use crate::models::cells::{get_cell_id, is_musical_note_id, Cell};
 use crate::models::gmsu::{GMSUEvent, GMSUProject};
 use crate::registry::{
-    default_base_midi_map, note_id_to_instrument_key, DEFAULT_BASE_MIDI, DRUM_MIDI_NOTES,
+    default_base_midi_for_key, default_base_midi_map, note_id_to_instrument_key, DRUM_MIDI_NOTES,
     DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_REGISTRY, ID_REPEAT_END, ID_REPEAT_START,
     NATURAL_PITCHES, STAFF_ROWS,
 };
@@ -86,10 +86,12 @@ pub fn compute_cell_midi_note(
         return (Some(ikey), None);
     }
     let semi = pitches[row_y] as i32;
+    let lookup_key = if ikey == "other" { "piano" } else { ikey };
     let base = base_midi_by_key
         .get(ikey)
+        .or_else(|| base_midi_by_key.get(lookup_key))
         .copied()
-        .unwrap_or(DEFAULT_BASE_MIDI);
+        .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
     let midi = (base + semi).clamp(0, 127) as u8;
     (Some(ikey), Some(midi))
 }
@@ -312,7 +314,7 @@ pub fn try_unroll_gmsu_events(
                     continue;
                 }
                 if let Some(et) = end_tick {
-                    if ev_t > et as i64 {
+                    if e.tick > et {
                         continue;
                     }
                 }
@@ -359,11 +361,20 @@ pub fn unroll_tempo_map(
     default_us: u32,
 ) -> Vec<(u32, u32)> {
     let st = step_ticks.max(1);
+    let def_us = default_us.max(1);
     if col_timeline.is_empty() {
-        return tempo_map
+        let mut res: Vec<(u32, u32)> = tempo_map
             .iter()
             .map(|&(t, u)| (t, u.max(1)))
             .collect();
+        res.sort_by_key(|&(t, _)| t);
+        if res.is_empty() {
+            return vec![(0, def_us)];
+        }
+        if res[0].0 > 0 {
+            res.insert(0, (0, def_us));
+        }
+        return res;
     }
 
     let mut by_frame: BTreeMap<usize, Vec<(i64, u32)>> = BTreeMap::new();
@@ -373,6 +384,9 @@ pub fn unroll_tempo_map(
         let dt = t_tick as i64 - (f_idx as i64 * st as i64);
         by_frame.entry(f_idx).or_default().push((dt, us_val));
     }
+    for entries in by_frame.values_mut() {
+        entries.sort_by_key(|&(dt, _)| dt);
+    }
 
     let mut unrolled: Vec<(u32, u32)> = Vec::new();
     let mut last_us: Option<u32> = None;
@@ -381,6 +395,13 @@ pub fn unroll_tempo_map(
         if let Some(entries) = by_frame.get(&f_idx) {
             for &(dt, us_val) in entries {
                 let ev_t = (base_t + dt).max(0).min(u32::MAX as i64) as u32;
+                if let Some(last) = unrolled.last_mut() {
+                    if last.0 == ev_t {
+                        last.1 = us_val;
+                        last_us = Some(us_val);
+                        continue;
+                    }
+                }
                 if last_us != Some(us_val) || ev_t == 0 {
                     unrolled.push((ev_t, us_val));
                     last_us = Some(us_val);
@@ -390,8 +411,11 @@ pub fn unroll_tempo_map(
     }
 
     if unrolled.is_empty() {
-        vec![(0, default_us.max(1))]
+        vec![(0, def_us)]
     } else {
+        if unrolled[0].0 > 0 {
+            unrolled.insert(0, (0, def_us));
+        }
         unrolled
     }
 }
@@ -436,7 +460,7 @@ pub fn gmsf_to_gmsu(gmsf: &GMSFProject, ppqn: u16, legacy_drums: bool) -> GMSUPr
                             let base = base_midi_by_key
                                 .get(ikey)
                                 .copied()
-                                .unwrap_or(DEFAULT_BASE_MIDI);
+                                .unwrap_or_else(|| default_base_midi_for_key(ikey));
                             (base + semi).clamp(0, 127) as u8
                         });
                         let raw_vel = ((gear.volume as f64 * 127.0) / 100.0)
@@ -484,7 +508,7 @@ pub fn gmsf_to_gmsu(gmsf: &GMSFProject, ppqn: u16, legacy_drums: bool) -> GMSUPr
                         let base = base_midi_by_key
                             .get(ikey)
                             .copied()
-                            .unwrap_or(DEFAULT_BASE_MIDI);
+                            .unwrap_or_else(|| default_base_midi_for_key(ikey));
                         (base + semi).clamp(0, 127) as u8
                     });
                     events.push(GMSUEvent::new(

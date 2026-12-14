@@ -235,9 +235,9 @@ impl SequencerViewportState {
     pub fn sync_square_grid(&mut self) {
         self.clamp_params();
         if self.square_grid {
-            self.pixels_per_col = self.row_height;
-            self.pixels_per_tick =
-                (self.row_height / self.step_ticks as f32).clamp(0.01, 2.50);
+            let st = self.step_ticks.max(1) as f32;
+            self.pixels_per_tick = (self.row_height / st).clamp(0.01, 2.50);
+            self.pixels_per_col = (self.pixels_per_tick * st).clamp(6.0, 96.0);
         }
     }
 
@@ -425,6 +425,7 @@ impl SequencerRenderData {
         let st = resolve_project_step_ticks(project, step_ticks_override).max(1);
         let multi_set: HashSet<usize> = multi_indices.iter().copied().collect();
         let mut project_max_dur = 0u32;
+        let mut max_ev_t = 0u32;
         let mut events: Vec<SequencerEventItem> = project
             .events
             .iter()
@@ -449,6 +450,7 @@ impl SequencerRenderData {
                 };
                 let dur = ev.duration_ticks.max(1);
                 project_max_dur = project_max_dur.max(dur);
+                max_ev_t = max_ev_t.max(ev.tick.saturating_add(dur));
                 SequencerEventItem {
                     tick: ev.tick,
                     duration_ticks: dur,
@@ -462,7 +464,7 @@ impl SequencerRenderData {
             .collect();
         events.sort_by_key(|e| e.tick);
 
-        let total_cols = project.duration_ticks.div_ceil(st).max(1);
+        let total_cols = project.duration_ticks.max(max_ev_t).div_ceil(st).max(1);
         Self {
             gmsu_events: events,
             total_project_cols: total_cols,
@@ -3411,5 +3413,25 @@ mod tests {
         // Only the grid bottom bevel (1) + octave divider (1) + ruler top/bottom bevels (2) = 4 lines (no phantom column lines or labels).
         assert_eq!(batch_gmsf.layers[0].lines.len(), 4);
         assert!(batch_gmsf.layers[0].texts.is_empty());
+
+        // 5. from_gmsu_project extends total_project_cols to trailing notes past duration_ticks
+        let mut proj_trail = GMSUProject::new(480, 120.0);
+        proj_trail.duration_ticks = 240; // 2 cols
+        proj_trail.events.push(gms_core_public::models::gmsu::GMSUEvent::new(
+            480, 240, 0, 1, 0, 100, 60, 100, Some("piano"), None,
+        )); // ends at 720 => 6 cols
+        let data_trail = SequencerRenderData::from_gmsu_project(&proj_trail, None, &[], Some(120));
+        assert_eq!(data_trail.total_project_cols, 6);
+
+        // 6. sync_square_grid keeps pixels_per_col == pixels_per_tick * step_ticks when row_height/st < 0.01
+        let mut vp_sq = SequencerViewportState {
+            square_grid: true,
+            row_height: 14.0,
+            step_ticks: 1920,
+            ..Default::default()
+        };
+        vp_sq.sync_square_grid();
+        assert!((vp_sq.pixels_per_tick - 0.01).abs() < 1e-6);
+        assert!((vp_sq.pixels_per_col - vp_sq.pixels_per_tick * 1920.0).abs() < 1e-4);
     }
 }

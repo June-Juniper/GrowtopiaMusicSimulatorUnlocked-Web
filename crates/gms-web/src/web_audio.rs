@@ -68,6 +68,7 @@ pub struct WebAudioEngine {
     pub status: SampleBankStatus,
     pub sample_rate: u32,
     pub playback: Option<PlaybackClock>,
+    pub loaded_zip_sha256: Option<String>,
     #[cfg(target_arch = "wasm32")]
     backend: WasmAudioBackend,
 }
@@ -80,12 +81,20 @@ impl WebAudioEngine {
             status: SampleBankStatus::ProceduralFallback,
             sample_rate: sr,
             playback: None,
+            loaded_zip_sha256: None,
             #[cfg(target_arch = "wasm32")]
             backend: WasmAudioBackend::default(),
         }));
         #[cfg(target_arch = "wasm32")]
         register_audio_gesture_unlock(&engine);
         engine
+    }
+
+    #[allow(dead_code)]
+    pub fn zip_sha256(&self) -> Option<&str> {
+        self.bank
+            .zip_sha256()
+            .or(self.loaded_zip_sha256.as_deref())
     }
 
     pub fn is_playing(&self) -> bool {
@@ -119,6 +128,7 @@ impl WebAudioEngine {
         self.stop();
         self.sample_rate = clamped;
         self.bank = SampleBank::new(clamped);
+        self.loaded_zip_sha256 = None;
         self.status = SampleBankStatus::ProceduralFallback;
         #[cfg(target_arch = "wasm32")]
         self.backend.reset_context();
@@ -139,11 +149,7 @@ impl WebAudioEngine {
             return Err("Empty audio buffer".to_string());
         }
         let total_duration_sec = (stereo_interleaved.len() / 2) as f64 / sample_rate.max(1) as f64;
-        let eff_loop_span = if loop_span_sec > 0.05 {
-            loop_span_sec.min(total_duration_sec)
-        } else {
-            total_duration_sec
-        };
+        let eff_loop_span = compute_eff_loop_span(loop_span_sec, total_duration_sec);
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -312,6 +318,7 @@ impl WebAudioEngine {
             .unwrap_or_else(|| sha256_hex(zip_bytes));
         let cache_key = format_bank_cache_key(&sha, self.sample_rate);
         self.bank = bank;
+        self.loaded_zip_sha256 = Some(sha);
         self.status = SampleBankStatus::Loaded {
             count,
             source: source_label.to_string(),
@@ -423,6 +430,7 @@ pub fn spawn_load_default_sample_bank(
                         let mut eng = engine.borrow_mut();
                         if eng.sample_rate == target_sr {
                             eng.bank = bank;
+                            eng.loaded_zip_sha256 = Some(sha);
                             eng.status = SampleBankStatus::Loaded {
                                 count: cnt,
                                 source: "IndexedDB Cache".to_string(),
@@ -567,6 +575,14 @@ class GmsClickProcessor extends AudioWorkletProcessor {
       voice.pos = p + n;
       if (voice.pos >= len) {
         this.voices.splice(v, 1);
+      }
+    }
+    for (let i = 0; i < outL.length; i++) {
+      outL[i] = Math.tanh(outL[i]);
+    }
+    if (outR !== outL) {
+      for (let i = 0; i < outR.length; i++) {
+        outR[i] = Math.tanh(outR[i]);
       }
     }
     return true;
@@ -1102,28 +1118,31 @@ impl WasmAudioBackend {
             right.push(r);
         }
 
-        // Prefer inline Blob-registered AudioWorkletProcessor when ready and actual hardware
-        // AudioContext.sampleRate matches buffer_sr.
+        // Prefer inline Blob-registered AudioWorkletProcessor when ready, resampling click buffer
+        // to actual_ctx_sr if hardware sample rate (e.g. 48 kHz) differs from SampleBank rate.
         let actual_ctx_sr = ctx.sample_rate().round() as u32;
-        if buffer_sr == actual_ctx_sr {
-            if let Some(ref node) = *self.worklet_node.borrow() {
-                if let Ok(port) = node.port() {
-                    let obj = js_sys::Object::new();
-                    let l_arr = js_sys::Float32Array::from(left.as_slice());
-                    let r_arr = js_sys::Float32Array::from(right.as_slice());
-                    let _ = js_sys::Reflect::set(
-                        &obj,
-                        &wasm_bindgen::JsValue::from_str("l"),
-                        &l_arr.into(),
-                    );
-                    let _ = js_sys::Reflect::set(
-                        &obj,
-                        &wasm_bindgen::JsValue::from_str("r"),
-                        &r_arr.into(),
-                    );
-                    if port.post_message(&obj).is_ok() {
-                        return;
-                    }
+        if let Some(ref node) = *self.worklet_node.borrow() {
+            if let Ok(port) = node.port() {
+                let (wl, wr) = if buffer_sr != actual_ctx_sr && actual_ctx_sr > 0 {
+                    resample_stereo_channels(left.clone(), right.clone(), buffer_sr, actual_ctx_sr)
+                } else {
+                    (left.clone(), right.clone())
+                };
+                let obj = js_sys::Object::new();
+                let l_arr = js_sys::Float32Array::from(wl.as_slice());
+                let r_arr = js_sys::Float32Array::from(wr.as_slice());
+                let _ = js_sys::Reflect::set(
+                    &obj,
+                    &wasm_bindgen::JsValue::from_str("l"),
+                    &l_arr.into(),
+                );
+                let _ = js_sys::Reflect::set(
+                    &obj,
+                    &wasm_bindgen::JsValue::from_str("r"),
+                    &r_arr.into(),
+                );
+                if port.post_message(&obj).is_ok() {
+                    return;
                 }
             }
         }
@@ -1145,6 +1164,66 @@ impl WasmAudioBackend {
             let _ = src.connect_with_audio_node(&ctx.destination());
         }
         let _ = src.start();
+    }
+}
+
+fn compute_eff_loop_span(loop_span_sec: f64, total_duration_sec: f64) -> f64 {
+    if loop_span_sec > 0.0 {
+        loop_span_sec.clamp(0.05, total_duration_sec.max(0.05))
+    } else {
+        total_duration_sec.max(0.05)
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn resample_stereo_channels(
+    left: Vec<f32>,
+    right: Vec<f32>,
+    src_sr: u32,
+    dst_sr: u32,
+) -> (Vec<f32>, Vec<f32>) {
+    if src_sr == 0 || dst_sr == 0 || src_sr == dst_sr || left.is_empty() {
+        return (left, right);
+    }
+    let step = src_sr as f64 / dst_sr as f64;
+    let new_len = (((left.len() as f64) / step)
+        .round_ties_even()
+        .max(1.0) as usize)
+        .min(gms_audio::riff::MAX_SAMPLE_FRAMES);
+    let resampled_l = gms_audio::riff::linear_resample_interp(&left, new_len, step);
+    let resampled_r = gms_audio::riff::linear_resample_interp(&right, new_len, step);
+    (resampled_l, resampled_r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eff_loop_span_aligns_with_min_clamp() {
+        assert!((compute_eff_loop_span(0.02, 2.0) - 0.05).abs() < 1e-9);
+        assert!((compute_eff_loop_span(1.5, 2.0) - 1.5).abs() < 1e-9);
+        assert!((compute_eff_loop_span(5.0, 2.0) - 2.0).abs() < 1e-9);
+        assert!((compute_eff_loop_span(0.0, 2.0) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn click_resample_44100_to_48000_preserves_duration() {
+        let src_l = vec![0.5f32; 441];
+        let src_r = vec![-0.25f32; 441];
+        let (dst_l, dst_r) = resample_stereo_channels(src_l, src_r, 44_100, 48_000);
+        assert_eq!(dst_l.len(), 480);
+        assert_eq!(dst_r.len(), 480);
+        assert!((dst_l[240] - 0.5).abs() < 1e-6);
+        assert!((dst_r[240] + 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn engine_reports_cached_zip_sha256() {
+        let eng = WebAudioEngine::new(44_100);
+        assert_eq!(eng.borrow().zip_sha256(), None);
+        eng.borrow_mut().loaded_zip_sha256 = Some("abc123".to_string());
+        assert_eq!(eng.borrow().zip_sha256(), Some("abc123"));
     }
 }
 

@@ -69,8 +69,9 @@ fn read_vlq_checked(data: &[u8], offset: usize) -> Result<(u32, usize), CodecErr
             break;
         }
         if length >= 4 {
-            terminated = true;
-            break;
+            return Err(CodecError::InvalidData(
+                "Non-standard MIDI VLQ exceeds 4 bytes.".to_string(),
+            ));
         }
     }
     if length == 0 || !terminated {
@@ -617,6 +618,49 @@ fn allocate_midi_channel(
     fallback_c
 }
 
+/// Resolves same-`(ch, note)` overlapping note spans so an earlier `NoteOff` never
+/// prematurely cuts off a later `NoteOn`, and coalesces identical-start duplicates.
+fn emit_resolved_notes(spans: Vec<(u8, u8, u32, u32, u8)>, out: &mut Vec<SmfWriteEvent>) {
+    let mut by_pitch: BTreeMap<(u8, u8), Vec<(u32, u32, u8)>> = BTreeMap::new();
+    for (ch, mn, t_on, t_off, vel) in spans {
+        let clamped_mn = mn.min(127);
+        let end = t_off.max(t_on.saturating_add(1));
+        by_pitch
+            .entry((ch & 0x0F, clamped_mn))
+            .or_default()
+            .push((t_on, end, vel.clamp(1, 127)));
+    }
+    for ((ch, mn), mut notes) in by_pitch {
+        notes.sort_by_key(|&(t_on, t_off, _)| (t_on, t_off));
+        let mut resolved: Vec<(u32, u32, u8)> = Vec::with_capacity(notes.len());
+        for (t_on, t_off, vel) in notes {
+            if let Some(prev) = resolved.last_mut() {
+                if prev.0 == t_on {
+                    prev.1 = prev.1.max(t_off);
+                    prev.2 = prev.2.max(vel);
+                    continue;
+                }
+                if prev.1 > t_on {
+                    prev.1 = t_on;
+                }
+            }
+            resolved.push((t_on, t_off, vel));
+        }
+        for (t_on, t_off, vel) in resolved {
+            out.push(SmfWriteEvent {
+                tick: t_off,
+                prio: 2,
+                bytes: vec![0x80 | ch, mn, 0],
+            });
+            out.push(SmfWriteEvent {
+                tick: t_on,
+                prio: 10,
+                bytes: vec![0x90 | ch, mn, vel],
+            });
+        }
+    }
+}
+
 fn assemble_smf_tracks(
     ppqn: u16,
     t0: Vec<SmfWriteEvent>,
@@ -685,22 +729,16 @@ pub fn gmsf_to_midi_bytes(
 
     let mut ch_by_key = BTreeMap::from([("drum".to_string(), 9u8)]);
     let mut used_ch = BTreeSet::from([9u8]);
-    let mut track_events: BTreeMap<String, Vec<SmfWriteEvent>> = BTreeMap::new();
+    let mut track_notes: BTreeMap<String, Vec<(u8, u8, u32, u32, u8)>> = BTreeMap::new();
 
     let mut push_note = |key: &str, ch: u8, midi_note: u8, tick_on: u32, velocity: u8| {
-        let mn = midi_note.min(127);
-        let vel = velocity.clamp(1, 127);
-        let list = track_events.entry(key.to_string()).or_default();
-        list.push(SmfWriteEvent {
-            tick: tick_on.saturating_add(dur_ticks),
-            prio: 2,
-            bytes: vec![0x80 | (ch & 0x0F), mn, 0],
-        });
-        list.push(SmfWriteEvent {
-            tick: tick_on,
-            prio: 10,
-            bytes: vec![0x90 | (ch & 0x0F), mn, vel],
-        });
+        track_notes.entry(key.to_string()).or_default().push((
+            ch,
+            midi_note,
+            tick_on,
+            tick_on.saturating_add(dur_ticks),
+            velocity,
+        ));
     };
 
     let col_timeline = unroll_repeat_grid_columns(&gmsf.grid, width, rows, 0, None, None);
@@ -745,6 +783,11 @@ pub fn gmsf_to_midi_bytes(
             let ch = allocate_midi_channel(&mut ch_by_key, &mut used_ch, ikey);
             push_note(ikey, ch, midi_n, tick_on, 127);
         }
+    }
+
+    let mut track_events: BTreeMap<String, Vec<SmfWriteEvent>> = BTreeMap::new();
+    for (key, spans) in track_notes {
+        emit_resolved_notes(spans, track_events.entry(key).or_default());
     }
 
     let us_per_qn = (60_000_000.0 / bpm_c as f64)
@@ -836,26 +879,20 @@ pub fn gmsu_to_midi_bytes(
 
     let mut ch_by_key = BTreeMap::from([("drum".to_string(), 9u8)]);
     let mut used_ch = BTreeSet::from([9u8]);
-    let mut track_events: BTreeMap<String, Vec<SmfWriteEvent>> = BTreeMap::new();
+    let mut track_notes: BTreeMap<String, Vec<(u8, u8, u32, u32, u8)>> = BTreeMap::new();
 
     let mut push_note = |key: &str, ch: u8, midi_note: u8, tick_on: u32, dur_t: u32, velocity: u8| {
-        let mn = midi_note.min(127);
-        let vel = velocity.clamp(1, 127);
         let t_on = (tick_on as f64 * ppqn_scale).round_ties_even().max(0.0) as u32;
         let eff_dur = (dur_t.max(1) as f64 * ppqn_scale)
             .round_ties_even()
             .max(1.0) as u32;
-        let list = track_events.entry(key.to_string()).or_default();
-        list.push(SmfWriteEvent {
-            tick: t_on.saturating_add(eff_dur),
-            prio: 2,
-            bytes: vec![0x80 | (ch & 0x0F), mn, 0],
-        });
-        list.push(SmfWriteEvent {
-            tick: t_on,
-            prio: 10,
-            bytes: vec![0x90 | (ch & 0x0F), mn, vel],
-        });
+        track_notes.entry(key.to_string()).or_default().push((
+            ch,
+            midi_note,
+            t_on,
+            t_on.saturating_add(eff_dur),
+            velocity,
+        ));
     };
 
     for ev in &events_to_export {
@@ -908,6 +945,11 @@ pub fn gmsu_to_midi_bytes(
                 .clamp(1.0, 127.0) as u8
         };
         push_note(ikey, ch, midi_n, ev.tick, ev.duration_ticks, vel);
+    }
+
+    let mut track_events: BTreeMap<String, Vec<SmfWriteEvent>> = BTreeMap::new();
+    for (key, spans) in track_notes {
+        emit_resolved_notes(spans, track_events.entry(key).or_default());
     }
 
     let us_per_qn = (60_000_000.0 / bpm as f64)

@@ -3,7 +3,7 @@
 //! MIDI Import Studio modal, and typed `gms-server` integration.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
 use egui::{CornerRadius, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Vec2};
@@ -14,14 +14,18 @@ use gms_core_public::codecs::gmsf_io::{
 };
 use gms_core_public::codecs::gmsu_io::{parse_gmsu_bytes, serialize_gmsu_bytes};
 use gms_core_public::codecs::smf::{gmsf_to_midi_bytes, gmsu_to_midi_bytes};
-use gms_core_public::codecs::unroll::{gmsf_to_gmsu, resolve_project_step_ticks};
+use gms_core_public::codecs::unroll::{
+    gmsf_to_gmsu, resolve_project_step_ticks, try_unroll_gmsu_events, unroll_tempo_map,
+};
 use gms_core_public::models::cells::{is_musical_note_id, AudioGearCell, Cell};
 use gms_core_public::models::gmsu::{GMSUEvent, GMSUProject};
 use gms_core_public::registry::{
-    default_base_midi_for_key, default_base_midi_map, get_note_info, instrument_pitch_lookup,
-    note_id_to_instrument_key, GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR, ID_BLANK, ID_EMPTY,
-    ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
+    choose_pitch_candidate, default_base_midi_for_key, default_base_midi_map, get_note_info,
+    instrument_pitch_lookup, note_id_to_instrument_key, GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR,
+    ID_BLANK, ID_EMPTY, ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS,
+    STAFF_ROWS,
 };
+use gms_core_public::round_half_up_clamped;
 use gms_core_public::settings::AppSettings;
 use gms_renderer::sequencer::{
     note_instrument_key, SequencerRenderData, SequencerToolMode, SequencerViewMode,
@@ -34,7 +38,7 @@ use crate::api::{
     BundleAction, BundleRequest, BundleResponse, CompactRequest, CompactTrackResultDto,
     GrooveRequest, GrooveResponse,
 };
-use crate::dialogs::{show_dialogs, DialogAction, StudioDialogs};
+use crate::dialogs::{show_dialogs, DialogAction, NewSongDialogState, StudioDialogs};
 use crate::legal::{
     show_disclaimer_strip_inline, show_legal_modal, LegalDialogState, LegalTab,
 };
@@ -93,7 +97,7 @@ enum DragOperation {
         erased_any: bool,
     },
     MoveNotes {
-        orig_positions: Vec<(usize, u32, u8)>,
+        orig_positions: Vec<(usize, u32, u8, [u8; 10])>,
         start_tick: i64,
         start_row: i32,
         moved: bool,
@@ -279,6 +283,8 @@ pub struct GmsWebStudioApp {
     telemetry_fps: f32,
     telemetry_frame_ms: f32,
     playback_timeline_cols: Vec<usize>,
+    playback_unrolled_tempo_proj: Option<GMSUProject>,
+    playback_step_ticks: u32,
 }
 
 type ArcRenderCache = std::sync::Arc<SequencerRenderData>;
@@ -371,7 +377,7 @@ impl GmsWebStudioApp {
             last_viewport_width: 960.0,
             active_note_id: settings.ui.default_active_note_id.clamp(1, 34),
             draw_vol_pct: settings.ui.default_draw_vol_pct.clamp(1, 100),
-            world_limit: settings.project_defaults.world_limit.clamp(16, 10000),
+            world_limit: settings.project_defaults.world_limit.clamp(1, 100_000),
             selected_idx: None,
             multi_indices: Vec::new(),
             selected_gmsf_cell: None,
@@ -435,7 +441,10 @@ impl GmsWebStudioApp {
             c5_strict_payoff: settings.compact5.strict_payoff,
             c5_report_text: "Ready. Run Compress or Auto-Fit Sheet to see length savings, repeat loops, and any dropped notes.".to_string(),
             c5_leaderboard: Vec::new(),
-            dialogs: StudioDialogs::default(),
+            dialogs: StudioDialogs {
+                new_song: NewSongDialogState::from_settings(&settings),
+                ..Default::default()
+            },
             legal: LegalDialogState::new(),
             midi_import: None,
             inbox: inbox.clone(),
@@ -453,6 +462,8 @@ impl GmsWebStudioApp {
             telemetry_fps: 60.0,
             telemetry_frame_ms: 16.6,
             playback_timeline_cols: Vec::new(),
+            playback_unrolled_tempo_proj: None,
+            playback_step_ticks: step_t,
         };
 
         app.sync_snap_division();
@@ -667,7 +678,14 @@ impl GmsWebStudioApp {
         if self.gmsf_dirty || self.gmsf_cache.is_none() {
             let st = self.active_step_ticks().max(1);
             let cols = self.total_project_cols();
-            let gmsf = build_gmsf_grid_from_project(&self.project, st, cols)?;
+            let gmsf = build_gmsf_grid_from_project_with_opts(
+                &self.project,
+                st,
+                cols,
+                &self.q_mode,
+                &self.q_sustain_roll,
+                self.q_empty_repeats,
+            )?;
             self.gmsf_cache = Some(gmsf);
             self.gmsf_dirty = false;
         }
@@ -750,13 +768,32 @@ impl GmsWebStudioApp {
                         return;
                     }
                 };
-                let origin_sec = self.project.tick_to_seconds(start_tick as f64);
-                let span_sec = if let Some(et) = end_tick {
-                    (self.project.tick_to_seconds(et as f64) - origin_sec).max(0.1)
+                let (_, col_timeline, _) =
+                    try_unroll_gmsu_events(&self.project, start_tick, end_tick, Some(st))
+                        .unwrap_or_default();
+                let (origin_sec, span_sec, unrolled_tempo_proj) = if col_timeline.is_empty() {
+                    let o_sec = self.project.tick_to_seconds(start_tick as f64);
+                    let s_sec = if let Some(et) = end_tick {
+                        (self.project.tick_to_seconds(et as f64) - o_sec).max(0.1)
+                    } else {
+                        (self.project.duration_seconds() - o_sec).max(0.25)
+                    };
+                    (o_sec, s_sec, None)
                 } else {
-                    (self.project.duration_seconds() - origin_sec).max(0.25)
+                    let u_proj = build_unrolled_tempo_project(&self.project, &col_timeline, st);
+                    let (o_sec, s_sec) = compute_unrolled_gmsu_span_sec(
+                        &u_proj,
+                        &col_timeline,
+                        st,
+                        start_tick,
+                        rendered.duration_seconds,
+                        from_range,
+                    );
+                    (o_sec, s_sec, Some(u_proj))
                 };
-                self.playback_timeline_cols.clear();
+                self.playback_timeline_cols = col_timeline;
+                self.playback_unrolled_tempo_proj = unrolled_tempo_proj;
+                self.playback_step_ticks = st;
                 match eng.play_stereo_f32(
                     &rendered.stereo_interleaved,
                     rendered.sample_rate,
@@ -776,19 +813,28 @@ impl GmsWebStudioApp {
                 }
             }
             SequencerViewMode::Gmsf => {
-                let start_col = if from_range {
-                    (self.range_start_tick / st) as usize
-                } else {
-                    0
-                };
                 drop(eng);
-                let gmsf = match self.ensure_gmsf_cache() {
+                let mut gmsf = match self.ensure_gmsf_cache() {
                     Ok(g) => g.clone(),
                     Err(msg) => {
                         self.status_text = format!("Playback error: {msg}");
                         return;
                     }
                 };
+                let start_col = if from_range {
+                    ((self.range_start_tick / st) as usize).min(gmsf.columns.saturating_sub(1))
+                } else {
+                    0
+                };
+                if from_range && self.range_end_tick > self.range_start_tick {
+                    let end_col_excl = (self.range_end_tick.div_ceil(st) as usize)
+                        .clamp(start_col + 1, gmsf.columns.max(start_col + 1))
+                        .min(gmsf.columns);
+                    gmsf.columns = end_col_excl;
+                    for row in &mut gmsf.grid {
+                        row.truncate(end_col_excl);
+                    }
+                }
                 let mut eng = self.audio.borrow_mut();
                 let rendered = match try_render_gmsf_grid(&gmsf, &eng.bank, start_col) {
                     Ok(r) => r,
@@ -798,9 +844,11 @@ impl GmsWebStudioApp {
                     }
                 };
                 let sec_per_step = 15.0 / gmsf.bpm.clamp(1, 1000) as f64;
-                let span_sec = (rendered.col_timeline.len() as f64 * sec_per_step).max(0.25);
+                let min_span = if from_range { 0.05 } else { 0.25 };
+                let span_sec = (rendered.col_timeline.len() as f64 * sec_per_step).max(min_span);
                 self.gmsf_playback_bpm = gmsf.bpm.clamp(1, 1000);
                 self.playback_timeline_cols = rendered.col_timeline;
+                self.playback_unrolled_tempo_proj = None;
                 match eng.play_stereo_f32(
                     &rendered.stereo_interleaved,
                     rendered.sample_rate,
@@ -810,10 +858,18 @@ impl GmsWebStudioApp {
                     from_range,
                 ) {
                     Ok(()) => {
-                        self.status_text = format!(
-                            "Playing 14-Row GMSF sheet from step {}...",
-                            start_col + 1
-                        );
+                        self.status_text = if from_range {
+                            format!(
+                                "Playing 14-Row GMSF range [step {}..{}]...",
+                                start_col + 1,
+                                gmsf.columns
+                            )
+                        } else {
+                            format!(
+                                "Playing 14-Row GMSF sheet from step {}...",
+                                start_col + 1
+                            )
+                        };
                     }
                     Err(e) => self.status_text = format!("Playback error: {e}"),
                 }
@@ -825,6 +881,7 @@ impl GmsWebStudioApp {
         self.audio.borrow_mut().stop();
         self.vp.playhead_unit = None;
         self.playback_timeline_cols.clear();
+        self.playback_unrolled_tempo_proj = None;
         self.status_text = "Playback stopped.".to_string();
     }
 
@@ -841,7 +898,13 @@ impl GmsWebStudioApp {
         if let Some(sec) = song_sec_opt {
             let playhead_unit = match self.vp.view_mode {
                 SequencerViewMode::Gmsu => {
-                    let tick = self.project.seconds_to_tick(sec) as f32;
+                    let tick = resolve_gmsu_playhead_tick(
+                        &self.project,
+                        self.playback_unrolled_tempo_proj.as_ref(),
+                        &self.playback_timeline_cols,
+                        self.playback_step_ticks,
+                        sec,
+                    );
                     self.vp.playhead_unit = Some(tick);
                     tick
                 }
@@ -1171,14 +1234,30 @@ impl GmsWebStudioApp {
         }
         self.push_undo();
         for i in targets {
-            let Some((nid, cur_row)) = self.project.events.get(i).map(|e| (e.note_id, e.row_y))
+            let Some((cell_type, nid, cur_row, cur_gd)) = self
+                .project
+                .events
+                .get(i)
+                .map(|e| (e.cell_type, e.note_id, e.row_y, e.gear_data))
             else {
                 continue;
             };
             let ny = (cur_row as i32 + dir).clamp(0, (STAFF_ROWS - 1) as i32) as u8;
-            let raw_midi = self.project.compute_raw_midi_for_cell(nid, ny as usize);
+            let actual_delta = ny as i32 - cur_row as i32;
+            let is_gear = cell_type == 1 || nid == ID_AUDIO_GEAR;
+            let new_gd = if is_gear {
+                shift_gear_data_rows(&cur_gd, actual_delta)
+            } else {
+                cur_gd
+            };
+            let raw_midi = if is_gear {
+                compute_gear_raw_midi(&self.project, nid, ny, &new_gd)
+            } else {
+                self.project.compute_raw_midi_for_cell(nid, ny as usize)
+            };
             if let Some(ev) = self.project.events.get_mut(i) {
                 ev.row_y = ny;
+                ev.gear_data = new_gd;
                 ev.raw_midi = raw_midi;
             }
         }
@@ -1384,40 +1463,14 @@ impl GmsWebStudioApp {
             return;
         }
         self.push_undo();
-        let mut moved = 0usize;
-        for ev in &mut self.project.events {
-            if self.transpose_in_range
-                && (ev.tick < self.range_start_tick || ev.tick >= self.range_end_tick)
-            {
-                continue;
-            }
-            if ev.cell_type != 0 || ev.key == "drum" || !is_musical_note_id(ev.note_id) {
-                continue;
-            }
-            if self.transpose_key != "ALL" && ev.key != self.transpose_key {
-                continue;
-            }
-            let new_midi = (ev.raw_midi as i32 + self.transpose_semi).clamp(0, 127) as u8;
-            ev.raw_midi = new_midi;
-            let base = self
-                .project
-                .base_midi_by_key
-                .get(&ev.key)
-                .copied()
-                .unwrap_or_else(|| default_base_midi_for_key(&ev.key));
-            let rel = new_midi as i32 - base;
-            if let Some(cand) = instrument_pitch_lookup()
-                .get(ev.key.as_str())
-                .and_then(|m| m.get(&rel))
-                .and_then(|cands| {
-                    gms_core_public::registry::choose_pitch_candidate(cands, new_midi as i32)
-                })
-            {
-                ev.note_id = cand.note_id;
-                ev.row_y = cand.row_y as u8;
-                moved += 1;
-            }
-        }
+        let moved = transpose_project_events(
+            &mut self.project,
+            self.transpose_semi,
+            &self.transpose_key,
+            self.transpose_in_range,
+            self.range_start_tick,
+            self.range_end_tick,
+        );
         self.mark_project_mutated();
         self.sync_selected_inspector();
         self.status_text = format!(
@@ -1429,23 +1482,17 @@ impl GmsWebStudioApp {
     fn action_replace_note_id(&mut self) {
         let from_id = self.rep_from_id;
         let to_id = self.rep_to_id;
-        let to_key = note_id_to_instrument_key(to_id).unwrap_or("other");
         self.push_undo();
-        let mut count = 0usize;
-        for ev in &mut self.project.events {
-            if self.replace_in_range
-                && self.range_end_tick > self.range_start_tick
-                && (ev.tick < self.range_start_tick || ev.tick >= self.range_end_tick)
-            {
-                continue;
-            }
-            if ev.cell_type == 0 && ev.note_id == from_id {
-                ev.note_id = to_id;
-                ev.key = to_key.to_string();
-                count += 1;
-            }
-        }
+        let count = replace_project_note_id(
+            &mut self.project,
+            from_id,
+            to_id,
+            self.replace_in_range,
+            self.range_start_tick,
+            self.range_end_tick,
+        );
         self.mark_project_mutated();
+        self.sync_selected_inspector();
         self.status_text = format!("Swapped {count} note(s) from ID {from_id} to {to_id}.");
     }
 
@@ -1790,6 +1837,7 @@ impl GmsWebStudioApp {
                         && !self.is_dirty
                     {
                         if let Ok(proj) = parse_gmsu_bytes(&rec.gmsu_bytes) {
+                            self.q_step_ticks = 0;
                             self.project = proj;
                             self.current_path = rec.filename;
                             self.bump_project_epoch();
@@ -1924,6 +1972,7 @@ impl GmsWebStudioApp {
                     self.bump_project_epoch();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
+                    self.q_step_ticks = 0;
                     let proj = gmsf_to_gmsu(&gmsf, self.project.ppqn, self.project.legacy_drums);
                     self.project = proj;
                     self.gmsf_cache = Some(gmsf);
@@ -1958,6 +2007,7 @@ impl GmsWebStudioApp {
                 self.bump_project_epoch();
                 self.undo_stack.clear();
                 self.redo_stack.clear();
+                self.q_step_ticks = 0;
                 self.project = proj;
                 self.current_path = filename.clone();
                 self.selected_idx = None;
@@ -2142,7 +2192,10 @@ impl GmsWebStudioApp {
         self.draw_dur_preset = s.ui.draw_dur_preset.clone();
         self.audition_on_click = s.ui.audition_on_click;
         self.loop_playback = s.ui.loop_playback;
-        self.world_limit = s.project_defaults.world_limit.clamp(16, 10000);
+        self.world_limit = s.project_defaults.world_limit.clamp(1, 100_000);
+        if !self.dialogs.new_song.open {
+            self.dialogs.new_song = NewSongDialogState::from_settings(&s);
+        }
 
         self.q_step_ticks = s.quantizer.step_ticks;
         self.q_groove = s.quantizer.groove_q;
@@ -2298,7 +2351,7 @@ impl GmsWebStudioApp {
                 Key::S if ctrl => self.action_save_gmsu(),
                 Key::O if ctrl => self.trigger_open_file_dialog(ctx),
                 Key::N if ctrl => {
-                    self.dialogs.new_song.open = true;
+                    self.dialogs.new_song.open_with(&self.settings);
                 }
                 Key::Comma if ctrl => {
                     self.dialogs.prefs.open_with(&self.settings);
@@ -2402,8 +2455,14 @@ impl GmsWebStudioApp {
                 }
             };
             if local_pos.x >= x0 - x_pad && local_pos.x <= x1 + x_pad + 2.0 {
+                let is_plain_note = ev.cell_type == 0
+                    && ev.note_id != ID_REPEAT_START
+                    && ev.note_id != ID_REPEAT_END
+                    && ev.note_id != ID_AUDIO_GEAR;
                 let resize_zone = 6.0 + touch_slop * 0.5;
-                let near_right_edge = (x1 - local_pos.x).abs() <= resize_zone && (x1 - x0) >= 12.0;
+                let near_right_edge = is_plain_note
+                    && (x1 - local_pos.x).abs() <= resize_zone
+                    && (x1 - x0) >= 14.0;
                 return Some((idx, near_right_edge));
             }
         }
@@ -2430,14 +2489,25 @@ impl GmsWebStudioApp {
                 moved: true,
                 ..
             } => {
-                for (idx, ot, orow) in orig_positions {
-                    let Some(nid) = self.project.events.get(idx).map(|e| e.note_id) else {
+                for (idx, ot, orow, orig_gd) in orig_positions {
+                    let Some((cell_type, nid)) = self
+                        .project
+                        .events
+                        .get(idx)
+                        .map(|e| (e.cell_type, e.note_id))
+                    else {
                         continue;
                     };
-                    let raw_midi = self.project.compute_raw_midi_for_cell(nid, orow as usize);
+                    let is_gear = cell_type == 1 || nid == ID_AUDIO_GEAR;
+                    let raw_midi = if is_gear {
+                        compute_gear_raw_midi(&self.project, nid, orow, &orig_gd)
+                    } else {
+                        self.project.compute_raw_midi_for_cell(nid, orow as usize)
+                    };
                     if let Some(ev) = self.project.events.get_mut(idx) {
                         ev.tick = ot;
                         ev.row_y = orow;
+                        ev.gear_data = orig_gd;
                         ev.raw_midi = raw_midi;
                     }
                 }
@@ -2927,7 +2997,7 @@ impl GmsWebStudioApp {
                                 self.project
                                     .events
                                     .get(i)
-                                    .map(|e| (i, e.tick, e.row_y))
+                                    .map(|e| (i, e.tick, e.row_y, e.gear_data))
                             })
                             .collect();
                         self.drag_op = DragOperation::MoveNotes {
@@ -3051,15 +3121,32 @@ impl GmsWebStudioApp {
                     *moved = true;
                 }
                 let positions = orig_positions.clone();
-                for (idx, ot, orow) in positions {
+                for (idx, ot, orow, orig_gd) in positions {
                     let ny = (orow as i32 + dr).clamp(0, (STAFF_ROWS - 1) as i32) as u8;
-                    let Some(nid) = self.project.events.get(idx).map(|e| e.note_id) else {
+                    let actual_delta = ny as i32 - orow as i32;
+                    let Some((cell_type, nid)) = self
+                        .project
+                        .events
+                        .get(idx)
+                        .map(|e| (e.cell_type, e.note_id))
+                    else {
                         continue;
                     };
-                    let raw_midi = self.project.compute_raw_midi_for_cell(nid, ny as usize);
+                    let is_gear = cell_type == 1 || nid == ID_AUDIO_GEAR;
+                    let new_gd = if is_gear {
+                        shift_gear_data_rows(&orig_gd, actual_delta)
+                    } else {
+                        orig_gd
+                    };
+                    let raw_midi = if is_gear {
+                        compute_gear_raw_midi(&self.project, nid, ny, &new_gd)
+                    } else {
+                        self.project.compute_raw_midi_for_cell(nid, ny as usize)
+                    };
                     if let Some(ev) = self.project.events.get_mut(idx) {
                         ev.tick = (ot as i64 + snapped_dt).max(0) as u32;
                         ev.row_y = ny;
+                        ev.gear_data = new_gd;
                         ev.raw_midi = raw_midi;
                     }
                 }
@@ -3182,7 +3269,7 @@ impl GmsWebStudioApp {
     fn show_menu_bar_items(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, is_narrow: bool) {
                 ui.menu_button("File", |ui| {
                     if ui.button("New Song / Sheet... (Ctrl+N)").clicked() {
-                        self.dialogs.new_song.open = true;
+                        self.dialogs.new_song.open_with(&self.settings);
                         ui.close_menu();
                     }
                     if ui.button("Open (.gmsu / .gmsf / .mid)... (Ctrl+O)").clicked() {
@@ -3460,7 +3547,7 @@ impl GmsWebStudioApp {
 
             ui.horizontal_wrapped(|ui| {
                 if ui.button("New").clicked() {
-                    self.dialogs.new_song.open = true;
+                    self.dialogs.new_song.open_with(&self.settings);
                 }
                 if ui.button("Open").clicked() {
                     self.trigger_open_file_dialog(ctx);
@@ -3915,16 +4002,33 @@ impl GmsWebStudioApp {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Apply Song Settings").clicked() {
                     self.push_undo();
-                    self.project.bpm = self.ui_bpm.clamp(1, 1000);
-                    self.project.ppqn = self.ui_ppqn.clamp(24, 1920);
-                    self.project.vel_tolerance = self.ui_vel_tol.min(50);
-                    self.project.fold_octave = self.ui_fold_oct;
-                    self.project.legacy_drums = self.ui_legacy_drums;
+                    let old_bpm = self.project.bpm;
+                    let old_ppqn = self.project.ppqn.max(1);
+                    let new_bpm = self.ui_bpm.clamp(1, 1000);
+                    let new_ppqn = self.ui_ppqn.clamp(24, 1920);
+                    if (new_bpm != old_bpm || new_ppqn != old_ppqn)
+                        && (self.audio.borrow().is_playing() || self.vp.playhead_unit.is_some())
+                    {
+                        self.stop_playback();
+                    }
+                    apply_song_settings_to_project(
+                        &mut self.project,
+                        new_bpm,
+                        new_ppqn,
+                        self.ui_vel_tol,
+                        self.ui_fold_oct,
+                        self.ui_legacy_drums,
+                        &mut self.range_start_tick,
+                        &mut self.range_end_tick,
+                        &mut self.q_step_ticks,
+                        &mut self.vp,
+                    );
                     let st = self.active_step_ticks();
                     self.project.duration_ticks = self.ui_total_cols.max(1).saturating_mul(st);
                     self.project.remap_all_pitches("keep");
                     self.mark_project_mutated();
                     self.sync_snap_division();
+                    self.sync_draw_duration_preset();
                     self.status_text = "Updated song settings & remapped notes.".to_string();
                 }
                 if ui.button("Song Health Check...").clicked() {
@@ -4267,7 +4371,14 @@ impl GmsWebStudioApp {
                 .spacing([10.0, 5.0])
                 .show(ui, |ui| {
                     ui.label("Grid Step (0 = Auto):");
-                    ui.add(egui::DragValue::new(&mut self.q_step_ticks).range(0..=1920));
+                    if ui
+                        .add(egui::DragValue::new(&mut self.q_step_ticks).range(0..=19200))
+                        .changed()
+                    {
+                        self.gmsf_dirty = true;
+                        self.render_cache = None;
+                        self.sync_snap_division();
+                    }
                     ui.end_row();
 
                     ui.label("Snap Tightness (0..1):");
@@ -4287,7 +4398,7 @@ impl GmsWebStudioApp {
                     ui.end_row();
 
                     ui.label("Humanize (+/- Ticks):");
-                    ui.add(egui::DragValue::new(&mut self.q_humanize).range(0..=120));
+                    ui.add(egui::DragValue::new(&mut self.q_humanize).range(0..=1920));
                     ui.end_row();
 
                     ui.label("Pattern Seed:");
@@ -4320,15 +4431,21 @@ impl GmsWebStudioApp {
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Snap Direction:");
+                    let prev_qmode = self.q_mode.clone();
                     egui::ComboBox::from_id_salt("tab_qmode")
                         .selected_text(&self.q_mode)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.q_mode, "round".to_string(), "round");
                             ui.selectable_value(&mut self.q_mode, "floor".to_string(), "floor");
                         });
+                    if prev_qmode != self.q_mode {
+                        self.gmsf_dirty = true;
+                        self.render_cache = None;
+                    }
                     ui.end_row();
 
                     ui.label("Held Notes in Sheet:");
+                    let prev_sustain = self.q_sustain_roll.clone();
                     egui::ComboBox::from_id_salt("tab_sustain_roll")
                         .selected_text(&self.q_sustain_roll)
                         .show_ui(ui, |ui| {
@@ -4341,13 +4458,23 @@ impl GmsWebStudioApp {
                                 ui.selectable_value(&mut self.q_sustain_roll, opt.to_string(), opt);
                             }
                         });
+                    if prev_sustain != self.q_sustain_roll {
+                        self.gmsf_dirty = true;
+                        self.render_cache = None;
+                    }
                     ui.end_row();
                 });
 
-            ui.checkbox(
-                &mut self.q_empty_repeats,
-                "Compress Long Rests Using Repeat Blocks",
-            );
+            if ui
+                .checkbox(
+                    &mut self.q_empty_repeats,
+                    "Compress Long Rests Using Repeat Blocks",
+                )
+                .changed()
+            {
+                self.gmsf_dirty = true;
+                self.render_cache = None;
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Compress Rests").clicked() {
                     self.dispatch_bundle(BundleAction::CompressEmptyRepeats, true);
@@ -4369,21 +4496,21 @@ impl GmsWebStudioApp {
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Target Steps:");
-                    ui.add(egui::DragValue::new(&mut self.c5_target_cols).range(16..=5000));
+                    ui.add(egui::DragValue::new(&mut self.c5_target_cols).range(1..=100_000));
                     if narrow_inspector {
                         ui.end_row();
                     }
                     ui.label("Passes:");
-                    ui.add(egui::DragValue::new(&mut self.c5_max_passes).range(1..=20));
+                    ui.add(egui::DragValue::new(&mut self.c5_max_passes).range(1..=50));
                     ui.end_row();
 
                     ui.label("Max Loops:");
-                    ui.add(egui::DragValue::new(&mut self.c5_max_loops).range(1..=14));
+                    ui.add(egui::DragValue::new(&mut self.c5_max_loops).range(0..=64));
                     if narrow_inspector {
                         ui.end_row();
                     }
                     ui.label("Fine Passes:");
-                    ui.add(egui::DragValue::new(&mut self.c5_max_subpasses).range(1..=6));
+                    ui.add(egui::DragValue::new(&mut self.c5_max_subpasses).range(1..=16));
                     ui.end_row();
 
                     ui.label("Tempo Style:");
@@ -4451,7 +4578,7 @@ impl GmsWebStudioApp {
                     ui.end_row();
 
                     ui.label("World Limit:");
-                    ui.add(egui::DragValue::new(&mut self.world_limit).range(16..=10000));
+                    ui.add(egui::DragValue::new(&mut self.world_limit).range(1..=100_000));
                     if !narrow_inspector {
                         ui.label("");
                         ui.label("");
@@ -5078,6 +5205,7 @@ impl eframe::App for GmsWebStudioApp {
             {
                 self.stop_playback();
                 self.push_undo();
+                self.q_step_ticks = 0;
                 self.project = imported_proj;
                 self.current_path = replace_ext(&fname, "gmsu");
                 self.selected_idx = None;
@@ -5141,6 +5269,7 @@ impl eframe::App for GmsWebStudioApp {
                     self.bump_project_epoch();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
+                    self.q_step_ticks = 0;
                     let st = (ppqn as u32 / 4).max(1);
                     let mut proj = GMSUProject::new(ppqn, bpm as f64);
                     proj.duration_ticks = cols.saturating_mul(st);
@@ -5195,10 +5324,517 @@ impl eframe::App for GmsWebStudioApp {
     }
 }
 
+fn shift_gear_data_rows(orig_gd: &[u8; 10], delta_row: i32) -> [u8; 10] {
+    let mut gd = *orig_gd;
+    if delta_row != 0 {
+        for s in 0..MAX_GEAR_SLOTS {
+            if gd[s * 2] != 0 {
+                gd[s * 2 + 1] =
+                    (gd[s * 2 + 1] as i32 + delta_row).clamp(0, (STAFF_ROWS - 1) as i32) as u8;
+            }
+        }
+    }
+    gd
+}
+
+fn compute_gear_raw_midi(project: &GMSUProject, ev_nid: u8, ev_row: u8, gd: &[u8; 10]) -> u8 {
+    for s in 0..MAX_GEAR_SLOTS {
+        let sub_id = gd[s * 2];
+        if sub_id != 0 && is_musical_note_id(sub_id) {
+            return project.compute_raw_midi_for_cell(sub_id, gd[s * 2 + 1] as usize);
+        }
+    }
+    project.compute_raw_midi_for_cell(ev_nid, ev_row as usize)
+}
+
+fn transpose_project_events(
+    project: &mut GMSUProject,
+    semi: i32,
+    transpose_key: &str,
+    in_range: bool,
+    range_start_tick: u32,
+    range_end_tick: u32,
+) -> usize {
+    if semi == 0 {
+        return 0;
+    }
+    let lookup = instrument_pitch_lookup();
+    let mut moved = 0usize;
+    let base_map = project.base_midi_by_key.clone();
+    let legacy_drums = project.legacy_drums;
+    let rows = project.rows;
+
+    let find_cand = |key: &str, cur_midi: u8| -> Option<(u8, u8, u8)> {
+        let new_midi = (cur_midi as i32 + semi).clamp(0, 127) as u8;
+        let lookup_key = if key == "other" { "piano" } else { key };
+        let base = base_map
+            .get(key)
+            .or_else(|| base_map.get(lookup_key))
+            .copied()
+            .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
+        let rel = new_midi as i32 - base;
+        lookup
+            .get(lookup_key)
+            .and_then(|m| m.get(&rel))
+            .and_then(|cands| choose_pitch_candidate(cands, new_midi as i32))
+            .map(|cand| (new_midi, cand.note_id, cand.row_y as u8))
+    };
+
+    // Snapshot cell MIDI lookup parameters without borrowing `project.events`
+    let compute_slot_midi = |sub_id: u8, sub_row: u8| -> u8 {
+        let mut tmp = GMSUProject::new(project.ppqn, project.bpm as f64);
+        tmp.rows = rows;
+        tmp.legacy_drums = legacy_drums;
+        tmp.base_midi_by_key = base_map.clone();
+        tmp.compute_raw_midi_for_cell(sub_id, sub_row as usize)
+    };
+
+    for ev in &mut project.events {
+        if in_range && (ev.tick < range_start_tick || ev.tick >= range_end_tick) {
+            continue;
+        }
+        if ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR {
+            let mut slot0_midi: Option<u8> = None;
+            for s in 0..MAX_GEAR_SLOTS {
+                let sub_id = ev.gear_data[s * 2];
+                let sub_row = ev.gear_data[s * 2 + 1];
+                if sub_id == 0 || !is_musical_note_id(sub_id) {
+                    continue;
+                }
+                let sub_key = note_id_to_instrument_key(sub_id).unwrap_or("other");
+                if sub_key == "drum" {
+                    continue;
+                }
+                if transpose_key != "ALL" && sub_key != transpose_key {
+                    continue;
+                }
+                let cur_midi = compute_slot_midi(sub_id, sub_row);
+                if let Some((new_midi, new_id, new_row)) = find_cand(sub_key, cur_midi) {
+                    ev.gear_data[s * 2] = new_id;
+                    ev.gear_data[s * 2 + 1] = new_row;
+                    if s == 0 {
+                        slot0_midi = Some(new_midi);
+                    }
+                    moved += 1;
+                }
+            }
+            if let Some(m) = slot0_midi {
+                ev.raw_midi = m;
+            }
+            continue;
+        }
+        if ev.cell_type != 0 || ev.key == "drum" || !is_musical_note_id(ev.note_id) {
+            continue;
+        }
+        if transpose_key != "ALL" && ev.key != transpose_key {
+            continue;
+        }
+        if let Some((new_midi, new_id, new_row)) = find_cand(&ev.key, ev.raw_midi) {
+            ev.raw_midi = new_midi;
+            ev.note_id = new_id;
+            ev.row_y = new_row;
+            moved += 1;
+        }
+    }
+    moved
+}
+
+fn replace_project_note_id(
+    project: &mut GMSUProject,
+    from_id: u8,
+    to_id: u8,
+    in_range: bool,
+    range_start_tick: u32,
+    range_end_tick: u32,
+) -> usize {
+    let to_key = note_id_to_instrument_key(to_id).unwrap_or("other");
+    let mut count = 0usize;
+    for idx in 0..project.events.len() {
+        let matches = {
+            let ev = &project.events[idx];
+            let within = !in_range
+                || range_end_tick <= range_start_tick
+                || (ev.tick >= range_start_tick && ev.tick < range_end_tick);
+            within && ev.cell_type == 0 && ev.note_id == from_id
+        };
+        if matches {
+            let row_y = project.events[idx].row_y as usize;
+            let new_midi = project.compute_raw_midi_for_cell(to_id, row_y);
+            let ev = &mut project.events[idx];
+            ev.note_id = to_id;
+            ev.key = to_key.to_string();
+            ev.raw_midi = new_midi;
+            count += 1;
+        }
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_song_settings_to_project(
+    project: &mut GMSUProject,
+    new_bpm: u16,
+    new_ppqn: u16,
+    vel_tolerance: u8,
+    fold_octave: bool,
+    legacy_drums: bool,
+    range_start_tick: &mut u32,
+    range_end_tick: &mut u32,
+    q_step_ticks: &mut u32,
+    vp: &mut SequencerViewportState,
+) {
+    let old_bpm = project.bpm;
+    let old_ppqn = project.ppqn.max(1);
+    let clamped_bpm = new_bpm.clamp(1, 1000);
+    let clamped_ppqn = new_ppqn.clamp(24, 1920);
+
+    if clamped_bpm != old_bpm {
+        let new_default_us = (60_000_000.0 / clamped_bpm as f64)
+            .round_ties_even()
+            .max(1.0) as u32;
+        if project.tempo_map.is_empty()
+            || (project.tempo_map.len() == 1 && project.tempo_map[0].0 == 0)
+        {
+            project.tempo_map = vec![(0, new_default_us)];
+        } else if old_bpm > 0 {
+            let ratio = old_bpm as f64 / clamped_bpm as f64;
+            for (_, us_qn) in &mut project.tempo_map {
+                *us_qn = ((*us_qn as f64) * ratio).round_ties_even().max(1.0) as u32;
+            }
+        }
+    }
+
+    if clamped_ppqn != old_ppqn {
+        let scale = clamped_ppqn as f64 / old_ppqn as f64;
+        let rescale_tick = |t: u32| -> u32 {
+            ((t as f64 * scale)
+                .round_ties_even()
+                .clamp(0.0, u32::MAX as f64)) as u32
+        };
+        for ev in &mut project.events {
+            ev.tick = rescale_tick(ev.tick);
+            ev.duration_ticks = rescale_tick(ev.duration_ticks).max(1);
+        }
+        for (t_tick, _) in &mut project.tempo_map {
+            *t_tick = rescale_tick(*t_tick);
+        }
+        if let Some(ref mut imp) = project.import_quantize_params {
+            if let Some(val) = imp.get_mut("step_ticks") {
+                if let Some(old_st) = val.as_u64() {
+                    let scaled_st = ((old_st as f64 * scale).round_ties_even().clamp(1.0, 19_200.0)) as u64;
+                    *val = serde_json::json!(scaled_st);
+                }
+            }
+        }
+        *range_start_tick = rescale_tick(*range_start_tick);
+        *range_end_tick = rescale_tick(*range_end_tick);
+        if *q_step_ticks > 0 {
+            *q_step_ticks = rescale_tick(*q_step_ticks).max(1);
+        }
+        if vp.view_mode == SequencerViewMode::Gmsu {
+            if let Some(ref mut unit) = vp.playhead_unit {
+                *unit = (*unit as f64 * scale) as f32;
+            }
+            vp.scroll_x_units = (vp.scroll_x_units as f64 * scale) as f32;
+        }
+    }
+
+    project.bpm = clamped_bpm;
+    project.ppqn = clamped_ppqn;
+    project.vel_tolerance = vel_tolerance.min(50);
+    project.fold_octave = fold_octave;
+    project.legacy_drums = legacy_drums;
+}
+
+fn build_unrolled_tempo_project(
+    project: &GMSUProject,
+    col_timeline: &[usize],
+    step_ticks: u32,
+) -> GMSUProject {
+    let mut u_proj = GMSUProject::new(project.ppqn, project.bpm as f64);
+    if col_timeline.is_empty() {
+        u_proj.tempo_map = project.tempo_map.clone();
+        return u_proj;
+    }
+    let base_segs = project.build_tempo_segments();
+    let default_us = (60_000_000.0 / project.bpm.max(1) as f64)
+        .round_ties_even()
+        .max(1.0) as u32;
+    let origin_tick = (col_timeline[0] as u64)
+        .saturating_mul(step_ticks.max(1) as u64)
+        .min(u32::MAX as u64) as u32;
+    let init_us = if origin_tick > 0 {
+        let idx = base_segs
+            .partition_point(|s| s.start_tick <= origin_tick)
+            .saturating_sub(1);
+        base_segs[idx].us_per_qn
+    } else {
+        default_us
+    };
+    let mut unrolled_tmap =
+        unroll_tempo_map(&project.tempo_map, col_timeline, step_ticks, init_us);
+    if origin_tick > 0 {
+        for (t, _) in &mut unrolled_tmap {
+            *t = t.saturating_add(origin_tick);
+        }
+        if unrolled_tmap.first().is_none_or(|&(t, _)| t > 0) {
+            unrolled_tmap.insert(0, (0, init_us));
+        }
+    }
+    u_proj.tempo_map = unrolled_tmap;
+    u_proj
+}
+
+fn compute_unrolled_gmsu_span_sec(
+    unrolled_proj: &GMSUProject,
+    col_timeline: &[usize],
+    step_ticks: u32,
+    start_tick: u32,
+    rendered_duration_sec: f64,
+    from_range: bool,
+) -> (f64, f64) {
+    let origin_tick = (col_timeline[0] as u64)
+        .saturating_mul(step_ticks.max(1) as u64)
+        .min(u32::MAX as u64) as u32;
+    let eff_start_tick = start_tick.max(origin_tick);
+    let origin_sec = unrolled_proj.tick_to_seconds(eff_start_tick as f64);
+    let unrolled_end_tick = (origin_tick as u64)
+        .saturating_add((col_timeline.len() as u64).saturating_mul(step_ticks.max(1) as u64))
+        .min(u32::MAX as u64) as u32;
+    let musical_span = (unrolled_proj.tick_to_seconds(unrolled_end_tick as f64) - origin_sec).max(0.0);
+    let min_span = if from_range { 0.05 } else { 0.25 };
+    let span_sec = musical_span
+        .max(min_span)
+        .min(rendered_duration_sec.max(min_span));
+    (origin_sec, span_sec)
+}
+
+fn resolve_gmsu_playhead_tick(
+    project: &GMSUProject,
+    unrolled_tempo_proj: Option<&GMSUProject>,
+    playback_timeline_cols: &[usize],
+    playback_step_ticks: u32,
+    sec: f64,
+) -> f32 {
+    if !playback_timeline_cols.is_empty() {
+        if let Some(u_proj) = unrolled_tempo_proj {
+            let unrolled_tick = u_proj.seconds_to_tick(sec);
+            let st = playback_step_ticks.max(1) as f64;
+            let origin_tick = playback_timeline_cols[0] as f64 * st;
+            let rel_tick = (unrolled_tick - origin_tick).max(0.0);
+            let step_pos = rel_tick / st;
+            let raw_step = step_pos.floor() as usize;
+            let last_idx = playback_timeline_cols.len() - 1;
+            let (col, frac) = if raw_step >= playback_timeline_cols.len() {
+                (playback_timeline_cols[last_idx], 1.0)
+            } else {
+                (
+                    playback_timeline_cols[raw_step],
+                    (step_pos - raw_step as f64).clamp(0.0, 1.0),
+                )
+            };
+            return ((col as f64 + frac) * st) as f32;
+        }
+    }
+    project.seconds_to_tick(sec) as f32
+}
+
+fn normalize_sustain_roll_mode(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("hold 1") || lower == "hold_1" {
+        "hold_1"
+    } else if lower.starts_with("decay 1") || lower == "decay_1" {
+        "decay_1"
+    } else if lower.starts_with("hold 2") || lower == "hold_2" {
+        "hold_2"
+    } else {
+        "off"
+    }
+}
+
+fn is_repeat_cell(cell: Cell) -> bool {
+    matches!(cell, Cell::Note(ID_REPEAT_START) | Cell::Note(ID_REPEAT_END))
+}
+
+fn place_note_into_grid_column(
+    grid: &mut [Vec<Cell>],
+    audio_gear_id: u8,
+    col: usize,
+    row: usize,
+    note_id: u8,
+    vol_pct: u8,
+    force_gear: bool,
+) {
+    if is_repeat_cell(grid[row][col]) {
+        // Never overwrite or pack repeat markers into AudioGear; place into an available row's AudioGear.
+        for alt_r in 0..STAFF_ROWS {
+            if is_repeat_cell(grid[alt_r][col]) {
+                continue;
+            }
+            match grid[alt_r][col] {
+                Cell::Note(0) => {
+                    let mut gd = [0u8; 10];
+                    gd[0] = note_id;
+                    gd[1] = row as u8;
+                    grid[alt_r][col] = Cell::AudioGear(AudioGearCell::new(
+                        audio_gear_id,
+                        &gd,
+                        vol_pct as i32,
+                    ));
+                    return;
+                }
+                Cell::AudioGear(mut g) => {
+                    for slot in 0..MAX_GEAR_SLOTS {
+                        if g.gear_data[slot * 2] == 0 {
+                            g.gear_data[slot * 2] = note_id;
+                            g.gear_data[slot * 2 + 1] = row as u8;
+                            grid[alt_r][col] = Cell::AudioGear(AudioGearCell::new(
+                                audio_gear_id,
+                                &g.gear_data,
+                                g.volume.max(vol_pct) as i32,
+                            ));
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    if let Cell::Note(0) = grid[row][col] {
+        if vol_pct < 100 || force_gear {
+            let mut gd = [0u8; 10];
+            gd[0] = note_id;
+            gd[1] = row as u8;
+            grid[row][col] = Cell::AudioGear(AudioGearCell::new(
+                audio_gear_id,
+                &gd,
+                vol_pct as i32,
+            ));
+        } else {
+            grid[row][col] = Cell::Note(note_id);
+        }
+    } else {
+        let mut existing_gd = match grid[row][col] {
+            Cell::AudioGear(g) => g.gear_data,
+            Cell::Note(prev_id) => {
+                if !is_musical_note_id(prev_id) {
+                    return;
+                }
+                let mut gd = [0u8; 10];
+                gd[0] = prev_id;
+                gd[1] = row as u8;
+                gd
+            }
+        };
+        for slot in 0..MAX_GEAR_SLOTS {
+            if existing_gd[slot * 2] == 0 {
+                existing_gd[slot * 2] = note_id;
+                existing_gd[slot * 2 + 1] = row as u8;
+                break;
+            }
+        }
+        grid[row][col] = Cell::AudioGear(AudioGearCell::new(
+            audio_gear_id,
+            &existing_gd,
+            vol_pct as i32,
+        ));
+    }
+}
+
+fn compress_grid_empty_repeats(grid: Vec<Vec<Cell>>) -> (Vec<Vec<Cell>>, usize) {
+    let width = grid.first().map(|r| r.len()).unwrap_or(0);
+    if width == 0 {
+        return (grid, 0);
+    }
+    let mut occupied_repeat_rows = BTreeSet::new();
+    for (r, row_cells) in grid.iter().enumerate().take(STAFF_ROWS) {
+        for cell in row_cells.iter().take(width) {
+            if is_repeat_cell(*cell) {
+                occupied_repeat_rows.insert(r);
+            }
+        }
+    }
+    let avail_rows: Vec<usize> = (0..STAFF_ROWS)
+        .rev()
+        .filter(|r| !occupied_repeat_rows.contains(r))
+        .collect();
+    let max_chunk_cols = 2 * (avail_rows.len() + 1);
+    let is_col_empty = |c: usize| -> bool { (0..STAFF_ROWS).all(|r| grid[r][c].id() == 0) };
+
+    let mut out_cols: Vec<Vec<Cell>> = Vec::with_capacity(width);
+    let mut x = 0usize;
+    while x < width {
+        if !is_col_empty(x) {
+            out_cols.push((0..STAFF_ROWS).map(|r| grid[r][x]).collect());
+            x += 1;
+            continue;
+        }
+        let run_start = x;
+        while x < width && is_col_empty(x) {
+            x += 1;
+        }
+        let mut rem = x - run_start;
+        if x < width && !avail_rows.is_empty() {
+            while rem >= 4 {
+                let mut chunk = rem.min(max_chunk_cols);
+                if chunk % 2 == 1 {
+                    chunk -= 1;
+                }
+                if chunk < 4 {
+                    break;
+                }
+                let stack_height = avail_rows.len().min((chunk / 2) - 1);
+                if stack_height == 0 {
+                    break;
+                }
+                let mut col_start = vec![Cell::Note(0); STAFF_ROWS];
+                let mut col_end = vec![Cell::Note(0); STAFF_ROWS];
+                for &r_idx in avail_rows.iter().take(stack_height) {
+                    col_start[r_idx] = Cell::Note(ID_REPEAT_START);
+                    col_end[r_idx] = Cell::Note(ID_REPEAT_END);
+                }
+                out_cols.push(col_start);
+                out_cols.push(col_end);
+                rem -= chunk;
+            }
+        }
+        for _ in 0..rem {
+            out_cols.push(vec![Cell::Note(0); STAFF_ROWS]);
+        }
+    }
+    let new_width = out_cols.len().max(1);
+    let new_grid = (0..STAFF_ROWS)
+        .map(|r| (0..new_width).map(|c| out_cols[c][r]).collect())
+        .collect();
+    (new_grid, new_width)
+}
+
+#[cfg(test)]
 fn build_gmsf_grid_from_project(
     project: &GMSUProject,
     step_ticks: u32,
     cols_u32: u32,
+) -> Result<GMSFProject, String> {
+    build_gmsf_grid_from_project_with_opts(
+        project,
+        step_ticks,
+        cols_u32,
+        "round",
+        "off",
+        false,
+    )
+}
+
+fn build_gmsf_grid_from_project_with_opts(
+    project: &GMSUProject,
+    step_ticks: u32,
+    cols_u32: u32,
+    quant_mode: &str,
+    sustain_roll: &str,
+    compress_empty_repeats: bool,
 ) -> Result<GMSFProject, String> {
     let st = step_ticks.max(1);
     let cols = cols_u32 as usize;
@@ -5208,66 +5844,134 @@ fn build_gmsf_grid_from_project(
         ));
     }
     let mut grid = vec![vec![Cell::Note(0); cols]; STAFF_ROWS];
+    let use_floor = quant_mode.trim().eq_ignore_ascii_case("floor");
+    let quantize_col = |tick: u32| -> usize {
+        if use_floor {
+            (tick as usize / st as usize).min(cols.saturating_sub(1))
+        } else {
+            (round_half_up_clamped(tick as f64 / st as f64).max(0) as usize)
+                .min(cols.saturating_sub(1))
+        }
+    };
 
+    // Pass 1: Place repeat markers first so musical notes never overwrite or pack them into AudioGear.
     for ev in &project.events {
-        let c = ((ev.tick as f64 / st as f64).round() as usize).min(cols.saturating_sub(1));
-        let r = (ev.row_y as usize).min(STAFF_ROWS - 1);
         if ev.cell_type == 2 || ev.note_id == ID_REPEAT_START || ev.note_id == ID_REPEAT_END {
+            let c = quantize_col(ev.tick);
+            let r = (ev.row_y as usize).min(STAFF_ROWS - 1);
             grid[r][c] = Cell::Note(ev.note_id);
-        } else if ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR {
-            grid[r][c] = Cell::AudioGear(AudioGearCell::new(
-                project.audio_gear_id,
-                &ev.gear_data,
-                ev.vol_pct as i32,
-            ));
-        } else if is_musical_note_id(ev.note_id) {
-            if let Cell::Note(0) = grid[r][c] {
-                if ev.vol_pct < 100 || project.force_gear_keys.contains(&ev.key) {
-                    let mut gd = [0u8; 10];
-                    gd[0] = ev.note_id;
-                    gd[1] = r as u8;
-                    grid[r][c] = Cell::AudioGear(AudioGearCell::new(
-                        project.audio_gear_id,
-                        &gd,
-                        ev.vol_pct as i32,
-                    ));
-                } else {
-                    grid[r][c] = Cell::Note(ev.note_id);
-                }
-            } else {
-                let mut existing_gd = match grid[r][c] {
-                    Cell::AudioGear(g) => g.gear_data,
-                    Cell::Note(prev_id) => {
-                        let mut gd = [0u8; 10];
-                        gd[0] = prev_id;
-                        gd[1] = r as u8;
-                        gd
-                    }
-                };
-                for slot in 0..MAX_GEAR_SLOTS {
-                    if existing_gd[slot * 2] == 0 {
-                        existing_gd[slot * 2] = ev.note_id;
-                        existing_gd[slot * 2 + 1] = r as u8;
-                        break;
-                    }
-                }
+        }
+    }
+
+    // Pass 2: Place pre-bundled AudioGear and musical note onsets, tracking onset cells for sustain rolls.
+    let mut onset_cells: HashSet<(usize, u8, u8)> = HashSet::new();
+    let mut sustain_candidates: Vec<(usize, &GMSUEvent)> = Vec::new();
+    for ev in &project.events {
+        if ev.cell_type == 2 || ev.note_id == ID_REPEAT_START || ev.note_id == ID_REPEAT_END {
+            continue;
+        }
+        let c = quantize_col(ev.tick);
+        let r = (ev.row_y as usize).min(STAFF_ROWS - 1);
+        if ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR {
+            if !is_repeat_cell(grid[r][c]) {
                 grid[r][c] = Cell::AudioGear(AudioGearCell::new(
                     project.audio_gear_id,
-                    &existing_gd,
+                    &ev.gear_data,
                     ev.vol_pct as i32,
                 ));
+            } else {
+                for slot in 0..MAX_GEAR_SLOTS {
+                    let sub_id = ev.gear_data[slot * 2];
+                    let sub_r = (ev.gear_data[slot * 2 + 1] as usize).min(STAFF_ROWS - 1);
+                    if sub_id != 0 && is_musical_note_id(sub_id) {
+                        place_note_into_grid_column(
+                            &mut grid,
+                            project.audio_gear_id,
+                            c,
+                            sub_r,
+                            sub_id,
+                            ev.vol_pct,
+                            true,
+                        );
+                    }
+                }
+            }
+        } else if is_musical_note_id(ev.note_id) {
+            onset_cells.insert((c, ev.note_id, r as u8));
+            let force_gear = project.force_gear_keys.contains(&ev.key);
+            place_note_into_grid_column(
+                &mut grid,
+                project.audio_gear_id,
+                c,
+                r,
+                ev.note_id,
+                ev.vol_pct,
+                force_gear,
+            );
+            if ev.cell_type == 0 && ev.key != "drum" {
+                sustain_candidates.push((c, ev));
             }
         }
     }
+
+    // Pass 3: Expand sustain rolls if enabled.
+    let roll_mode = normalize_sustain_roll_mode(sustain_roll);
+    if roll_mode != "off" {
+        let stride: usize = if roll_mode == "hold_2" { 2 } else { 1 };
+        let st_f = st as f64;
+        for (onset_col, ev) in sustain_candidates {
+            let span_steps = (ev.duration_ticks as f64 / st_f).round_ties_even() as i64;
+            if span_steps < 2 {
+                continue;
+            }
+            let span_u = span_steps as usize;
+            let r = (ev.row_y as usize).min(STAFF_ROWS - 1);
+            let force_gear = project.force_gear_keys.contains(&ev.key);
+            let mut offset_s = stride;
+            while offset_s < span_u {
+                let roll_col = onset_col + offset_s;
+                if roll_col >= cols {
+                    break;
+                }
+                if !onset_cells.contains(&(roll_col, ev.note_id, r as u8)) {
+                    onset_cells.insert((roll_col, ev.note_id, r as u8));
+                    let roll_vol = if roll_mode == "decay_1" {
+                        let progress = offset_s as f64 / (span_u.max(2) as f64);
+                        let raw_decay = ev.vol_pct as f64 * (1.0 - 0.55 * progress);
+                        let min_floor = (ev.vol_pct as i64).min(20);
+                        (round_half_up_clamped(raw_decay / 10.0) * 10).clamp(min_floor, 100) as u8
+                    } else {
+                        ev.vol_pct
+                    };
+                    place_note_into_grid_column(
+                        &mut grid,
+                        project.audio_gear_id,
+                        roll_col,
+                        r,
+                        ev.note_id,
+                        roll_vol,
+                        force_gear,
+                    );
+                }
+                offset_s += stride;
+            }
+        }
+    }
+
+    let (final_grid, final_cols) = if compress_empty_repeats {
+        compress_grid_empty_repeats(grid)
+    } else {
+        (grid, cols)
+    };
 
     Ok(GMSFProject {
         ver: 1,
         magic: 0x0500,
         audio_gear_id: project.audio_gear_id,
         bpm: project.bpm,
-        columns: cols,
+        columns: final_cols,
         rows: STAFF_ROWS,
-        grid,
+        grid: final_grid,
         metadata: project.metadata.clone(),
     })
 }
@@ -5310,5 +6014,105 @@ mod tests {
         let ok = build_gmsf_grid_from_project(&proj, 1, 16).unwrap();
         assert_eq!(ok.columns, 16);
         assert_eq!(ok.grid.len(), STAFF_ROWS);
+    }
+
+    #[test]
+    fn gmsu_repeat_playback_span_and_playhead_jump() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        let st = 120u32;
+        proj.events.push(GMSUEvent::new(120, 120, 2, ID_REPEAT_START as i32, 0, 100, 60, 127, Some("other"), None));
+        proj.events.push(GMSUEvent::new(240, 120, 0, 1, 6, 100, 60, 127, Some("piano"), None));
+        proj.events.push(GMSUEvent::new(360, 120, 2, ID_REPEAT_END as i32, 0, 100, 60, 127, Some("other"), None));
+        proj.duration_ticks = 480; // 4 cols -> 0, 1, 2, 3, 1, 2, 3 = 7 unrolled cols
+
+        let (_, col_timeline, _) = try_unroll_gmsu_events(&proj, 0, None, Some(st)).unwrap();
+        assert_eq!(col_timeline, vec![0, 1, 2, 3, 1, 2, 3]);
+        let u_proj = build_unrolled_tempo_project(&proj, &col_timeline, st);
+        // 7 steps * 0.125s = 0.875s (vs un-unrolled 4 * 0.125 = 0.5s)
+        let (origin_sec, span_sec) = compute_unrolled_gmsu_span_sec(&u_proj, &col_timeline, st, 0, 3.0, false);
+        assert!((origin_sec - 0.0).abs() < 1e-6);
+        assert!((span_sec - 0.875).abs() < 1e-6);
+
+        // At step 4 (0.5s), playhead should jump back to col 1 (tick 120), not tick 480!
+        let tick_at_pass2 = resolve_gmsu_playhead_tick(&proj, Some(&u_proj), &col_timeline, st, 0.50);
+        assert!((tick_at_pass2 - 120.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn ppqn_change_rescales_ticks_and_bpm_updates_tempo_map() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.events.push(GMSUEvent::new(480, 240, 0, 1, 6, 100, 60, 127, Some("piano"), None));
+        let mut r0 = 480u32;
+        let mut r1 = 960u32;
+        let mut q_st = 120u32;
+        let mut vp = SequencerViewportState::default();
+        apply_song_settings_to_project(&mut proj, 240, 960, 5, false, false, &mut r0, &mut r1, &mut q_st, &mut vp);
+
+        assert_eq!(proj.ppqn, 960);
+        assert_eq!(proj.bpm, 240);
+        assert_eq!(proj.events[0].tick, 960);
+        assert_eq!(proj.events[0].duration_ticks, 480);
+        assert_eq!(r0, 960);
+        assert_eq!(r1, 1920);
+        assert_eq!(q_st, 240);
+        // 960 ticks @ 960 PPQN & 240 BPM = 0.25s (half of 120 BPM's 0.5s)
+        assert!((proj.tick_to_seconds(960.0) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_gmsf_grid_respects_floor_sustain_empty_repeats_and_repeat_protection() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        let st = 120u32;
+        // Note at tick 119: floor => col 0, round => col 1
+        // Plus long note at col 0 dur=360 (3 steps), and repeat marker at (row 6, col 0)
+        proj.events.push(GMSUEvent::new(0, 120, 2, ID_REPEAT_START as i32, 6, 100, 60, 127, Some("other"), None));
+        proj.events.push(GMSUEvent::new(119, 360, 0, 1, 6, 100, 60, 127, Some("piano"), None));
+        proj.events.push(GMSUEvent::new(1080, 120, 0, 1, 6, 100, 60, 127, Some("piano"), None));
+
+        let gmsf_floor = build_gmsf_grid_from_project_with_opts(&proj, st, 10, "floor", "Hold 1 (Flat Sustain)", true).unwrap();
+        // Repeat marker at (row 6, col 0) must stay Cell::Note(12), NOT packed into AudioGear!
+        assert_eq!(gmsf_floor.grid[6][0], Cell::Note(ID_REPEAT_START));
+        // Colliding musical note at (6, 0) was safely relocated to an AudioGear on another row in col 0 with slot=(1, 6)
+        assert!(matches!(gmsf_floor.grid[0][0], Cell::AudioGear(g) if g.gear_data[0] == 1 && g.gear_data[1] == 6));
+        // Hold 1 sustain expanded to col 1 & col 2
+        assert_eq!(gmsf_floor.grid[6][1], Cell::Note(1));
+        assert_eq!(gmsf_floor.grid[6][2], Cell::Note(1));
+        // Empty columns 3..9 (6 cols) compressed into 2 repeat columns, so total cols = 6 < 10
+        assert!(gmsf_floor.columns < 10);
+    }
+
+    #[test]
+    fn replace_transpose_and_gear_nudge_keep_raw_midi_and_slots_consistent() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        // Piano C4 (note_id=1, row=6 => MIDI 50+13=63)
+        let piano_midi = proj.compute_raw_midi_for_cell(1, 6);
+        proj.events.push(GMSUEvent::new(0, 120, 0, 1, 6, 100, piano_midi as i32, 127, Some("piano"), None));
+        // AudioGear with slot 0 = (1, 6)
+        let mut gd = [0u8; 10];
+        gd[0] = 1;
+        gd[1] = 6;
+        proj.events.push(GMSUEvent::new(120, 120, 1, ID_AUDIO_GEAR as i32, 6, 100, 63, 127, Some("other"), Some(&gd)));
+
+        // Replace piano (1) -> bass (4): raw_midi must update to bass's MIDI (28 + 13 = 41)
+        let swapped = replace_project_note_id(&mut proj, 1, 4, false, 0, 0);
+        assert_eq!(swapped, 1);
+        assert_eq!(proj.events[0].note_id, 4);
+        assert_eq!(proj.events[0].raw_midi, proj.compute_raw_midi_for_cell(4, 6));
+
+        // Out-of-range transpose (+48 semitones) must NOT corrupt raw_midi!
+        let before_midi = proj.events[0].raw_midi;
+        let moved_oob = transpose_project_events(&mut proj, 48, "ALL", false, 0, 0);
+        assert_eq!(moved_oob, 0);
+        assert_eq!(proj.events[0].raw_midi, before_midi);
+
+        // In-range transpose (+2 semitones) updates both plain note and AudioGear slot
+        let moved_ok = transpose_project_events(&mut proj, 2, "ALL", false, 0, 0);
+        assert_eq!(moved_ok, 2);
+        assert_eq!(proj.events[0].raw_midi, before_midi + 2);
+        assert_eq!(proj.events[1].gear_data[1], 5); // row 6 -> row 5 (+2 semitones)
+
+        // Vertical gear slot shift
+        let shifted = shift_gear_data_rows(&proj.events[1].gear_data, -1);
+        assert_eq!(shifted[1], 4);
     }
 }

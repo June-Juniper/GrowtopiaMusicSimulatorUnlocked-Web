@@ -168,9 +168,9 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
             "Unsupported WAV sample rate: {sample_rate} Hz (expected {MIN_WAV_SAMPLE_RATE}..={MAX_WAV_SAMPLE_RATE})"
         )));
     }
-    if target_sr > MAX_WAV_SAMPLE_RATE {
+    if !(MIN_WAV_SAMPLE_RATE..=MAX_WAV_SAMPLE_RATE).contains(&target_sr) {
         return Err(AudioError::InvalidInput(format!(
-            "Target sample rate {target_sr} Hz exceeds maximum {MAX_WAV_SAMPLE_RATE} Hz"
+            "Unsupported target sample rate: {target_sr} Hz (expected {MIN_WAV_SAMPLE_RATE}..={MAX_WAV_SAMPLE_RATE})"
         )));
     }
     if audio_fmt != 1 && audio_fmt != 3 {
@@ -182,6 +182,11 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
         return Err(AudioError::UnsupportedFormat(
             "Unsupported IEEE float bit depth".into(),
         ));
+    }
+    if audio_fmt == 1 && !matches!(bits_per_sample, 8 | 16 | 24 | 32) {
+        return Err(AudioError::UnsupportedFormat(format!(
+            "Unsupported PCM bit depth: {bits_per_sample}"
+        )));
     }
 
     let Some(data) = data_payload else {
@@ -255,7 +260,9 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
             .map(|&b| (i32::from_le_bytes(b) as f32) / 2_147_483_648.0)
             .collect()
     } else {
-        return Ok(vec![0.0]);
+        return Err(AudioError::UnsupportedFormat(format!(
+            "Unsupported WAV format/bit depth: fmt={audio_fmt}, bits={bits_per_sample}"
+        )));
     };
 
     if channels > 1 {
@@ -357,6 +364,17 @@ pub fn pcm16_to_wav_bytes(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> 
     out
 }
 
+#[inline]
+pub(crate) fn quantize_f32_to_i16(sample: f32) -> i16 {
+    if sample.is_nan() {
+        0
+    } else {
+        (sample * 32767.0_f32)
+            .round_ties_even()
+            .clamp(-32768.0, 32767.0) as i16
+    }
+}
+
 /// Fallible version of [`f32_to_pcm16_bytes`] using `try_reserve_exact`.
 pub fn try_f32_to_pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, AudioError> {
     let byte_len = samples.len().checked_mul(2).ok_or_else(|| {
@@ -367,26 +385,18 @@ pub fn try_f32_to_pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, AudioError> {
         AudioError::RenderLimitExceeded(format!("Failed to allocate {byte_len} PCM16 bytes: {e}"))
     })?;
     for &s in samples {
-        let q = if s.is_nan() {
-            0_i16
-        } else {
-            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i16
-        };
+        let q = quantize_f32_to_i16(s);
         pcm.extend_from_slice(&q.to_le_bytes());
     }
     Ok(pcm)
 }
 
-/// Quantizes `f32` samples (in `[-1.0, 1.0]`) to interleaved 16-bit little-endian PCM bytes,
-/// matching NumPy `np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")`.
+/// Quantizes `f32` samples (in `[-1.0, 1.0]`) to interleaved 16-bit little-endian PCM bytes
+/// using round-to-nearest-even without a 2-LSB zero dead-zone.
 pub fn f32_to_pcm16_bytes(samples: &[f32]) -> Vec<u8> {
     let mut pcm = Vec::with_capacity(samples.len() * 2);
     for &s in samples {
-        let q = if s.is_nan() {
-            0_i16
-        } else {
-            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i16
-        };
+        let q = quantize_f32_to_i16(s);
         pcm.extend_from_slice(&q.to_le_bytes());
     }
     pcm
@@ -430,11 +440,7 @@ pub fn try_f32_to_wav_bytes(
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     for &s in samples {
-        let q = if s.is_nan() {
-            0_i16
-        } else {
-            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i16
-        };
+        let q = quantize_f32_to_i16(s);
         out.extend_from_slice(&q.to_le_bytes());
     }
     Ok(out)

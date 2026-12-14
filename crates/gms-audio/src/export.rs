@@ -5,7 +5,7 @@ use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
 use crate::error::AudioError;
-use crate::riff::try_f32_to_wav_bytes;
+use crate::riff::{quantize_f32_to_i16, try_f32_to_wav_bytes};
 
 /// Encodes interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) into a 16-bit PCM RIFF WAVE buffer.
 pub fn encode_wav_stereo_f32(
@@ -59,12 +59,7 @@ pub fn encode_flac_stereo_f32(
         ))
     })?;
     for &s in stereo_interleaved {
-        let q = if s.is_nan() {
-            0_i32
-        } else {
-            (s * 32767.0_f32).clamp(-32768.0, 32767.0) as i32
-        };
-        pcm_i32.push(q);
+        pcm_i32.push(quantize_f32_to_i16(s) as i32);
     }
 
     let mut cfg = FlacConfig::default();

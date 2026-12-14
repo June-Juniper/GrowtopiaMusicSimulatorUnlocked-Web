@@ -130,14 +130,15 @@ pub fn shape_waveform_for_duration(
     let loop_seg = &base_wav[s0..s1];
     let loop_len = loop_seg.len();
 
-    let max_quarter = (loop_len / 4).min(s1 / 4);
+    let avail_tail = len.saturating_sub(s1);
+    let max_quarter = (loop_len / 4).min(s1 / 4).min(avail_tail);
     let xfade = if max_quarter >= 8 {
         ((0.010 * sr_f) as usize).min(max_quarter).max(8)
     } else {
         0
     };
 
-    let decay_rate: f32 = if matches!(inst_key, "piano" | "lyre" | "guitar") {
+    let decay_rate: f32 = if matches!(inst_key, "piano" | "lyre" | "guitar" | "bass") {
         0.65
     } else {
         0.25
@@ -145,26 +146,25 @@ pub fn shape_waveform_for_duration(
 
     let mut out = vec![0.0_f32; total_out_f];
     if xfade > 0 {
-        let head_copy = s1 - xfade;
+        let head_copy = s1;
         out[..head_copy].copy_from_slice(&base_wav[..head_copy]);
         let rem_f = total_out_f - head_copy;
 
-        let mut cycle = Vec::with_capacity(loop_len - xfade);
+        let mut cycle = Vec::with_capacity(loop_len);
         let denom = if xfade > 1 { (xfade - 1) as f32 } else { 1.0 };
         for i in 0..xfade {
             let lin = if xfade > 1 { (i as f32) / denom } else { 0.0 };
             let fade_in = 0.5_f32 * (1.0_f32 - (PI * lin).cos());
             let fade_out = 1.0_f32 - fade_in;
-            cycle.push(loop_seg[loop_len - xfade + i] * fade_out + loop_seg[i] * fade_in);
+            cycle.push(base_wav[s1 + i] * fade_out + loop_seg[i] * fade_in);
         }
-        cycle.extend_from_slice(&loop_seg[xfade..(loop_len - xfade)]);
+        cycle.extend_from_slice(&loop_seg[xfade..]);
 
-        let cycle_slice: &[f32] = if cycle.is_empty() { loop_seg } else { &cycle };
-        let c_len = cycle_slice.len();
+        let c_len = cycle.len();
         for i in 0..rem_f {
             let t_sus = ((i as f64) / sr_f) as f32;
             let sus_env = (-t_sus * decay_rate).exp();
-            out[head_copy + i] = cycle_slice[i % c_len] * sus_env;
+            out[head_copy + i] = cycle[i % c_len] * sus_env;
         }
     } else {
         let head_f = s1.min(total_out_f);

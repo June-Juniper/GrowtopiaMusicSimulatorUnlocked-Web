@@ -85,7 +85,7 @@ pub fn serialize_gmsu_bytes(project: &GMSUProject) -> Vec<u8> {
     };
 
     out.extend_from_slice(&project.ppqn.clamp(1, 65535).to_le_bytes());
-    out.extend_from_slice(&project.bpm.clamp(1, 65535).to_le_bytes());
+    out.extend_from_slice(&project.bpm.clamp(1, 1000).to_le_bytes());
     out.push(project.rows.clamp(1, 255));
     out.push(flags);
     out.push(project.vel_tolerance.clamp(0, 50));

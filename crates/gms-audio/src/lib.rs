@@ -10,8 +10,8 @@ pub mod render;
 pub mod riff;
 
 pub use bank::{
-    default_base_midi_by_key, format_bank_cache_key, parse_sample_filename, sha256_hex,
-    synthesize_fallback, zip_cache_key, SampleBank,
+    default_base_midi_by_key, fallback_base_midi_by_key, format_bank_cache_key,
+    parse_sample_filename, sha256_hex, synthesize_fallback, zip_cache_key, SampleBank,
 };
 pub use dsp::{
     apply_power_fadeout, apply_stereo_boundary_fadeout, mix_add_waveform,

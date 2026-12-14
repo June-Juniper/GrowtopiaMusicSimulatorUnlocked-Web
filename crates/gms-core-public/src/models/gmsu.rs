@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::models::cells::is_musical_note_id;
 use crate::registry::{
     choose_pitch_candidate, default_base_midi_for_key, default_base_midi_map,
-    instrument_pitch_lookup, note_id_to_instrument_key, PitchCandidate, DEFAULT_BASE_MIDI,
-    DRUM_MIDI_NOTES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_REGISTRY, ID_AUDIO_GEAR,
-    ID_REPEAT_END, ID_REPEAT_START, NATURAL_PITCHES, STAFF_ROWS,
+    instrument_pitch_lookup, note_id_to_instrument_key, PitchCandidate, DRUM_MIDI_NOTES,
+    DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_REGISTRY, ID_AUDIO_GEAR, ID_REPEAT_END,
+    ID_REPEAT_START, NATURAL_PITCHES, STAFF_ROWS,
 };
 
 /// Represents an unquantized Growtopia musical event in tick-space.
@@ -167,9 +167,13 @@ impl Default for GMSUProject {
 impl GMSUProject {
     pub fn new(ppqn: u16, bpm: f64) -> Self {
         let ppqn_clamped = ppqn.max(1);
-        let eff_bpm = if bpm.is_finite() { bpm } else { 120.0 };
+        let eff_bpm = if bpm.is_finite() {
+            bpm.clamp(1.0, 1000.0)
+        } else {
+            120.0
+        };
         let bpm_clamped = (eff_bpm.round_ties_even() as i64).clamp(1, 1000) as u16;
-        let us_per_qn = (60_000_000.0 / bpm_clamped as f64).round_ties_even().max(1.0) as u32;
+        let us_per_qn = (60_000_000.0 / eff_bpm).round_ties_even().max(1.0) as u32;
         Self {
             ver: 1,
             ppqn: ppqn_clamped,
@@ -199,7 +203,7 @@ impl GMSUProject {
             self.audio_gear_id = ID_AUDIO_GEAR;
         }
         self.rows = self.rows.clamp(1, STAFF_ROWS as u8);
-        self.vel_tolerance = self.vel_tolerance.min(100);
+        self.vel_tolerance = self.vel_tolerance.min(50);
         let default_us = (60_000_000.0 / self.bpm as f64)
             .round_ties_even()
             .max(1.0) as u32;
@@ -424,7 +428,7 @@ impl GMSUProject {
                     .base_midi_by_key
                     .get("piano")
                     .copied()
-                    .unwrap_or(DEFAULT_BASE_MIDI);
+                    .unwrap_or_else(|| default_base_midi_for_key("piano"));
                 self.base_midi_by_key.insert("other".to_string(), p_base);
             }
         } else if base_midi_mode == "default" {
@@ -488,7 +492,7 @@ impl GMSUProject {
                     .get(&ev.key)
                     .or_else(|| self.base_midi_by_key.get(lookup_key))
                     .copied()
-                    .unwrap_or(DEFAULT_BASE_MIDI);
+                    .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
 
                 let mut rel = (ev.raw_midi as i32).saturating_sub(base_m);
                 if self.fold_octave && !pmap.contains_key(&rel) {

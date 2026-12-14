@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use gms_core_public::codecs::gmsf_io::GMSFProject;
 use gms_core_public::codecs::unroll::{
     resolve_project_step_ticks, try_unroll_gmsu_events, unroll_repeat_grid_columns,
+    unroll_tempo_map,
 };
 use gms_core_public::models::cells::{is_musical_note_id, Cell};
 use gms_core_public::models::gmsu::{GMSUEvent, GMSUProject, TempoSegment};
@@ -184,6 +185,131 @@ impl TickTiming {
     }
 }
 
+fn build_tempo_segments_from(ppqn: u16, bpm: u16, tempo_map: &[(u32, u32)]) -> Vec<TempoSegment> {
+    let default_us = (60_000_000.0 / bpm.max(1) as f64)
+        .round_ties_even()
+        .max(1.0) as u32;
+
+    if tempo_map.is_empty() {
+        return vec![TempoSegment {
+            start_tick: 0,
+            start_sec: 0.0,
+            us_per_qn: default_us,
+        }];
+    }
+
+    let mut entries: Vec<(u32, u32)> = tempo_map
+        .iter()
+        .map(|&(t_tick, us_qn)| (t_tick, if us_qn > 0 { us_qn } else { default_us }))
+        .collect();
+    entries.sort_by_key(|&(t_tick, _)| t_tick);
+
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+    for (t_tick, us_qn) in entries {
+        if let Some(last) = coalesced.last_mut() {
+            if last.0 == t_tick {
+                last.1 = us_qn;
+                continue;
+            }
+        }
+        coalesced.push((t_tick, us_qn));
+    }
+
+    let mut segments = Vec::with_capacity(coalesced.len() + 1);
+    let mut cur_tick = 0u32;
+    let mut cur_sec = 0.0f64;
+    let mut cur_us = default_us;
+    let ppqn_f = ppqn.max(1) as f64;
+
+    let mut idx = 0usize;
+    if coalesced[0].0 == 0 {
+        cur_us = coalesced[0].1;
+        idx = 1;
+    }
+
+    segments.push(TempoSegment {
+        start_tick: cur_tick,
+        start_sec: cur_sec,
+        us_per_qn: cur_us,
+    });
+
+    for &(t_tick, us_qn) in &coalesced[idx..] {
+        if t_tick > cur_tick {
+            cur_sec += ((t_tick - cur_tick) as f64 / ppqn_f) * (cur_us as f64 / 1_000_000.0);
+            cur_tick = t_tick;
+        }
+        cur_us = us_qn;
+        segments.push(TempoSegment {
+            start_tick: cur_tick,
+            start_sec: cur_sec,
+            us_per_qn: cur_us,
+        });
+    }
+
+    segments
+}
+
+fn unrolled_tick_timing(
+    project: &GMSUProject,
+    col_timeline: &[usize],
+    step_ticks: u32,
+) -> TickTiming {
+    let base = TickTiming::new(project);
+    if col_timeline.is_empty() || project.tempo_map.is_empty() {
+        return base;
+    }
+
+    let default_us = (60_000_000.0 / project.bpm.max(1) as f64)
+        .round_ties_even()
+        .max(1.0) as u32;
+    let origin_tick = (col_timeline[0] as u64)
+        .saturating_mul(step_ticks.max(1) as u64)
+        .min(u32::MAX as u64) as u32;
+    let init_us = if origin_tick > 0 {
+        let idx = base
+            .segments
+            .partition_point(|s| s.start_tick <= origin_tick)
+            .saturating_sub(1);
+        base.segments[idx].us_per_qn
+    } else {
+        default_us
+    };
+
+    let mut unrolled_tmap =
+        unroll_tempo_map(&project.tempo_map, col_timeline, step_ticks, init_us);
+    if origin_tick > 0 {
+        for (t, _) in &mut unrolled_tmap {
+            *t = t.saturating_add(origin_tick);
+        }
+        if unrolled_tmap.first().is_none_or(|&(t, _)| t > 0) {
+            unrolled_tmap.insert(0, (0, init_us));
+        }
+    }
+
+    TickTiming {
+        segments: build_tempo_segments_from(project.ppqn, project.bpm, &unrolled_tmap),
+        ppqn_f: project.ppqn.max(1) as f64,
+    }
+}
+
+fn apply_render_boundary_fade(
+    stereo: &mut [f32],
+    total_frames: usize,
+    sr_f: f64,
+    is_hard_slice: bool,
+) {
+    if total_frames < 8 {
+        return;
+    }
+    let target = if is_hard_slice {
+        32
+    } else {
+        ((0.015 * sr_f) as usize).max(32)
+    };
+    let fade_len = target.min(total_frames / 4).max(2);
+    apply_stereo_boundary_fadeout(stereo, fade_len, 1.5);
+}
+
 fn collect_event_pairs(events: &[GMSUEvent]) -> BTreeSet<(u8, u8)> {
     let mut pairs = BTreeSet::new();
     for ev in events {
@@ -219,7 +345,7 @@ fn prefetch_waveforms(
 fn mix_shaped_note(
     mix_buffer: &mut [f32],
     wav_cache: &HashMap<(u8, u8), Vec<f32>>,
-    shaped_cache: &mut HashMap<(u8, u8, isize), Vec<f32>>,
+    shaped_cache: &mut HashMap<(u8, u8, isize, bool), Vec<f32>>,
     note_id: u8,
     row_y: u8,
     onset_frame: isize,
@@ -237,7 +363,8 @@ fn mix_shaped_note(
     if (dt - st).abs() > (st / 12).max(2) {
         let dur_key = ((ev_dur as f64) * sec_per_tick * (sample_rate as f64)).round_ties_even()
             as isize;
-        let s_key = (note_id, row_y, dur_key);
+        let is_staccato = dt < st;
+        let s_key = (note_id, row_y, dur_key, is_staccato);
         let shaped = shaped_cache.entry(s_key).or_insert_with(|| {
             let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
             shape_waveform_for_duration(
@@ -267,10 +394,11 @@ pub fn try_render_gmsu_events(
     let sr = bank.sample_rate().max(1);
     let sr_f = sr as f64;
     let st = resolve_project_step_ticks(project, step_ticks);
-    let timing = TickTiming::new(project);
 
-    let (active_evs, _, _) = try_unroll_gmsu_events(project, start_tick, end_tick, Some(st))
-        .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?;
+    let (active_evs, col_timeline, _) =
+        try_unroll_gmsu_events(project, start_tick, end_tick, Some(st))
+            .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?;
+    let timing = unrolled_tick_timing(project, &col_timeline, st);
     if active_evs.is_empty() {
         let frames = checked_render_frames(0.25, sr)?;
         let stereo_len = frames.checked_mul(2).ok_or_else(|| {
@@ -295,7 +423,7 @@ pub fn try_render_gmsu_events(
     let mut mix_buffer = alloc_zeroed_f32(total_frames)?;
     let pairs = collect_event_pairs(&active_evs);
     let wav_cache = prefetch_waveforms(bank, &pairs);
-    let mut shaped_cache: HashMap<(u8, u8, isize), Vec<f32>> = HashMap::new();
+    let mut shaped_cache: HashMap<(u8, u8, isize, bool), Vec<f32>> = HashMap::new();
 
     for ev in &active_evs {
         let onset_sec = timing.tick_to_sec(ev.tick) - start_sec;
@@ -304,10 +432,12 @@ pub fn try_render_gmsu_events(
             continue;
         }
         let ev_spt = timing.local_sec_per_tick(ev.tick);
-        let gain = (ev.vol_pct as f32 / 100.0) * 0.35;
+        let gain = (ev.vol_pct.clamp(1, 100) as f32 / 100.0) * 0.35;
         let ev_dur = ev.duration_ticks.max(1);
 
-        if ev.cell_type == 1 {
+        let is_gear =
+            (ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR) && ev.gear_data != [0u8; 10];
+        if is_gear {
             for s in 0..MAX_GEAR_SLOTS {
                 let sub_id = ev.gear_data[s * 2];
                 let sub_y = ev.gear_data[s * 2 + 1];
@@ -346,8 +476,9 @@ pub fn try_render_gmsu_events(
 
     drop(wav_cache);
     drop(shaped_cache);
-    let stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
+    let mut stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
     drop(mix_buffer);
+    apply_render_boundary_fade(&mut stereo_interleaved, total_frames, sr_f, false);
 
     Ok(RenderedAudio {
         stereo_interleaved,
@@ -446,7 +577,7 @@ pub fn try_render_gmsf_grid(
             }
             match cell {
                 Cell::AudioGear(gear) if cid == audio_gear_id => {
-                    let gain = (gear.volume as f32 / 100.0) * 0.35;
+                    let gain = (gear.volume.clamp(1, 100) as f32 / 100.0) * 0.35;
                     for s in 0..MAX_GEAR_SLOTS {
                         let sub_id = gear.gear_data[s * 2];
                         let sub_y = gear.gear_data[s * 2 + 1];
@@ -470,8 +601,9 @@ pub fn try_render_gmsf_grid(
     }
 
     drop(wav_cache);
-    let stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
+    let mut stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
     drop(mix_buffer);
+    apply_render_boundary_fade(&mut stereo_interleaved, total_frames, sr_f, false);
 
     Ok(RenderedGmsfAudio {
         stereo_interleaved,
@@ -505,8 +637,25 @@ fn render_gmsu_slice_internal(
 ) -> Result<AudioSliceBuffer, AudioError> {
     let sr = bank.sample_rate().max(1);
     let sr_f = sr as f64;
-    let timing = TickTiming::new(project);
     let step_ticks = resolve_project_step_ticks(project, opts.step_ticks);
+
+    let has_repeats = project
+        .events
+        .iter()
+        .any(|e| e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END);
+    let unrolled_owned;
+    let col_timeline_owned;
+    let (cand_evs, col_timeline): (&[GMSUEvent], &[usize]) = if has_repeats {
+        let (evs, tl, _) = try_unroll_gmsu_events(project, 0, None, Some(step_ticks))
+            .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?;
+        unrolled_owned = evs;
+        col_timeline_owned = tl;
+        (&unrolled_owned, &col_timeline_owned)
+    } else {
+        (&project.events, &[])
+    };
+
+    let timing = unrolled_tick_timing(project, col_timeline, step_ticks);
 
     let start_tick = opts.start_tick;
     let duration_ticks = opts
@@ -544,20 +693,6 @@ fn render_gmsu_slice_internal(
             as_wav,
         });
     }
-
-    let has_repeats = project
-        .events
-        .iter()
-        .any(|e| e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END);
-    let unrolled_owned;
-    let cand_evs: &[GMSUEvent] = if has_repeats {
-        unrolled_owned = try_unroll_gmsu_events(project, 0, None, Some(step_ticks))
-            .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?
-            .0;
-        &unrolled_owned
-    } else {
-        &project.events
-    };
 
     let mut active_evs: Vec<GMSUEvent> = Vec::new();
     for ev in cand_evs {
@@ -606,7 +741,7 @@ fn render_gmsu_slice_internal(
     let mut mix_buffer = alloc_zeroed_f32(total_frames)?;
     let pairs = collect_event_pairs(&active_evs);
     let wav_cache = prefetch_waveforms(bank, &pairs);
-    let mut shaped_cache: HashMap<(u8, u8, isize), Vec<f32>> = HashMap::new();
+    let mut shaped_cache: HashMap<(u8, u8, isize, bool), Vec<f32>> = HashMap::new();
 
     for ev in &active_evs {
         let onset_frame =
@@ -658,10 +793,7 @@ fn render_gmsu_slice_internal(
     drop(shaped_cache);
     let mut stereo = try_tanh_stereo_interleaved(&mix_buffer)?;
     drop(mix_buffer);
-    if tail_sec <= 0.0 && total_frames > 64 {
-        let fade_len = 32.min(total_frames / 4);
-        apply_stereo_boundary_fadeout(&mut stereo, fade_len, 1.5);
-    }
+    apply_render_boundary_fade(&mut stereo, total_frames, sr_f, tail_sec <= 0.0);
 
     let raw_pcm = try_f32_to_pcm16_bytes(&stereo)?;
     drop(stereo);

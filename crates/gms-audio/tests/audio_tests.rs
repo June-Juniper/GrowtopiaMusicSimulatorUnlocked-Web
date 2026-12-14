@@ -2,11 +2,12 @@ use std::path::PathBuf;
 
 use gms_audio::{
     audition_single_cell, decode_riff_wav_bytes, encode_flac_stereo_f32, encode_wav_stereo_f32,
-    f32_ieee_to_wav_bytes, f32_to_wav_bytes, pcm16_to_wav_bytes, render_gmsf_grid,
-    render_gmsu_events, render_gmsu_slice_pcm, render_gmsu_slice_wav, sha256_hex,
-    shape_waveform_for_duration, synthesize_fallback, tanh_stereo_interleaved, try_render_gmsf_grid,
-    try_render_gmsu_events, try_render_gmsu_slice_pcm, zip_cache_key, AudioError, SampleBank,
-    SliceRenderOptions, MAX_SAMPLE_FRAMES,
+    f32_ieee_to_wav_bytes, f32_to_pcm16_bytes, f32_to_wav_bytes, fallback_base_midi_by_key,
+    pcm16_to_wav_bytes, render_gmsf_grid, render_gmsu_events, render_gmsu_slice_pcm,
+    render_gmsu_slice_wav, sha256_hex, shape_waveform_for_duration, synthesize_fallback,
+    tanh_stereo_interleaved, try_render_gmsf_grid, try_render_gmsu_events,
+    try_render_gmsu_slice_pcm, zip_cache_key, AudioError, SampleBank, SliceRenderOptions,
+    MAX_SAMPLE_FRAMES,
 };
 use gms_core_public::codecs::gmsf_io::GMSFProject;
 use gms_core_public::models::cells::{AudioGearCell, Cell};
@@ -589,4 +590,408 @@ fn sample_bank_rejects_zero_valid_wav_zip_and_export_rejects_empty() {
         try_render_gmsu_events(&repeat_oom_proj, &bank, 0, None, Some(120)),
         Err(AudioError::RenderLimitExceeded(_))
     ));
+}
+
+#[test]
+fn c3_render_unrolls_tempo_map_on_repeats() {
+    let sr = 44100_u32;
+    let mut bank = SampleBank::new(sr);
+    // 10ms click waveform at ("piano", 12) (note_id=1, row_y=5 => semi 12)
+    let click: Vec<f32> = (0..(sr as usize / 100))
+        .map(|i| (2.0 * std::f32::consts::PI * 880.0 * (i as f32) / (sr as f32)).sin() * 0.8)
+        .collect();
+    bank.insert_sample("piano", 12, click);
+
+    let mut proj = GMSUProject::new(480, 120.0);
+    // 120 BPM at tick 0, switches to 240 BPM at tick 960 inside a 16-step (0..1920) loop.
+    proj.tempo_map = vec![(0, 500_000), (960, 250_000)];
+    proj.duration_ticks = 1920;
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        0,
+        100,
+        60,
+        100,
+        Some("other"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        960,
+        120,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        1800,
+        120,
+        2,
+        ID_REPEAT_END as i32,
+        0,
+        100,
+        60,
+        100,
+        Some("other"),
+        None,
+    ));
+
+    // Pass 1: 0..960 @ 120 BPM (1.0s), 960..1920 @ 240 BPM (0.5s) -> pass 2 starts at 1.5s.
+    // Pass 2: 1920..2880 @ 120 BPM (1.0s) -> 4th note onset at 2.5s (NOT 2.0s).
+    let rendered = try_render_gmsu_events(&proj, &bank, 0, None, Some(120)).unwrap();
+    let window_peak = |sec: f64| -> f32 {
+        let center = (sec * (sr as f64)).round() as usize;
+        let lo = center.saturating_sub(200);
+        let hi = (center + 600).min(rendered.stereo_interleaved.len() / 2);
+        (lo..hi)
+            .map(|f| rendered.stereo_interleaved[f * 2].abs())
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(window_peak(0.0) > 0.1, "pass 1 note 1 at 0.0s");
+    assert!(window_peak(1.0) > 0.1, "pass 1 note 2 at 1.0s");
+    assert!(window_peak(1.5) > 0.1, "pass 2 note 1 at 1.5s");
+    assert!(
+        window_peak(2.0) < 1e-4,
+        "2.0s should be silent (pass 2 must reset to 120 BPM)"
+    );
+    assert!(window_peak(2.5) > 0.1, "pass 2 note 2 at 2.5s");
+
+    // Slice covering pass 2 first half (1920..2880) must measure 1.0s (120 BPM), not 0.5s (240 BPM).
+    let slice = try_render_gmsu_slice_pcm(
+        &proj,
+        &bank,
+        SliceRenderOptions {
+            start_tick: 1920,
+            duration_ticks: Some(960),
+            step_ticks: Some(120),
+            inclusive_end: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((slice.duration_seconds - 1.0).abs() < 1e-3);
+    assert_eq!(slice.events_count, 1);
+}
+
+#[test]
+fn h13_render_gmsu_accepts_cell_type_zero_audio_gear_and_clamps_volume() {
+    let sr = 44100_u32;
+    let mut bank = SampleBank::new(sr);
+    let tone: Vec<f32> = (0..(sr as usize / 10))
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.5)
+        .collect();
+    bank.insert_sample("piano", 12, tone);
+
+    let mut gd = [0u8; 10];
+    gd[0] = 1; // piano
+    gd[1] = 5; // row_y 5 -> semi 12
+
+    let make_proj = |vol_pct: i32| {
+        let mut p = GMSUProject::new(480, 120.0);
+        // cell_type = 0 with note_id = ID_AUDIO_GEAR and populated gear_data
+        p.events.push(GMSUEvent::new(
+            0,
+            120,
+            0,
+            ID_AUDIO_GEAR as i32,
+            0,
+            vol_pct,
+            60,
+            vol_pct,
+            Some("piano"),
+            Some(&gd),
+        ));
+        p
+    };
+
+    let r_zero = try_render_gmsu_events(&make_proj(0), &bank, 0, None, Some(120)).unwrap();
+    let peak_zero = r_zero
+        .stereo_interleaved
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        peak_zero > 1e-4,
+        "cell_type=0 AudioGear with vol_pct=0 should clamp to 1 and be audible"
+    );
+
+    let r_100 = try_render_gmsu_events(&make_proj(100), &bank, 0, None, Some(120)).unwrap();
+    let r_200 = try_render_gmsu_events(&make_proj(200), &bank, 0, None, Some(120)).unwrap();
+    assert_eq!(r_100.stereo_interleaved, r_200.stereo_interleaved);
+}
+
+#[test]
+fn h14_fallback_synth_c_tuning_unison_across_instruments() {
+    let expected = [
+        ("piano", 60),
+        ("bass", 24),
+        ("flute", 72),
+        ("sax", 48),
+        ("violin", 60),
+        ("guitar", 48),
+        ("eguitar", 48),
+        ("lyre", 60),
+        ("trumpet", 60),
+        ("spooky", 60),
+        ("festive", 60),
+    ];
+
+    let sr = 44100_u32;
+    for &(ikey, expected_midi) in &expected {
+        assert_eq!(
+            fallback_base_midi_by_key(ikey) + 1,
+            expected_midi,
+            "base midi for {ikey}"
+        );
+        assert_eq!(expected_midi % 12, 0, "{ikey} semi=1 must be C");
+
+        let wav = synthesize_fallback(ikey, 1, sr);
+        // Check fundamental DFT magnitude at expected C vs +-1 semitone
+        let dft_mag = |midi: i32| -> f64 {
+            let freq = 440.0 * 2.0_f64.powf((midi - 69) as f64 / 12.0);
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (i, &s) in wav.iter().enumerate() {
+                let ang = 2.0 * std::f64::consts::PI * freq * (i as f64) / (sr as f64);
+                re += (s as f64) * ang.cos();
+                im += (s as f64) * ang.sin();
+            }
+            re.hypot(im)
+        };
+        let mag_c = dft_mag(expected_midi);
+        let mag_flat = dft_mag(expected_midi - 1);
+        let mag_sharp = dft_mag(expected_midi + 1);
+        assert!(
+            mag_c > mag_flat * 1.8 && mag_c > mag_sharp * 1.8,
+            "{ikey} fallback semi=1 peaked off-C: c={mag_c}, flat={mag_flat}, sharp={mag_sharp}"
+        );
+    }
+}
+
+#[test]
+fn h15_ola_loop_crossfade_preserves_phase_and_amplitude() {
+    let sr = 44100_u32;
+    let sr_f = sr as f64;
+    // 1.0s pure 440 Hz sine wave (wind/bowed "flute" uses 0.25 decay rate)
+    let sine_440: Vec<f32> = (0..sr as usize)
+        .map(|i| (2.0 * std::f64::consts::PI * 440.0 * (i as f64) / sr_f).sin() as f32)
+        .collect();
+    let shaped = shape_waveform_for_duration(&sine_440, "flute", 1920, 120, 0.5 / 480.0, sr);
+    assert!(shaped.len() > sine_440.len());
+
+    // Measure 10ms RMS across the looped sustain region (0.45s .. 1.85s)
+    let win = (0.010 * sr_f) as usize;
+    let start_f = (0.45 * sr_f) as usize;
+    let end_f = (1.85 * sr_f) as usize;
+    let mut min_ratio = f32::MAX;
+    for pos in (start_f..end_f).step_by(win / 2) {
+        let rms = (shaped[pos..pos + win]
+            .iter()
+            .map(|&s| s * s)
+            .sum::<f32>()
+            / (win as f32))
+            .sqrt();
+        // Sine RMS is 1/sqrt(2) * exp(-0.25 * (t - 0.5))
+        let t_sus = (((pos + win / 2) as f64 / sr_f) - 0.5).max(0.0) as f32;
+        let expected_rms = std::f32::consts::FRAC_1_SQRT_2 * (-0.25 * t_sus).exp();
+        let ratio = rms / expected_rms;
+        min_ratio = min_ratio.min(ratio);
+    }
+    assert!(
+        min_ratio > 0.85,
+        "OLA loop should not suffer phase-cancellation dip, min_ratio={min_ratio}"
+    );
+
+    // Also verify bass uses plucked 0.65 decay rather than 0.25 wind/bowed decay
+    let shaped_bass = shape_waveform_for_duration(&sine_440, "bass", 1920, 120, 0.5 / 480.0, sr);
+    let probe = (1.5 * sr_f) as usize;
+    let bass_rms = (shaped_bass[probe..probe + win]
+        .iter()
+        .map(|&s| s * s)
+        .sum::<f32>()
+        / (win as f32))
+        .sqrt();
+    let flute_rms = (shaped[probe..probe + win]
+        .iter()
+        .map(|&s| s * s)
+        .sum::<f32>()
+        / (win as f32))
+        .sqrt();
+    assert!(
+        bass_rms < flute_rms * 0.8,
+        "bass should decay faster (0.65) than flute (0.25): bass={bass_rms}, flute={flute_rms}"
+    );
+}
+
+#[test]
+fn m8_fallback_and_renders_fade_cleanly_to_zero() {
+    let sr = 44100_u32;
+    for (ikey, semi) in [("piano", 1), ("flute", 1), ("drum", 3), ("drum", 6)] {
+        let wav = synthesize_fallback(ikey, semi, sr);
+        assert_eq!(*wav.last().unwrap(), 0.0, "{ikey} semi={semi} must end at 0.0");
+    }
+
+    // Long 4.0s sample ringing past +2.2s render tail & past slice tail_sec > 0.0
+    let mut bank = SampleBank::new(sr);
+    let long_wav = vec![0.4_f32; (sr as usize) * 4];
+    bank.insert_sample("piano", 12, long_wav);
+
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+
+    let full = try_render_gmsu_events(&proj, &bank, 0, None, Some(120)).unwrap();
+    let n = full.stereo_interleaved.len();
+    assert_eq!(full.stereo_interleaved[n - 2], 0.0);
+    assert_eq!(full.stereo_interleaved[n - 1], 0.0);
+
+    let slice_tail = try_render_gmsu_slice_pcm(
+        &proj,
+        &bank,
+        SliceRenderOptions {
+            start_tick: 0,
+            duration_ticks: Some(480),
+            tail_sec: 0.5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tail_pcm = slice_tail.to_pcm();
+    let last_l = i16::from_le_bytes([tail_pcm[tail_pcm.len() - 4], tail_pcm[tail_pcm.len() - 3]]);
+    let last_r = i16::from_le_bytes([tail_pcm[tail_pcm.len() - 2], tail_pcm[tail_pcm.len() - 1]]);
+    assert_eq!((last_l, last_r), (0, 0));
+
+    let mut grid = vec![vec![Cell::Note(0); 2]; STAFF_ROWS];
+    grid[5][0] = Cell::Note(1);
+    let gmsf = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: 2,
+        rows: STAFF_ROWS,
+        grid,
+        metadata: String::new(),
+    };
+    let gmsf_res = try_render_gmsf_grid(&gmsf, &bank, 0).unwrap();
+    let gn = gmsf_res.stereo_interleaved.len();
+    assert_eq!(gmsf_res.stereo_interleaved[gn - 2], 0.0);
+    assert_eq!(gmsf_res.stereo_interleaved[gn - 1], 0.0);
+}
+
+#[test]
+fn m9_shaped_cache_distinguishes_staccato_and_sustain_across_tempo_change() {
+    let sr = 44100_u32;
+    let mut bank = SampleBank::new(sr);
+    // 0.10s sine wave at ("piano", 12)
+    let short_base: Vec<f32> = (0..(sr as usize / 10))
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.6)
+        .collect();
+    bank.insert_sample("piano", 12, short_base);
+
+    let mut proj = GMSUProject::new(480, 60.0);
+    // 60 BPM (1_000_000 us/qn) -> 240 BPM (250_000 us/qn) at tick 960
+    proj.tempo_map = vec![(0, 1_000_000), (960, 250_000)];
+    // Note 1 at tick 0: staccato (dt=60 < st=120), 60 BPM => 0.125s = 5512 frames
+    proj.events.push(GMSUEvent::new(
+        0,
+        60,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+    // Note 2 at tick 960 (t = 2.0s): sustain (dt=240 > st=120), 240 BPM => 0.125s = 5512 frames
+    // Must OLA-loop past 0.10s (up to 0.125s + 0.065s = 0.190s) instead of reusing Note 1's 0.10s clip!
+    proj.events.push(GMSUEvent::new(
+        960,
+        240,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+
+    let rendered = try_render_gmsu_events(&proj, &bank, 0, None, Some(120)).unwrap();
+    // At t = 2.0s + 0.13s = 2.13s, Note 2 is sustaining via OLA loop (> 0.10s base_wav length)
+    let probe_start = (2.13 * (sr as f64)) as usize;
+    let probe_end = (2.15 * (sr as f64)) as usize;
+    let sustain_peak = (probe_start..probe_end)
+        .map(|f| rendered.stereo_interleaved[f * 2].abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        sustain_peak > 0.02,
+        "sustained note across tempo change should not reuse staccato cache, peak={sustain_peak}"
+    );
+}
+
+#[test]
+fn l2_and_l3_riff_rejects_bad_bit_depth_and_target_sr_and_rounds_pcm16() {
+    // Unsupported PCM bit depths (12, 20, 64)
+    for bits in [12_u16, 20, 64] {
+        let wav = build_wav(1, 1, 44100, bits, &[0; 16], &[], &[]);
+        assert!(
+            matches!(
+                decode_riff_wav_bytes(&wav, 44100),
+                Err(AudioError::UnsupportedFormat(_))
+            ),
+            "bit depth {bits} should be rejected"
+        );
+    }
+
+    // Invalid target_sr (0 and < MIN_WAV_SAMPLE_RATE)
+    let valid_wav = build_wav(1, 1, 44100, 16, &[0, 0, 0, 0], &[], &[]);
+    for bad_sr in [0_u32, 999] {
+        assert!(
+            matches!(
+                decode_riff_wav_bytes(&valid_wav, bad_sr),
+                Err(AudioError::InvalidInput(_))
+            ),
+            "target_sr={bad_sr} should be rejected"
+        );
+    }
+
+    // L3: round-to-nearest eliminates 2-LSB zero dead-zone around +-0.6 LSB
+    let small = [0.6_f32 / 32767.0, -0.6_f32 / 32767.0];
+    let pcm = f32_to_pcm16_bytes(&small);
+    let q0 = i16::from_le_bytes([pcm[0], pcm[1]]);
+    let q1 = i16::from_le_bytes([pcm[2], pcm[3]]);
+    assert_eq!((q0, q1), (1, -1));
 }

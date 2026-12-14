@@ -262,7 +262,7 @@ pub const SCHEMA_ENUMS: [(&str, &[&str]); 7] = [
     ("quantizer.quant_mode", &["round", "floor"]),
     ("compact5.tempo_mode", &["uniform", "segmented", "elastic"]),
     ("compact5.gap_mode", &["rhythm_safe", "sliding", "horizontal"]),
-    ("compact5.balance_mode", &["dynamic", "loops", "hcomp", "custom"]),
+    ("compact5.balance_mode", &["dynamic", "manual", "loops", "hcomp", "custom"]),
 ];
 
 pub fn schema_int_bounds(full_key: &str) -> Option<(i64, i64)> {
@@ -331,8 +331,10 @@ pub fn validate_value_for_key(full_key: &str, default_val: &Value, candidate: &V
                 if let Some(iv) = candidate.as_i64() {
                     return Value::from(iv.clamp(0, 127));
                 }
-                if candidate.is_string() {
-                    return candidate.clone();
+                if let Some(s) = candidate.as_str() {
+                    if matches!(s, "auto" | "default" | "keep") {
+                        return Value::String(s.to_string());
+                    }
                 }
                 return default_val.clone();
             }
@@ -361,7 +363,9 @@ pub fn validate_value_for_key(full_key: &str, default_val: &Value, candidate: &V
             if arr.is_empty() {
                 return default_val.clone();
             }
-            let all_pos_ints = arr.iter().all(|x| matches!(x.as_i64(), Some(v) if v > 0));
+            let all_pos_ints = arr
+                .iter()
+                .all(|x| matches!(x.as_i64(), Some(v) if v > 0 && v <= u32::MAX as i64));
             if !all_pos_ints {
                 return default_val.clone();
             }
@@ -490,8 +494,15 @@ impl AppSettings {
         self.project_defaults.new_cols = self.project_defaults.new_cols.clamp(1, 100000);
         self.project_defaults.vel_tolerance = self.project_defaults.vel_tolerance.clamp(0, 50);
         self.project_defaults.world_limit = self.project_defaults.world_limit.clamp(1, 100000);
-        if let BaseMidiSetting::Fixed(ref mut v) = self.project_defaults.base_midi {
-            *v = (*v).clamp(0, 127);
+        match self.project_defaults.base_midi {
+            BaseMidiSetting::Fixed(ref mut v) => {
+                *v = (*v).clamp(0, 127);
+            }
+            BaseMidiSetting::Mode(ref s) => {
+                if !matches!(s.as_str(), "auto" | "default" | "keep") {
+                    self.project_defaults.base_midi = def.project_defaults.base_midi;
+                }
+            }
         }
 
         // Quantizer

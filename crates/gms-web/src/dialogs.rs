@@ -72,12 +72,23 @@ pub struct NewSongDialogState {
 
 impl Default for NewSongDialogState {
     fn default() -> Self {
+        Self::from_settings(&AppSettings::default())
+    }
+}
+
+impl NewSongDialogState {
+    pub fn from_settings(s: &AppSettings) -> Self {
         Self {
             open: false,
-            cols: 100,
-            bpm: 120,
-            ppqn: 480,
+            cols: s.project_defaults.new_cols.clamp(1, 10000),
+            bpm: s.project_defaults.bpm.clamp(1, 1000) as u16,
+            ppqn: s.project_defaults.ppqn.clamp(24, 1920) as u16,
         }
+    }
+
+    pub fn open_with(&mut self, s: &AppSettings) {
+        *self = Self::from_settings(s);
+        self.open = true;
     }
 }
 
@@ -1335,7 +1346,20 @@ fn show_about_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_window_title;
+    use super::{truncate_window_title, NewSongDialogState};
+    use gms_core_public::settings::AppSettings;
+
+    #[test]
+    fn new_song_dialog_initializes_from_settings() {
+        let mut s = AppSettings::default();
+        s.project_defaults.new_cols = 256;
+        s.project_defaults.bpm = 148;
+        s.project_defaults.ppqn = 960;
+        let st = NewSongDialogState::from_settings(&s);
+        assert_eq!(st.cols, 256);
+        assert_eq!(st.bpm, 148);
+        assert_eq!(st.ppqn, 960);
+    }
 
     #[test]
     fn truncate_window_title_preserves_short_titles() {

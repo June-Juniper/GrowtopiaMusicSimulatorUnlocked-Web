@@ -276,7 +276,7 @@ pub fn serialize_gmsf_bytes(
     let rows = grid.len();
     let cols_i = cols.min(65535);
     let rows_i = rows.min(65535);
-    let bpm_i = bpm.clamp(1, 65535);
+    let bpm_i = bpm.clamp(1, 1000);
     let gear_id_i = audio_gear_id.clamp(1, 255);
 
     for (r, row) in grid.iter().take(rows_i).enumerate() {

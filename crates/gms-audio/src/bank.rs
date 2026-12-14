@@ -7,6 +7,7 @@ use gms_core_public::registry::{note_id_to_instrument_key, GT_REGISTRY, STAFF_RO
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+use crate::dsp::apply_power_fadeout;
 use crate::error::AudioError;
 use crate::riff::{
     decode_riff_wav_bytes, linear_resample_interp, prefix_to_inst_key, MAX_SAMPLE_FRAMES,
@@ -108,6 +109,26 @@ pub fn default_base_midi_by_key(ikey: &str) -> i32 {
         "spooky" => 50,
         "festive" => 50,
         _ => 50,
+    }
+}
+
+/// C-aligned BaseMIDI for procedural fallback synthesis so `semi = 1` (`'c'`)
+/// matches the octave and C-tuning of `assets/notes.zip` across instruments.
+pub fn fallback_base_midi_by_key(ikey: &str) -> i32 {
+    match ikey {
+        "piano" | "other" => 59,
+        "bass" => 23,
+        "drum" => 0,
+        "sax" => 47,
+        "flute" => 71,
+        "guitar" | "spanish_guitar" => 47,
+        "violin" => 59,
+        "lyre" => 59,
+        "eguitar" | "electric_guitar" => 47,
+        "trumpet" | "mexican_trumpet" => 59,
+        "spooky" => 59,
+        "festive" => 59,
+        _ => 59,
     }
 }
 
@@ -335,9 +356,17 @@ impl SplitMix64 {
     }
 }
 
+fn apply_fallback_end_fade(out: &mut [f32], sr: f64) {
+    if out.len() >= 2 {
+        let fade_len = ((0.012 * sr) as usize).max(2).min(out.len());
+        let start = out.len() - fade_len;
+        apply_power_fadeout(&mut out[start..], 1.5);
+    }
+}
+
 /// Exact port of `GrowtopiaAudioEngine._synthesize_fallback(ikey, semi)`:
 /// - Procedural drums for `ikey == "drum"` (`0..=6`)
-/// - 4-harmonic additive synthesizer with 8ms attack and exponential decay for melodic keys.
+/// - 4-harmonic additive synthesizer with 8ms attack, exponential decay, and clean end fadeout.
 pub fn synthesize_fallback(inst_key: &str, semi: i32, sample_rate: u32) -> Vec<f32> {
     let sr = sample_rate.max(1) as f64;
     if inst_key == "drum" {
@@ -354,6 +383,7 @@ pub fn synthesize_fallback(inst_key: &str, semi: i32, sample_rate: u32) -> Vec<f
                 prev_n = cur_n;
                 out.push(hp * (-t * 3.8_f32).exp() * 0.5_f32);
             }
+            apply_fallback_end_fade(&mut out, sr);
             return out;
         }
 
@@ -405,14 +435,18 @@ pub fn synthesize_fallback(inst_key: &str, semi: i32, sample_rate: u32) -> Vec<f
             }
             _ => unreachable!(),
         }
+        apply_fallback_end_fade(&mut out, sr);
         return out;
     }
 
-    let base_midi = default_base_midi_by_key(inst_key) + semi;
+    let base_midi = fallback_base_midi_by_key(inst_key) + semi;
     let freq = 440.0_f64 * 2.0_f64.powf(((base_midi - 69) as f64) / 12.0);
     let dur = 0.65_f64;
     let n = (sr * dur) as usize;
-    let decay_rate = if matches!(inst_key, "piano" | "lyre" | "guitar") {
+    let decay_rate = if matches!(
+        inst_key,
+        "piano" | "lyre" | "guitar" | "spanish_guitar" | "bass"
+    ) {
         5.5_f32
     } else {
         2.8_f32
@@ -431,5 +465,6 @@ pub fn synthesize_fallback(inst_key: &str, semi: i32, sample_rate: u32) -> Vec<f
             + 0.04_f32 * (4.0_f32 * tau_f * t).sin();
         out.push(w * attack * decay * 0.45_f32);
     }
+    apply_fallback_end_fade(&mut out, sr);
     out
 }

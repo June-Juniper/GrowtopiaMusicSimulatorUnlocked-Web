@@ -36,11 +36,12 @@ pub fn validate_midi_bytes(bytes: &[u8]) -> Result<(), String> {
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use gms_audio::render::SliceRenderOptions;
 use gms_core_public::codecs::gmsf_io::GMSFProject;
-use gms_core_public::codecs::unroll::resolve_project_step_ticks;
+use gms_core_public::codecs::unroll::{resolve_project_step_ticks, try_unroll_gmsu_events};
 use gms_core_public::models::cells::Cell;
 use gms_core_public::models::gmsu::GMSUProject;
 use gms_core_public::registry::{
-    GT_ROW_NOTE_LETTERS, ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, STAFF_ROWS,
+    DRUM_MIDI_NOTES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_ROW_NOTE_LETTERS, ID_REPEAT_END,
+    ID_REPEAT_START, INSTRUMENT_KEYS, STAFF_ROWS,
 };
 use gms_renderer::import_canvases::{
     show_collision_heatmap, show_mini_roll, show_pitch_matrix, HeatmapData, MiniRollData,
@@ -451,26 +452,45 @@ impl MidiImportState {
         });
     }
 
+    pub fn has_track_overrides(&self) -> bool {
+        self.tracks.iter().any(|t| {
+            t.solo
+                || t.muted
+                || t.config.enabled != (t.analysis.note_count > 0)
+                || t.config.gt_instrument != t.analysis.suggested_gt_instrument
+                || !t.use_auto_base_midi
+                || t.config.octave_shift != 0
+                || t.config.semitone_shift != 0
+                || t.config.force_gear
+                || t.config.normalize_velocity
+                || (t.config.volume_scale - 1.0).abs() >= 1e-6
+        })
+    }
+
     fn build_stage_request(&self) -> ImportStageRequest {
-        let any_solo = self.tracks.iter().any(|t| t.solo);
-        let track_configs: Vec<TrackImportConfigDto> = self
-            .tracks
-            .iter()
-            .map(|t| {
-                let mut cfg = t.config.clone();
-                cfg.enabled = if any_solo {
-                    t.solo && !t.muted && t.config.enabled
-                } else {
-                    !t.muted && t.config.enabled
-                };
-                cfg.base_midi = if t.use_auto_base_midi {
-                    None
-                } else {
-                    Some(t.fixed_base_midi)
-                };
-                cfg
-            })
-            .collect();
+        let track_configs: Vec<TrackImportConfigDto> =
+            if self.prefer_sideband && !self.has_track_overrides() {
+                Vec::new()
+            } else {
+                let any_solo = self.tracks.iter().any(|t| t.solo);
+                self.tracks
+                    .iter()
+                    .map(|t| {
+                        let mut cfg = t.config.clone();
+                        cfg.enabled = if any_solo {
+                            t.solo && !t.muted && t.config.enabled
+                        } else {
+                            !t.muted && t.config.enabled
+                        };
+                        cfg.base_midi = if t.use_auto_base_midi {
+                            None
+                        } else {
+                            Some(t.fixed_base_midi)
+                        };
+                        cfg
+                    })
+                    .collect()
+            };
 
         ImportStageRequest {
             midi_base64: self.midi_b64.clone(),
@@ -1140,7 +1160,8 @@ pub fn show_midi_import_dialog(
                 {
                     if let Some(ref proj) = state.staged_project {
                         let st = resolve_project_step_ticks(proj, None).max(1);
-                        let start_tick = state.viewport_col_start.saturating_mul(st);
+                        let start_tick =
+                            resolve_slice_audition_start_tick(proj, state.viewport_col_start, st);
                         let ppqn = (proj.ppqn as u32).max(24);
                         let four_bars_ticks = ppqn.saturating_mul(16);
                         let bpm = (proj.bpm as f64).clamp(1.0, 1000.0);
@@ -1351,16 +1372,12 @@ fn show_import_viewport_column(
                 })
                 .inner;
             if let Some(hit) = hit {
-                let row_y = match hit.pitch_class {
-                    0 | 1 => 6,
-                    2 | 3 => 5,
-                    4 => 4,
-                    5 | 6 => 3,
-                    7 | 8 => 2,
-                    9 | 10 => 1,
-                    _ => 0,
-                };
-                let nid = instrument_key_to_default_note_id(&hit.instrument_key, hit.pitch_class);
+                let (nid, row_y) = resolve_pitch_matrix_audition(
+                    state.staged_project.as_ref(),
+                    &state.mini_notes,
+                    &hit.instrument_key,
+                    hit.pitch_class,
+                );
                 let mut eng = audio.borrow_mut();
                 eng.resume_on_gesture();
                 eng.audition_cell(nid, row_y, 100, None, None, None, None);
@@ -1458,6 +1475,11 @@ fn show_import_sheet_preview(
     let row_h = ((rect.height() - header_h - 4.0) / STAFF_ROWS as f32).clamp(12.0, 26.0);
 
     // Row labels
+    let drum_order = if state.legacy_drums {
+        DRUM_ROWS_LEGACY_BUGGY
+    } else {
+        DRUM_ROWS_FIXED
+    };
     for r in 0..STAFF_ROWS {
         let y0 = rect.top() + header_h + r as f32 * row_h;
         let lbl_rect = Rect::from_min_max(
@@ -1476,8 +1498,8 @@ fn show_import_sheet_preview(
             Stroke::new(1.0_f32, hex("#1a242d")),
             StrokeKind::Inside,
         );
-        let label = if r >= 7 {
-            format!("{} / {}", GT_ROW_NOTE_LETTERS[r], DRUM_NAMES[r - 7])
+        let label = if let Some(d_idx) = drum_order.iter().position(|&dr| dr == r) {
+            format!("{} / {}", GT_ROW_NOTE_LETTERS[r], DRUM_NAMES[d_idx])
         } else {
             GT_ROW_NOTE_LETTERS[r].to_string()
         };
@@ -1955,6 +1977,208 @@ fn instrument_key_to_default_note_id(ikey: &str, pitch_class: u8) -> u8 {
         "eguitar" => if is_sharp { 30 } else { 29 },
         "trumpet" => if is_sharp { 33 } else { 32 },
         _ => 1,
+    }
+}
+
+/// Maps compressed source-column viewport position to the first corresponding unrolled tick
+/// when repeat markers exist in `proj`.
+pub fn resolve_slice_audition_start_tick(
+    proj: &GMSUProject,
+    viewport_col_start: u32,
+    st: u32,
+) -> u32 {
+    let step_ticks = st.max(1);
+    if let Ok((_, col_timeline, _)) = try_unroll_gmsu_events(proj, 0, None, Some(step_ticks)) {
+        if !col_timeline.is_empty() {
+            let target = viewport_col_start as usize;
+            let unrolled_step = col_timeline
+                .iter()
+                .position(|&c| c == target)
+                .or_else(|| col_timeline.iter().position(|&c| c >= target))
+                .unwrap_or_else(|| col_timeline.len().saturating_sub(1));
+            return (unrolled_step as u32).saturating_mul(step_ticks);
+        }
+    }
+    viewport_col_start.saturating_mul(step_ticks)
+}
+
+fn remap_gm_drum_to_gt_note(midi_note: i32) -> u8 {
+    match midi_note {
+        36 | 38 | 42 | 46 | 41 | 43 | 49 => midi_note as u8,
+        35 => 36,
+        37 | 39 | 40 => 38,
+        44 | 69 | 70 | 73 | 74 | 75 => 42,
+        51 | 53 | 59 | 71 | 72 => 46,
+        45 | 47 | 62..=68 | 78 => 41,
+        48 | 50 | 60 | 61 | 76 | 77 | 79 => 43,
+        52 | 54..=58 | 80 | 81 => 49,
+        n if n < 37 => 36,
+        n if n <= 40 => 38,
+        _ => 49,
+    }
+}
+
+/// Resolves `(note_id, row_y)` for clicking a cell in the 12xN PitchMatrix.
+/// Maps GM drum pitches via `remap_gm_drum_to_gt_note` + `DRUM_ROWS_FIXED` so Kick plays Kick.
+pub fn resolve_pitch_matrix_audition(
+    staged_project: Option<&GMSUProject>,
+    mini_notes: &[MiniRollNote],
+    instrument_key: &str,
+    pitch_class: u8,
+) -> (u8, u8) {
+    if instrument_key == "drum" {
+        let gm_midi = staged_project
+            .and_then(|p| {
+                p.events
+                    .iter()
+                    .find(|e| e.key == "drum" && (e.raw_midi % 12) == pitch_class)
+                    .map(|e| e.raw_midi)
+            })
+            .or_else(|| {
+                mini_notes
+                    .iter()
+                    .find(|n| n.instrument_key == "drum" && (n.raw_midi % 12) == pitch_class)
+                    .map(|n| n.raw_midi)
+            })
+            .or_else(|| DRUM_MIDI_NOTES.iter().copied().find(|&m| m % 12 == pitch_class))
+            .unwrap_or(36u8.saturating_add(pitch_class));
+        let target_drum = remap_gm_drum_to_gt_note(gm_midi as i32);
+        let d_idx = DRUM_MIDI_NOTES
+            .iter()
+            .position(|&d| d == target_drum)
+            .unwrap_or(0);
+        return (7, DRUM_ROWS_FIXED[d_idx] as u8);
+    }
+
+    let row_y = match pitch_class {
+        0 | 1 => 6,
+        2 | 3 => 5,
+        4 => 4,
+        5 | 6 => 3,
+        7 | 8 => 2,
+        9 | 10 => 1,
+        _ => 0,
+    };
+    let nid = instrument_key_to_default_note_id(instrument_key, pitch_class);
+    (nid, row_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gms_core_public::models::gmsu::GMSUEvent;
+    use gms_core_public::registry::DRUM_PITCHES;
+
+    #[test]
+    fn sideband_sends_empty_track_configs_until_user_edits_track() {
+        let mut st = MidiImportState::open_for_file(
+            "test.mid".to_string(),
+            Vec::new(),
+            &ApiClient::default(),
+            &egui::Context::default(),
+        );
+        st.prefer_sideband = true;
+        let a = TrackAnalysisDto {
+            track_idx: 0,
+            track_name: "Piano".to_string(),
+            channel: 0,
+            gm_program: 0,
+            note_count: 10,
+            min_pitch: 60,
+            max_pitch: 72,
+            avg_pitch: 66.0,
+            polyphony_max: 2,
+            is_drum: false,
+            suggested_gt_instrument: "piano".to_string(),
+            suggested_base_midi: 50,
+            suggested_role: "Lead".to_string(),
+        };
+        st.tracks.push(TrackImportRow {
+            analysis: a,
+            config: TrackImportConfigDto {
+                track_idx: 0,
+                enabled: true,
+                gt_instrument: "piano".to_string(),
+                ..Default::default()
+            },
+            solo: false,
+            muted: false,
+            use_auto_base_midi: true,
+            fixed_base_midi: 50,
+        });
+
+        assert!(st.build_stage_request().track_configs.is_empty());
+
+        st.tracks[0].config.octave_shift = 1;
+        assert_eq!(st.build_stage_request().track_configs.len(), 1);
+
+        st.tracks[0].config.octave_shift = 0;
+        assert!(st.build_stage_request().track_configs.is_empty());
+
+        st.prefer_sideband = false;
+        assert_eq!(st.build_stage_request().track_configs.len(), 1);
+    }
+
+    #[test]
+    fn slice_audition_maps_compressed_column_to_unrolled_tick() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        let st = 120u32;
+        // Col 0: note; Col 1-2: repeat stack (compresses 6 empty steps); Col 3: target note.
+        proj.events.push(GMSUEvent::new(0, 120, 0, 1, 6, 100, 60, 127, Some("piano"), None));
+        for r in 11..=13 {
+            proj.events.push(GMSUEvent::new(
+                (st * 1) as i64,
+                120,
+                2,
+                ID_REPEAT_START as i32,
+                r,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ));
+            proj.events.push(GMSUEvent::new(
+                (st * 2) as i64,
+                120,
+                2,
+                ID_REPEAT_END as i32,
+                r,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ));
+        }
+        proj.events.push(GMSUEvent::new(
+            (st * 3) as i64,
+            120,
+            0,
+            1,
+            6,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+        proj.duration_ticks = st * 4;
+
+        let (_, tl, _) = try_unroll_gmsu_events(&proj, 0, None, Some(st)).unwrap();
+        let expected_step = tl.iter().position(|&c| c == 3).unwrap() as u32;
+        assert!(expected_step > 3);
+        assert_eq!(
+            resolve_slice_audition_start_tick(&proj, 3, st),
+            expected_step * st
+        );
+    }
+
+    #[test]
+    fn pitch_matrix_drum_audition_maps_kick_to_kick_row() {
+        let (nid, row_y) = resolve_pitch_matrix_audition(None, &[], "drum", 0);
+        assert_eq!(nid, 7);
+        assert_eq!(DRUM_PITCHES[row_y as usize], 0); // 0 = Kick, not 6 = Crash
     }
 }
 
