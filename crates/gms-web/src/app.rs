@@ -81,6 +81,7 @@ struct UndoSnapshot {
     multi_indices: Vec<usize>,
     range_start_tick: u32,
     range_end_tick: u32,
+    c5_pinned_ranges: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +259,8 @@ pub struct GmsWebStudioApp {
     c5_recal_bpm: bool,
     c5_fallback: bool,
     c5_strict_payoff: bool,
+    c5_selected_range_only: bool,
+    c5_pinned_ranges: Vec<(u32, u32)>,
     c5_report_text: String,
     c5_leaderboard: Vec<CompactTrackResultDto>,
 
@@ -306,6 +309,61 @@ impl GmsWebStudioApp {
             adapter_name = format!("{} ({:?})", info.name, info.backend);
         }
 
+        let theme = if settings.ui.theme.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        apply_theme(&cc.egui_ctx, theme);
+
+        let app = Self::build_initial_state(
+            settings,
+            api,
+            audio,
+            adapter_name,
+            cc.egui_ctx.clone(),
+        );
+        let inbox = app.inbox.clone();
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx_c = cc.egui_ctx.clone();
+            let inbox_c = inbox;
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(rec) = load_autosave().await {
+                    inbox_c.borrow_mut().push(AppAsyncMsg::AutosaveRestored(rec));
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (load_autosave, inbox);
+
+        app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let mut settings = AppSettings::default();
+        settings.validate();
+        let api = ApiClient::default();
+        let audio = WebAudioEngine::new(settings.audio.sample_rate);
+        Self::build_initial_state(
+            settings,
+            api,
+            audio,
+            "Test".to_string(),
+            egui::Context::default(),
+        )
+    }
+
+    fn build_initial_state(
+        settings: AppSettings,
+        api: ApiClient,
+        audio: Rc<RefCell<WebAudioEngine>>,
+        adapter_name: String,
+        egui_ctx: egui::Context,
+    ) -> Self {
         let ppqn = settings.project_defaults.ppqn.clamp(24, 1920) as u16;
         let bpm = settings.project_defaults.bpm.clamp(1, 1000) as u16;
         let cols = settings.project_defaults.new_cols.clamp(1, 10000);
@@ -323,7 +381,6 @@ impl GmsWebStudioApp {
         } else {
             ThemeMode::Dark
         };
-        apply_theme(&cc.egui_ctx, theme);
 
         let mut vp = SequencerViewportState {
             theme,
@@ -439,6 +496,8 @@ impl GmsWebStudioApp {
             c5_recal_bpm: settings.compact5.recalibrate_bpm,
             c5_fallback: settings.compact5.fallback_compaction,
             c5_strict_payoff: settings.compact5.strict_payoff,
+            c5_selected_range_only: false,
+            c5_pinned_ranges: Vec::new(),
             c5_report_text: "Ready. Run Compress or Auto-Fit Sheet to see length savings, repeat loops, and any dropped notes.".to_string(),
             c5_leaderboard: Vec::new(),
             dialogs: StudioDialogs {
@@ -447,9 +506,9 @@ impl GmsWebStudioApp {
             },
             legal: LegalDialogState::new(),
             midi_import: None,
-            inbox: inbox.clone(),
+            inbox,
             imported_settings_slot: Rc::new(RefCell::new(None)),
-            egui_ctx: cc.egui_ctx.clone(),
+            egui_ctx,
             mobile_inspector_open: false,
             mobile_edit_bar_open: false,
             multi_touch_active: false,
@@ -469,21 +528,6 @@ impl GmsWebStudioApp {
         app.sync_snap_division();
         app.sync_draw_duration_preset();
         app.sync_ui_from_project();
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let ctx_c = cc.egui_ctx.clone();
-            let inbox_c = inbox;
-            wasm_bindgen_futures::spawn_local(async move {
-                if let Ok(rec) = load_autosave().await {
-                    inbox_c.borrow_mut().push(AppAsyncMsg::AutosaveRestored(rec));
-                    ctx_c.request_repaint();
-                }
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = load_autosave;
-
         app
     }
 
@@ -613,14 +657,19 @@ impl GmsWebStudioApp {
         self.ui_total_cols = self.total_project_cols();
     }
 
-    fn push_undo(&mut self) {
-        let snap = UndoSnapshot {
+    fn capture_undo_snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
             project: self.project.clone(),
             selected_idx: self.selected_idx,
             multi_indices: self.multi_indices.clone(),
             range_start_tick: self.range_start_tick,
             range_end_tick: self.range_end_tick,
-        };
+            c5_pinned_ranges: self.c5_pinned_ranges.clone(),
+        }
+    }
+
+    fn push_undo(&mut self) {
+        let snap = self.capture_undo_snapshot();
         self.undo_stack.push(snap);
         let cap = self.max_undo_depth();
         while self.undo_stack.len() > cap {
@@ -634,18 +683,13 @@ impl GmsWebStudioApp {
             self.status_text = "Nothing to undo.".to_string();
             return;
         };
-        self.redo_stack.push(UndoSnapshot {
-            project: self.project.clone(),
-            selected_idx: self.selected_idx,
-            multi_indices: self.multi_indices.clone(),
-            range_start_tick: self.range_start_tick,
-            range_end_tick: self.range_end_tick,
-        });
+        self.redo_stack.push(self.capture_undo_snapshot());
         self.project = prev.project;
         self.selected_idx = prev.selected_idx;
         self.multi_indices = prev.multi_indices;
         self.range_start_tick = prev.range_start_tick;
         self.range_end_tick = prev.range_end_tick;
+        self.c5_pinned_ranges = prev.c5_pinned_ranges;
         self.mark_project_mutated();
         self.sync_ui_from_project();
         self.status_text = "Undid last edit.".to_string();
@@ -656,18 +700,13 @@ impl GmsWebStudioApp {
             self.status_text = "Nothing to redo.".to_string();
             return;
         };
-        self.undo_stack.push(UndoSnapshot {
-            project: self.project.clone(),
-            selected_idx: self.selected_idx,
-            multi_indices: self.multi_indices.clone(),
-            range_start_tick: self.range_start_tick,
-            range_end_tick: self.range_end_tick,
-        });
+        self.undo_stack.push(self.capture_undo_snapshot());
         self.project = next.project;
         self.selected_idx = next.selected_idx;
         self.multi_indices = next.multi_indices;
         self.range_start_tick = next.range_start_tick;
         self.range_end_tick = next.range_end_tick;
+        self.c5_pinned_ranges = next.c5_pinned_ranges;
         self.mark_project_mutated();
         self.sync_ui_from_project();
         self.status_text = "Redid edit.".to_string();
@@ -985,6 +1024,59 @@ impl GmsWebStudioApp {
     // ========================================================================
     // Editing Actions (Local Public Operations)
     // ========================================================================
+
+    fn explicit_selected_note_indices(&self) -> Vec<usize> {
+        let mut set = BTreeSet::new();
+        if let Some(i) = self.selected_idx {
+            if i < self.project.events.len() {
+                set.insert(i);
+            }
+        }
+        for &i in &self.multi_indices {
+            if i < self.project.events.len() {
+                set.insert(i);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Sets `range_start_tick..range_end_tick` to the step-aligned bounding span of selected notes.
+    pub fn set_range_from_selected_notes(&mut self) {
+        let indices = self.explicit_selected_note_indices();
+        if indices.is_empty() {
+            return;
+        }
+        let st = self.active_step_ticks().max(1);
+        let mut min_tick = u32::MAX;
+        let mut max_end_tick = 0u32;
+        for idx in indices {
+            let ev = &self.project.events[idx];
+            min_tick = min_tick.min(ev.tick);
+            let ev_end = ev.tick.saturating_add(ev.duration_ticks.max(1));
+            max_end_tick = max_end_tick.max(ev_end);
+        }
+        let start_col = min_tick / st;
+        let aligned_start = start_col.saturating_mul(st);
+        let end_col = max_end_tick.div_ceil(st).max(start_col.saturating_add(1));
+        let aligned_end = end_col.saturating_mul(st);
+        self.range_start_tick = aligned_start;
+        self.range_end_tick = aligned_end;
+        self.render_cache = None;
+    }
+
+    /// Resolves `(tick_range, tick_ranges)` for Compact 5.1 requests based on UI mode & pins.
+    pub fn active_compact_tick_ranges(&self) -> (Option<(u32, u32)>, Option<Vec<(u32, u32)>>) {
+        if !self.c5_selected_range_only {
+            return (None, None);
+        }
+        if !self.c5_pinned_ranges.is_empty() {
+            return (None, Some(self.c5_pinned_ranges.clone()));
+        }
+        if self.range_end_tick > self.range_start_tick {
+            return (Some((self.range_start_tick, self.range_end_tick)), None);
+        }
+        (None, None)
+    }
 
     fn active_selection_indices(&self) -> Vec<usize> {
         let mut set = BTreeSet::new();
@@ -1634,7 +1726,9 @@ impl GmsWebStudioApp {
             return;
         }
         self.busy_api = true;
-        self.status_text = format!("Running Compact 5.1 ({output_format})...");
+        let (tick_range, tick_ranges) = self.active_compact_tick_ranges();
+        let scope_label = compact_scope_label(tick_range, tick_ranges.as_deref());
+        self.status_text = format!("Running Compact 5.1 ({output_format}){scope_label}...");
         let req = CompactRequest {
             gmsu_base64: encode_gmsu_b64(&self.project),
             target: self.c5_target_cols as usize,
@@ -1652,6 +1746,8 @@ impl GmsWebStudioApp {
             groove_strength: self.q_groove,
             swing: self.q_swing,
             humanize_ticks: self.q_humanize,
+            tick_range,
+            tick_ranges,
         };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1690,8 +1786,11 @@ impl GmsWebStudioApp {
             return;
         }
         self.busy_api = true;
-        self.status_text =
-            format!("Running 6-combo Compact 5.1 Auto-Sweep ({output_format})...");
+        let (tick_range, tick_ranges) = self.active_compact_tick_ranges();
+        let scope_label = compact_scope_label(tick_range, tick_ranges.as_deref());
+        self.status_text = format!(
+            "Running 6-combo Compact 5.1 Auto-Sweep ({output_format}){scope_label}..."
+        );
         let req = AutoSweepRequest {
             gmsu_base64: encode_gmsu_b64(&self.project),
             target: self.c5_target_cols as usize,
@@ -1699,6 +1798,7 @@ impl GmsWebStudioApp {
             max_loops: self.c5_max_loops as usize,
             max_subpasses: self.c5_max_subpasses as usize,
             balance_bias: self.c5_balance_bias,
+            balance_mode: Some(self.c5_balance_mode.clone()),
             step_ticks: (self.q_step_ticks > 0).then_some(self.q_step_ticks),
             output_format: output_format.to_string(),
             groove_strength: self.q_groove,
@@ -1706,6 +1806,8 @@ impl GmsWebStudioApp {
             humanize_ticks: self.q_humanize,
             strict_payoff_only: self.c5_strict_payoff,
             combo_configs: None,
+            tick_range,
+            tick_ranges,
         };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1840,6 +1942,7 @@ impl GmsWebStudioApp {
                             self.q_step_ticks = 0;
                             self.project = proj;
                             self.current_path = rec.filename;
+                            self.c5_pinned_ranges.clear();
                             self.bump_project_epoch();
                             self.gmsf_dirty = true;
                             self.render_cache = None;
@@ -1983,6 +2086,7 @@ impl GmsWebStudioApp {
                     self.selected_gmsf_cell = None;
                     self.multi_gmsf_cells.clear();
                     self.c5_leaderboard.clear();
+                    self.c5_pinned_ranges.clear();
                     self.vp.current_page = 0;
                     self.vp.scroll_x_units = 0.0;
                     self.vp.view_mode = SequencerViewMode::Gmsf;
@@ -2015,6 +2119,7 @@ impl GmsWebStudioApp {
                 self.selected_gmsf_cell = None;
                 self.multi_gmsf_cells.clear();
                 self.c5_leaderboard.clear();
+                self.c5_pinned_ranges.clear();
                 self.vp.current_page = 0;
                 self.vp.scroll_x_units = 0.0;
                 self.vp.view_mode = SequencerViewMode::Gmsu;
@@ -2873,13 +2978,7 @@ impl GmsWebStudioApp {
                 };
             }
             StudioTool::Erase => {
-                self.pending_drag_undo = Some(UndoSnapshot {
-                    project: self.project.clone(),
-                    selected_idx: self.selected_idx,
-                    multi_indices: self.multi_indices.clone(),
-                    range_start_tick: self.range_start_tick,
-                    range_end_tick: self.range_end_tick,
-                });
+                self.pending_drag_undo = Some(self.capture_undo_snapshot());
                 let erased = self.erase_event_at(local, touch_slop);
                 self.drag_op = DragOperation::EraseNotes { erased_any: erased };
             }
@@ -2965,13 +3064,7 @@ impl GmsWebStudioApp {
                             (self.vp.x_to_col(local.x).saturating_mul(st)) as i64
                         }
                     };
-                    self.pending_drag_undo = Some(UndoSnapshot {
-                        project: self.project.clone(),
-                        selected_idx: self.selected_idx,
-                        multi_indices: self.multi_indices.clone(),
-                        range_start_tick: self.range_start_tick,
-                        range_end_tick: self.range_end_tick,
-                    });
+                    self.pending_drag_undo = Some(self.capture_undo_snapshot());
 
                     if near_right && self.vp.view_mode == SequencerViewMode::Gmsu {
                         let orig_durs = self
@@ -4020,6 +4113,7 @@ impl GmsWebStudioApp {
                         self.ui_legacy_drums,
                         &mut self.range_start_tick,
                         &mut self.range_end_tick,
+                        &mut self.c5_pinned_ranges,
                         &mut self.q_step_ticks,
                         &mut self.vp,
                     );
@@ -4354,6 +4448,7 @@ impl GmsWebStudioApp {
                 self.project.duration_ticks = (r1 - r0).max(1);
                 self.range_start_tick = 0;
                 self.range_end_tick = self.project.duration_ticks;
+                self.c5_pinned_ranges.clear();
                 self.selected_idx = None;
                 self.multi_indices.clear();
                 self.mark_project_mutated();
@@ -4598,6 +4693,72 @@ impl GmsWebStudioApp {
                 &mut self.c5_strict_payoff,
                 "Rank by Best Quality Score (Even if Over Limit)",
             );
+            ui.checkbox(&mut self.c5_selected_range_only, "Selected Range Only")
+                .on_hover_text(
+                    "Compress only the selected timeline range(s); unselected parts of the song remain untouched.",
+                );
+            if self.c5_selected_range_only {
+                let st = self.active_step_ticks().max(1);
+                let range_summary = if !self.c5_pinned_ranges.is_empty() {
+                    let total_cols: u32 = self
+                        .c5_pinned_ranges
+                        .iter()
+                        .map(|&(a, b)| b.div_ceil(st).saturating_sub(a / st).max(1))
+                        .sum();
+                    let label = if self.c5_pinned_ranges.len() == 1 {
+                        "range"
+                    } else {
+                        "ranges"
+                    };
+                    format!(
+                        "Pinned: {} {label} ({total_cols} cols)",
+                        self.c5_pinned_ranges.len()
+                    )
+                } else if self.range_end_tick > self.range_start_tick {
+                    let s0 = (self.range_start_tick / st) + 1;
+                    let s1 = self.range_end_tick.div_ceil(st).max(s0);
+                    let ncols = s1 - s0 + 1;
+                    format!("Cols {s0}..{s1} ({ncols} cols)")
+                } else {
+                    "No valid range selected (full song fallback)".to_string()
+                };
+                ui.indent("c5_range_strip", |ui| {
+                    ui.small(&range_summary);
+                    let has_sel = !self.explicit_selected_note_indices().is_empty();
+                    let cur_pair = (self.range_start_tick, self.range_end_tick);
+                    let can_pin = self.range_end_tick > self.range_start_tick
+                        && self.c5_pinned_ranges.len() < 64
+                        && !self.c5_pinned_ranges.contains(&cur_pair);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("From Selection"))
+                            .on_hover_text("Set range from currently selected notes")
+                            .clicked()
+                        {
+                            self.set_range_from_selected_notes();
+                        }
+                        if ui
+                            .add_enabled(can_pin, egui::Button::new("+ Pin"))
+                            .on_hover_text(
+                                "Pin current timeline range for multi-range compression (max 64)",
+                            )
+                            .clicked()
+                        {
+                            self.push_undo();
+                            self.c5_pinned_ranges.push(cur_pair);
+                        }
+                        if !self.c5_pinned_ranges.is_empty()
+                            && ui
+                                .button("Clear")
+                                .on_hover_text("Clear all pinned ranges")
+                                .clicked()
+                        {
+                            self.push_undo();
+                            self.c5_pinned_ranges.clear();
+                        }
+                    });
+                });
+            }
 
             ui.add_space(4.0);
             if ui
@@ -5210,6 +5371,7 @@ impl eframe::App for GmsWebStudioApp {
                 self.current_path = replace_ext(&fname, "gmsu");
                 self.selected_idx = None;
                 self.multi_indices.clear();
+                self.c5_pinned_ranges.clear();
                 self.mark_project_mutated();
                 self.sync_ui_from_project();
                 self.status_text = format!(
@@ -5284,6 +5446,7 @@ impl eframe::App for GmsWebStudioApp {
                     self.selected_gmsf_cell = None;
                     self.multi_gmsf_cells.clear();
                     self.c5_leaderboard.clear();
+                    self.c5_pinned_ranges.clear();
                     self.range_start_tick = 0;
                     self.range_end_tick = cols.saturating_mul(st).min(st.saturating_mul(16));
                     self.vp.current_page = 0;
@@ -5470,6 +5633,17 @@ fn replace_project_note_id(
     count
 }
 
+fn compact_scope_label(
+    tick_range: Option<(u32, u32)>,
+    tick_ranges: Option<&[(u32, u32)]>,
+) -> String {
+    match (tick_range, tick_ranges) {
+        (_, Some(rs)) => format!(" ({} ranges)", rs.len()),
+        (Some(_), None) => " (range)".to_string(),
+        (None, None) => String::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_song_settings_to_project(
     project: &mut GMSUProject,
@@ -5480,6 +5654,7 @@ fn apply_song_settings_to_project(
     legacy_drums: bool,
     range_start_tick: &mut u32,
     range_end_tick: &mut u32,
+    c5_pinned_ranges: &mut Vec<(u32, u32)>,
     q_step_ticks: &mut u32,
     vp: &mut SequencerViewportState,
 ) {
@@ -5528,6 +5703,11 @@ fn apply_song_settings_to_project(
         }
         *range_start_tick = rescale_tick(*range_start_tick);
         *range_end_tick = rescale_tick(*range_end_tick);
+        for (p0, p1) in c5_pinned_ranges.iter_mut() {
+            *p0 = rescale_tick(*p0);
+            *p1 = rescale_tick(*p1);
+        }
+        c5_pinned_ranges.retain(|&(p0, p1)| p1 > p0);
         if *q_step_ticks > 0 {
             *q_step_ticks = rescale_tick(*q_step_ticks).max(1);
         }
@@ -6044,9 +6224,10 @@ mod tests {
         proj.events.push(GMSUEvent::new(480, 240, 0, 1, 6, 100, 60, 127, Some("piano"), None));
         let mut r0 = 480u32;
         let mut r1 = 960u32;
+        let mut pinned = vec![(120u32, 360u32), (960u32, 1440u32)];
         let mut q_st = 120u32;
         let mut vp = SequencerViewportState::default();
-        apply_song_settings_to_project(&mut proj, 240, 960, 5, false, false, &mut r0, &mut r1, &mut q_st, &mut vp);
+        apply_song_settings_to_project(&mut proj, 240, 960, 5, false, false, &mut r0, &mut r1, &mut pinned, &mut q_st, &mut vp);
 
         assert_eq!(proj.ppqn, 960);
         assert_eq!(proj.bpm, 240);
@@ -6054,6 +6235,7 @@ mod tests {
         assert_eq!(proj.events[0].duration_ticks, 480);
         assert_eq!(r0, 960);
         assert_eq!(r1, 1920);
+        assert_eq!(pinned, vec![(240u32, 720u32), (1920u32, 2880u32)]);
         assert_eq!(q_st, 240);
         // 960 ticks @ 960 PPQN & 240 BPM = 0.25s (half of 120 BPM's 0.5s)
         assert!((proj.tick_to_seconds(960.0) - 0.25).abs() < 1e-6);
@@ -6114,5 +6296,159 @@ mod tests {
         // Vertical gear slot shift
         let shifted = shift_gear_data_rows(&proj.events[1].gear_data, -1);
         assert_eq!(shifted[1], 4);
+    }
+
+    #[test]
+    fn set_range_from_selected_notes_aligns_bounding_span_to_step_ticks() {
+        let mut app = GmsWebStudioApp::new_for_test();
+        app.project = GMSUProject::new(480, 120.0);
+        app.q_step_ticks = 0; // active_step_ticks == 120
+        app.project.events.push(GMSUEvent::new(
+            150, 60, 0, 1, 6, 100, 60, 127, Some("piano"), None,
+        ));
+        app.project.events.push(GMSUEvent::new(
+            300, 200, 0, 1, 7, 100, 62, 127, Some("piano"), None,
+        ));
+        app.project.events.push(GMSUEvent::new(
+            960, 120, 0, 1, 8, 100, 64, 127, Some("piano"), None,
+        ));
+
+        // No explicit selection: keeps existing range intact
+        app.range_start_tick = 120;
+        app.range_end_tick = 240;
+        app.set_range_from_selected_notes();
+        assert_eq!((app.range_start_tick, app.range_end_tick), (120, 240));
+
+        // Single note selection: tick 150..210 -> step-aligned 120..240
+        app.selected_idx = Some(0);
+        app.set_range_from_selected_notes();
+        assert_eq!((app.range_start_tick, app.range_end_tick), (120, 240));
+
+        // Multi-note selection: 150..(300+200=500) -> step-aligned 120..600
+        app.multi_indices = vec![0, 1];
+        app.set_range_from_selected_notes();
+        assert_eq!((app.range_start_tick, app.range_end_tick), (120, 600));
+    }
+
+    #[test]
+    fn active_compact_tick_ranges_resolves_full_single_and_pinned_modes() {
+        let mut app = GmsWebStudioApp::new_for_test();
+        app.range_start_tick = 240;
+        app.range_end_tick = 720;
+
+        // 1. Disabled -> full song
+        app.c5_selected_range_only = false;
+        assert_eq!(app.active_compact_tick_ranges(), (None, None));
+
+        // 2. Enabled with no pins and valid range -> single range
+        app.c5_selected_range_only = true;
+        assert_eq!(app.active_compact_tick_ranges(), (Some((240, 720)), None));
+
+        // 3. Enabled with pinned ranges -> multi-range takes precedence
+        app.c5_pinned_ranges = vec![(0, 240), (960, 1440)];
+        assert_eq!(
+            app.active_compact_tick_ranges(),
+            (None, Some(vec![(0, 240), (960, 1440)]))
+        );
+
+        // 4. Undo/redo restores pinned ranges
+        app.push_undo();
+        app.c5_pinned_ranges.clear();
+        assert_eq!(app.active_compact_tick_ranges(), (Some((240, 720)), None));
+        app.undo();
+        assert_eq!(app.c5_pinned_ranges, vec![(0, 240), (960, 1440)]);
+        app.redo();
+        assert!(app.c5_pinned_ranges.is_empty());
+
+        // 5. Inverted/empty single range without pins -> full song fallback
+        app.range_end_tick = app.range_start_tick;
+        assert_eq!(app.active_compact_tick_ranges(), (None, None));
+    }
+
+    #[test]
+    fn compact_and_auto_sweep_requests_serialize_with_and_without_tick_ranges() {
+        let base_compact = CompactRequest {
+            gmsu_base64: "AAAA".to_string(),
+            target: 100,
+            max_passes: 5,
+            max_loops: Some(4),
+            max_subpasses: 2,
+            balance_bias: 0.5,
+            balance_mode: "dynamic".to_string(),
+            tempo_mode: "uniform".to_string(),
+            gap_mode: "rhythm_safe".to_string(),
+            recalibrate_bpm: false,
+            fallback_compaction: false,
+            step_ticks: Some(120),
+            output_format: "gmsu".to_string(),
+            groove_strength: 0.0,
+            swing: 0.5,
+            humanize_ticks: 0,
+            tick_range: None,
+            tick_ranges: None,
+        };
+        let json_full = serde_json::to_value(&base_compact).unwrap();
+        assert!(json_full.get("tick_range").is_none());
+        assert!(json_full.get("tick_ranges").is_none());
+        let roundtrip_full: CompactRequest = serde_json::from_value(json_full).unwrap();
+        assert_eq!(roundtrip_full, base_compact);
+
+        let mut single_compact = base_compact.clone();
+        single_compact.tick_range = Some((240, 960));
+        let json_single = serde_json::to_value(&single_compact).unwrap();
+        assert_eq!(json_single["tick_range"], serde_json::json!([240, 960]));
+        assert!(json_single.get("tick_ranges").is_none());
+        let roundtrip_single: CompactRequest = serde_json::from_value(json_single).unwrap();
+        assert_eq!(roundtrip_single, single_compact);
+
+        let mut multi_compact = base_compact;
+        multi_compact.tick_ranges = Some(vec![(0, 240), (720, 1200)]);
+        let json_multi = serde_json::to_value(&multi_compact).unwrap();
+        assert!(json_multi.get("tick_range").is_none());
+        assert_eq!(
+            json_multi["tick_ranges"],
+            serde_json::json!([[0, 240], [720, 1200]])
+        );
+        let roundtrip_multi: CompactRequest = serde_json::from_value(json_multi).unwrap();
+        assert_eq!(roundtrip_multi, multi_compact);
+
+        let base_sweep = AutoSweepRequest {
+            gmsu_base64: "AAAA".to_string(),
+            target: 100,
+            max_passes: 5,
+            max_loops: 4,
+            max_subpasses: 2,
+            balance_bias: 0.5,
+            balance_mode: None,
+            step_ticks: Some(120),
+            output_format: "gmsf".to_string(),
+            groove_strength: 0.0,
+            swing: 0.5,
+            humanize_ticks: 0,
+            strict_payoff_only: false,
+            combo_configs: None,
+            tick_range: None,
+            tick_ranges: None,
+        };
+        let sweep_full = serde_json::to_value(&base_sweep).unwrap();
+        assert!(sweep_full.get("balance_mode").is_none());
+        assert!(sweep_full.get("tick_range").is_none());
+        assert!(sweep_full.get("tick_ranges").is_none());
+        let rt_sweep_full: AutoSweepRequest = serde_json::from_value(sweep_full).unwrap();
+        assert_eq!(rt_sweep_full, base_sweep);
+
+        let mut partial_sweep = base_sweep;
+        partial_sweep.balance_mode = Some("manual".to_string());
+        partial_sweep.tick_range = Some((480, 960));
+        partial_sweep.tick_ranges = Some(vec![(480, 960), (1440, 1920)]);
+        let sweep_partial = serde_json::to_value(&partial_sweep).unwrap();
+        assert_eq!(sweep_partial["balance_mode"], serde_json::json!("manual"));
+        assert_eq!(sweep_partial["tick_range"], serde_json::json!([480, 960]));
+        assert_eq!(
+            sweep_partial["tick_ranges"],
+            serde_json::json!([[480, 960], [1440, 1920]])
+        );
+        let rt_sweep_partial: AutoSweepRequest = serde_json::from_value(sweep_partial).unwrap();
+        assert_eq!(rt_sweep_partial, partial_sweep);
     }
 }

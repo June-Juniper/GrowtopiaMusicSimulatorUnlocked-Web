@@ -396,6 +396,10 @@ pub struct CompactRequest {
     pub groove_strength: f64,
     pub swing: f64,
     pub humanize_ticks: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_range: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_ranges: Option<Vec<(u32, u32)>>,
 }
 
 /// Result metrics for a single Compact 5.1 run (used by `/api/compact` and `/api/compact/auto-sweep`).
@@ -445,6 +449,8 @@ pub struct AutoSweepRequest {
     pub max_loops: usize,
     pub max_subpasses: usize,
     pub balance_bias: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_mode: Option<String>,
     pub step_ticks: Option<u32>,
     pub output_format: String,
     pub groove_strength: f64,
@@ -453,6 +459,10 @@ pub struct AutoSweepRequest {
     pub strict_payoff_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combo_configs: Option<Vec<ComboConfigDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_range: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_ranges: Option<Vec<(u32, u32)>>,
 }
 
 /// `POST /api/compact/auto-sweep` response.
