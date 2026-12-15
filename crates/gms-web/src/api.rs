@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_API_BASE_URL: &str = "/api";
 
 /// Canonical preset name for MIDI Import Studio.
-pub const DEFAULT_IMPORT_PRESET_NAME: &str = "Balanced Standard (Recommended)";
+pub const DEFAULT_IMPORT_PRESET_NAME: &str = "Single World Fit (0.5x Half-Time)";
 
 /// Client-side error returned by API operations.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -493,6 +493,19 @@ pub const MIDI_IMPORT_PRESETS: [ImportPresetDef; 5] = [
     ImportPresetDef {
         name: DEFAULT_IMPORT_PRESET_NAME,
         subdivision: "1/16",
+        time_scale: 0.5,
+        vel_cluster: 10,
+        norm_lead: true,
+        fold_octave: true,
+        smart_drums: true,
+        smart_synths: true,
+        legacy_drums: false,
+        sustain_roll: "off",
+        compress_repeats: true,
+    },
+    ImportPresetDef {
+        name: "Balanced Standard (Recommended)",
+        subdivision: "1/16",
         time_scale: 1.0,
         vel_cluster: 10,
         norm_lead: false,
@@ -533,19 +546,6 @@ pub const MIDI_IMPORT_PRESETS: [ImportPresetDef; 5] = [
         name: "Fast Notes & Chiptune (2.0x Double Speed)",
         subdivision: "1/32",
         time_scale: 1.0,
-        vel_cluster: 10,
-        norm_lead: true,
-        fold_octave: true,
-        smart_drums: true,
-        smart_synths: true,
-        legacy_drums: false,
-        sustain_roll: "off",
-        compress_repeats: true,
-    },
-    ImportPresetDef {
-        name: "Single World Fit (0.5x Half-Time)",
-        subdivision: "1/16",
-        time_scale: 0.5,
         vel_cluster: 10,
         norm_lead: true,
         fold_octave: true,

@@ -2180,5 +2180,21 @@ mod tests {
         assert_eq!(nid, 7);
         assert_eq!(DRUM_PITCHES[row_y as usize], 0); // 0 = Kick, not 6 = Crash
     }
+
+    #[test]
+    fn default_import_preset_is_single_world_fit() {
+        let st = MidiImportState::open_for_file(
+            "test.mid".to_string(),
+            Vec::new(),
+            &ApiClient::default(),
+            &egui::Context::default(),
+        );
+        assert_eq!(st.preset_name, "Single World Fit (0.5x Half-Time)");
+        assert!((st.quantize.time_scale - 0.5).abs() < 1e-6);
+        assert!(st.quantize.normalize_lead_velocity);
+        assert!(st.quantize.compress_empty_repeats);
+        assert!(st.fold_octave);
+        assert!(!st.is_preset_modified());
+    }
 }
 
