@@ -21,9 +21,9 @@ use gms_core_public::models::cells::{is_musical_note_id, AudioGearCell, Cell};
 use gms_core_public::models::gmsu::{GMSUEvent, GMSUProject};
 use gms_core_public::registry::{
     choose_pitch_candidate, default_base_midi_for_key, default_base_midi_map, get_note_info,
-    instrument_pitch_lookup, note_id_to_instrument_key, GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR,
-    ID_BLANK, ID_EMPTY, ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS,
-    STAFF_ROWS,
+    instrument_pitch_lookup, note_id_to_instrument_key, DRUM_MIDI_NOTES, DRUM_ROWS_FIXED,
+    DRUM_ROWS_LEGACY_BUGGY, GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR, ID_BLANK, ID_EMPTY,
+    ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
 use gms_core_public::round_half_up_clamped;
 use gms_core_public::settings::AppSettings;
@@ -72,6 +72,12 @@ pub enum RightTab {
     TransposeAndGear,
     TimingAndGrid,
     CompressSheet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapInstrumentMode {
+    ByNoteId,
+    ByInstrument,
 }
 
 #[derive(Clone, Debug)]
@@ -228,8 +234,13 @@ pub struct GmsWebStudioApp {
     transpose_key: String,
     transpose_in_range: bool,
     manual_base_midi: i32,
+    swap_inst_mode: SwapInstrumentMode,
     rep_from_id: u8,
     rep_to_id: u8,
+    rep_from_key: String,
+    rep_to_key: String,
+    rep_remap_pitch: bool,
+    rep_include_gear: bool,
     replace_in_range: bool,
     bundle_win_ticks: u32,
     unbundle_mode: String,
@@ -469,8 +480,13 @@ impl GmsWebStudioApp {
             transpose_key: "ALL".to_string(),
             transpose_in_range: false,
             manual_base_midi: 50,
+            swap_inst_mode: SwapInstrumentMode::ByNoteId,
             rep_from_id: 1,
             rep_to_id: 20,
+            rep_from_key: "piano".to_string(),
+            rep_to_key: "guitar".to_string(),
+            rep_remap_pitch: true,
+            rep_include_gear: true,
             replace_in_range: false,
             bundle_win_ticks: 0,
             unbundle_mode: "safe".to_string(),
@@ -670,6 +686,10 @@ impl GmsWebStudioApp {
 
     fn push_undo(&mut self) {
         let snap = self.capture_undo_snapshot();
+        self.push_undo_snapshot(snap);
+    }
+
+    fn push_undo_snapshot(&mut self, snap: UndoSnapshot) {
         self.undo_stack.push(snap);
         let cap = self.max_undo_depth();
         while self.undo_stack.len() > cap {
@@ -1586,6 +1606,42 @@ impl GmsWebStudioApp {
         self.mark_project_mutated();
         self.sync_selected_inspector();
         self.status_text = format!("Swapped {count} note(s) from ID {from_id} to {to_id}.");
+    }
+
+    fn action_reassign_instrument(&mut self) {
+        let from_key = self.rep_from_key.clone();
+        let to_key = self.rep_to_key.clone();
+        let snap = self.capture_undo_snapshot();
+        let (reassigned, skipped_oob) = reassign_project_instrument(
+            &mut self.project,
+            &from_key,
+            &to_key,
+            self.rep_remap_pitch,
+            self.rep_include_gear,
+            self.replace_in_range,
+            self.range_start_tick,
+            self.range_end_tick,
+        );
+        if reassigned == 0 {
+            self.status_text = if skipped_oob > 0 {
+                format!(
+                    "No notes reassigned from '{from_key}' to '{to_key}' ({skipped_oob} skipped out of range)."
+                )
+            } else {
+                format!("No matching '{from_key}' notes to reassign to '{to_key}'.")
+            };
+            return;
+        }
+        self.push_undo_snapshot(snap);
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+        self.status_text = if skipped_oob > 0 {
+            format!(
+                "Reassigned {reassigned} note(s) from '{from_key}' to '{to_key}' ({skipped_oob} skipped out of range)."
+            )
+        } else {
+            format!("Reassigned {reassigned} note(s) from '{from_key}' to '{to_key}'.")
+        };
     }
 
     fn action_switch_page(&mut self, delta: i32) {
@@ -4332,16 +4388,75 @@ impl GmsWebStudioApp {
 
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.label(RichText::new("Swap Instrument").strong());
             ui.horizontal_wrapped(|ui| {
-                ui.label("From ID:");
-                ui.add(egui::DragValue::new(&mut self.rep_from_id).range(1..=34));
-                ui.label("To ID:");
-                ui.add(egui::DragValue::new(&mut self.rep_to_id).range(1..=34));
-                if ui.button("Swap").clicked() {
-                    self.action_replace_note_id();
-                }
+                ui.label(RichText::new("Swap Instrument").strong());
+                ui.selectable_value(
+                    &mut self.swap_inst_mode,
+                    SwapInstrumentMode::ByNoteId,
+                    "By Note ID",
+                );
+                ui.selectable_value(
+                    &mut self.swap_inst_mode,
+                    SwapInstrumentMode::ByInstrument,
+                    "By Instrument",
+                );
             });
+            match self.swap_inst_mode {
+                SwapInstrumentMode::ByNoteId => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("From ID:");
+                        ui.add(egui::DragValue::new(&mut self.rep_from_id).range(1..=34));
+                        ui.label("To ID:");
+                        ui.add(egui::DragValue::new(&mut self.rep_to_id).range(1..=34));
+                        if ui.button("Swap").clicked() {
+                            self.action_replace_note_id();
+                        }
+                    });
+                }
+                SwapInstrumentMode::ByInstrument => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("From:");
+                        egui::ComboBox::from_id_salt("rep_from_inst_cb")
+                            .selected_text(&self.rep_from_key)
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.rep_from_key,
+                                    "ALL".to_string(),
+                                    "ALL",
+                                );
+                                for &k in &INSTRUMENT_KEYS {
+                                    ui.selectable_value(
+                                        &mut self.rep_from_key,
+                                        k.to_string(),
+                                        k,
+                                    );
+                                }
+                            });
+                        ui.label("To:");
+                        egui::ComboBox::from_id_salt("rep_to_inst_cb")
+                            .selected_text(&self.rep_to_key)
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for &k in &INSTRUMENT_KEYS {
+                                    ui.selectable_value(
+                                        &mut self.rep_to_key,
+                                        k.to_string(),
+                                        k,
+                                    );
+                                }
+                            });
+                        if ui.button("Reassign").clicked() {
+                            self.action_reassign_instrument();
+                        }
+                    });
+                    ui.checkbox(&mut self.rep_remap_pitch, "Remap Pitch to Target Range")
+                        .on_hover_text(
+                            "Re-solve row & accidental from MIDI pitch using the target instrument's root MIDI and Octave Fold setting (matches MIDI Import).",
+                        );
+                    ui.checkbox(&mut self.rep_include_gear, "Include AudioGear Slots");
+                }
+            }
             ui.checkbox(
                 &mut self.replace_in_range,
                 "Only Swap Notes Inside Selected Range",
@@ -5633,6 +5748,214 @@ fn replace_project_note_id(
     count
 }
 
+fn map_note_id_to_instrument(old_nid: u8, to_key: &str) -> u8 {
+    match to_key {
+        "drum" => 7,
+        "spooky" => 14,
+        "festive" => 19,
+        _ => {
+            let base_id = match to_key {
+                "piano" | "other" => 1,
+                "bass" => 4,
+                "sax" => 9,
+                "flute" => 16,
+                "guitar" => 20,
+                "violin" => 23,
+                "lyre" => 26,
+                "eguitar" => 29,
+                "trumpet" => 32,
+                _ => 1,
+            };
+            let offset = match get_note_info(old_nid).and_then(|info| info.accidental) {
+                Some('#') => 1,
+                Some('b') => 2,
+                _ => 0,
+            };
+            base_id + offset
+        }
+    }
+}
+
+fn resolve_reassigned_note_and_row(
+    project: &GMSUProject,
+    to_key: &str,
+    src_raw_midi: u8,
+    src_row_y: u8,
+) -> Option<(u8, u8)> {
+    if to_key == "drum" {
+        let d_idx = DRUM_MIDI_NOTES
+            .iter()
+            .position(|&d| d == src_raw_midi)
+            .unwrap_or((src_row_y as usize) % DRUM_MIDI_NOTES.len());
+        let row_y = if project.legacy_drums {
+            DRUM_ROWS_LEGACY_BUGGY[d_idx]
+        } else {
+            DRUM_ROWS_FIXED[d_idx]
+        };
+        return Some((7, row_y as u8));
+    }
+
+    let lookup = instrument_pitch_lookup();
+    let lookup_key = if to_key == "other" { "piano" } else { to_key };
+    let pmap = lookup.get(lookup_key).or_else(|| lookup.get("piano"))?;
+    let base_m = project
+        .base_midi_by_key
+        .get(to_key)
+        .or_else(|| project.base_midi_by_key.get(lookup_key))
+        .copied()
+        .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
+
+    let mut rel = (src_raw_midi as i32).saturating_sub(base_m);
+    if project.fold_octave && !pmap.contains_key(&rel) {
+        if let (Some(&min_s), Some(&max_s)) = (pmap.keys().next(), pmap.keys().next_back()) {
+            if rel < min_s {
+                let steps = (min_s as i64 - rel as i64 + 11) / 12;
+                rel = (rel as i64 + steps * 12) as i32;
+            }
+            if rel > max_s {
+                let steps = (rel as i64 - max_s as i64 + 11) / 12;
+                rel = (rel as i64 - steps * 12) as i32;
+            }
+        }
+    }
+
+    let cands = pmap.get(&rel)?;
+    let chosen = choose_pitch_candidate(cands, src_raw_midi as i32)?;
+    Some((chosen.note_id, chosen.row_y as u8))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reassign_project_instrument(
+    project: &mut GMSUProject,
+    from_key: &str,
+    to_key: &str,
+    remap_pitch: bool,
+    include_gear: bool,
+    in_range: bool,
+    range_start_tick: u32,
+    range_end_tick: u32,
+) -> (usize, usize) {
+    let mut reassigned = 0usize;
+    let mut skipped_oob = 0usize;
+
+    for idx in 0..project.events.len() {
+        let within = {
+            let ev = &project.events[idx];
+            !in_range
+                || range_end_tick <= range_start_tick
+                || (ev.tick >= range_start_tick && ev.tick < range_end_tick)
+        };
+        if !within {
+            continue;
+        }
+
+        let (cell_type, note_id, row_y, raw_midi, ev_key_owned, gear_data) = {
+            let ev = &project.events[idx];
+            (
+                ev.cell_type,
+                ev.note_id,
+                ev.row_y,
+                ev.raw_midi,
+                ev.key.clone(),
+                ev.gear_data,
+            )
+        };
+
+        if cell_type == 2 || note_id == ID_REPEAT_START || note_id == ID_REPEAT_END {
+            continue;
+        }
+
+        if cell_type == 1 || note_id == ID_AUDIO_GEAR {
+            if !include_gear {
+                continue;
+            }
+            let mut new_gd = gear_data;
+            let mut slot_mutated = false;
+            for s in 0..MAX_GEAR_SLOTS {
+                let sub_id = new_gd[s * 2];
+                let sub_row = new_gd[s * 2 + 1];
+                if sub_id == 0 || !is_musical_note_id(sub_id) {
+                    continue;
+                }
+                let sub_key = note_id_to_instrument_key(sub_id).unwrap_or("other");
+                if from_key != "ALL" && sub_key != from_key {
+                    continue;
+                }
+                if remap_pitch {
+                    let src_midi = project.compute_raw_midi_for_cell(sub_id, sub_row as usize);
+                    if let Some((new_id, new_row)) =
+                        resolve_reassigned_note_and_row(project, to_key, src_midi, sub_row)
+                    {
+                        if new_id != sub_id || new_row != sub_row {
+                            new_gd[s * 2] = new_id;
+                            new_gd[s * 2 + 1] = new_row;
+                            slot_mutated = true;
+                            reassigned += 1;
+                        }
+                    } else {
+                        skipped_oob += 1;
+                    }
+                } else {
+                    let new_id = map_note_id_to_instrument(sub_id, to_key);
+                    if new_id != sub_id {
+                        new_gd[s * 2] = new_id;
+                        slot_mutated = true;
+                        reassigned += 1;
+                    }
+                }
+            }
+            if slot_mutated {
+                let new_gear_midi = compute_gear_raw_midi(project, note_id, row_y, &new_gd);
+                let ev = &mut project.events[idx];
+                ev.gear_data = new_gd;
+                ev.raw_midi = new_gear_midi;
+            }
+            continue;
+        }
+
+        if cell_type != 0 || !is_musical_note_id(note_id) {
+            continue;
+        }
+
+        let src_key = if ev_key_owned.is_empty() {
+            note_id_to_instrument_key(note_id).unwrap_or("other")
+        } else {
+            ev_key_owned.as_str()
+        };
+        if from_key != "ALL" && src_key != from_key {
+            continue;
+        }
+
+        if remap_pitch {
+            if let Some((new_id, new_row)) =
+                resolve_reassigned_note_and_row(project, to_key, raw_midi, row_y)
+            {
+                if new_id != note_id || new_row != row_y || ev_key_owned != to_key {
+                    let ev = &mut project.events[idx];
+                    ev.note_id = new_id;
+                    ev.row_y = new_row;
+                    ev.key = to_key.to_string();
+                    reassigned += 1;
+                }
+            } else {
+                skipped_oob += 1;
+            }
+        } else {
+            let new_id = map_note_id_to_instrument(note_id, to_key);
+            let new_midi = project.compute_raw_midi_for_cell(new_id, row_y as usize);
+            if new_id != note_id || ev_key_owned != to_key || raw_midi != new_midi {
+                let ev = &mut project.events[idx];
+                ev.note_id = new_id;
+                ev.key = to_key.to_string();
+                ev.raw_midi = new_midi;
+                reassigned += 1;
+            }
+        }
+    }
+
+    (reassigned, skipped_oob)
+}
+
 fn compact_scope_label(
     tick_range: Option<(u32, u32)>,
     tick_ranges: Option<&[(u32, u32)]>,
@@ -6498,5 +6821,226 @@ mod tests {
         );
         let rt_sweep_partial: AutoSweepRequest = serde_json::from_value(sweep_partial).unwrap();
         assert_eq!(rt_sweep_partial, partial_sweep);
+    }
+
+    #[test]
+    fn reassign_instrument_preserves_triads_and_recomputes_raw_midi_without_pitch_remap() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        // Natural (1), Sharp (2), Flat (3) piano + repeat marker
+        let m_nat = proj.compute_raw_midi_for_cell(1, 6);
+        let m_shp = proj.compute_raw_midi_for_cell(2, 7);
+        let m_flt = proj.compute_raw_midi_for_cell(3, 5);
+        proj.events.push(GMSUEvent::new(
+            0, 120, 0, 1, 6, 100, m_nat as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            120, 120, 0, 2, 7, 100, m_shp as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            240, 120, 0, 3, 5, 100, m_flt as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            360, 120, 2, ID_REPEAT_START as i32, 0, 100, 60, 127, Some("other"), None,
+        ));
+
+        let (reassigned, skipped) =
+            reassign_project_instrument(&mut proj, "piano", "bass", false, true, false, 0, 0);
+        assert_eq!((reassigned, skipped), (3, 0));
+        assert_eq!(proj.events[0].note_id, 4);
+        assert_eq!(proj.events[0].row_y, 6);
+        assert_eq!(proj.events[0].key, "bass");
+        assert_eq!(proj.events[0].raw_midi, proj.compute_raw_midi_for_cell(4, 6));
+
+        assert_eq!(proj.events[1].note_id, 5);
+        assert_eq!(proj.events[1].row_y, 7);
+        assert_eq!(proj.events[1].key, "bass");
+        assert_eq!(proj.events[1].raw_midi, proj.compute_raw_midi_for_cell(5, 7));
+
+        assert_eq!(proj.events[2].note_id, 6);
+        assert_eq!(proj.events[2].row_y, 5);
+        assert_eq!(proj.events[2].key, "bass");
+        assert_eq!(proj.events[2].raw_midi, proj.compute_raw_midi_for_cell(6, 5));
+
+        // Repeat marker untouched
+        assert_eq!(proj.events[3].note_id, ID_REPEAT_START);
+        assert_eq!(proj.events[3].cell_type, 2);
+    }
+
+    #[test]
+    fn reassign_instrument_with_pitch_remap_handles_oob_and_fold_octave() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.fold_octave = false;
+        // Piano row 7 => semi=12 => raw_midi=62 (D4, white key).
+        // Bass base=28 => range 28..=53, so MIDI 62 (rel=34) is OOB when !fold_octave.
+        let m_oob = proj.compute_raw_midi_for_cell(1, 7); // 62
+        assert_eq!(m_oob, 62);
+        // Piano row 13 => semi=1 => raw_midi=51 (rel=23 in bass => Sharp Bass row 1).
+        let m_in = proj.compute_raw_midi_for_cell(1, 13); // 51
+        assert_eq!(m_in, 51);
+
+        proj.events.push(GMSUEvent::new(
+            0, 120, 0, 1, 7, 100, m_oob as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            120, 120, 0, 1, 13, 100, m_in as i32, 127, Some("piano"), None,
+        ));
+
+        let (reassigned, skipped) =
+            reassign_project_instrument(&mut proj, "piano", "bass", true, true, false, 0, 0);
+        assert_eq!((reassigned, skipped), (1, 1));
+        // OOB event left completely untouched
+        assert_eq!(proj.events[0].note_id, 1);
+        assert_eq!(proj.events[0].row_y, 7);
+        assert_eq!(proj.events[0].key, "piano");
+        assert_eq!(proj.events[0].raw_midi, 62);
+        // In-range event remapped to bass (rel=23 -> Sharp Bass id=5, row=1)
+        assert_eq!(proj.events[1].note_id, 5);
+        assert_eq!(proj.events[1].row_y, 1);
+        assert_eq!(proj.events[1].key, "bass");
+
+        // Now enable fold_octave: the remaining piano note (MIDI 62) folds into bass range (rel=34 -> 22 -> Natural Bass id=4, row=1).
+        proj.fold_octave = true;
+        let (reassigned2, skipped2) =
+            reassign_project_instrument(&mut proj, "piano", "bass", true, true, false, 0, 0);
+        assert_eq!((reassigned2, skipped2), (1, 0));
+        assert_eq!(proj.events[0].note_id, 4);
+        assert_eq!(proj.events[0].row_y, 1);
+        assert_eq!(proj.events[0].key, "bass");
+        assert_eq!(proj.events[0].raw_midi, 62);
+    }
+
+    #[test]
+    fn reassign_instrument_respects_selected_range_and_audio_gear_flag() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        let p_midi = proj.compute_raw_midi_for_cell(1, 7); // 62
+        proj.events.push(GMSUEvent::new(
+            0, 120, 0, 1, 7, 100, p_midi as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            240, 120, 0, 1, 7, 100, p_midi as i32, 127, Some("piano"), None,
+        ));
+        // AudioGear at tick 240 with slot 0 = piano (1, 7), slot 1 = bass (4, 8)
+        let mut gd = [0u8; 10];
+        gd[0] = 1;
+        gd[1] = 7;
+        gd[2] = 4;
+        gd[3] = 8;
+        proj.events.push(GMSUEvent::new(
+            240,
+            120,
+            1,
+            ID_AUDIO_GEAR as i32,
+            7,
+            100,
+            p_midi as i32,
+            127,
+            Some("audio_gear"),
+            Some(&gd),
+        ));
+
+        // 1. Range [240..480) with include_gear = false: only plain note at tick 240 changes
+        let (reassigned1, skipped1) =
+            reassign_project_instrument(&mut proj, "piano", "guitar", false, false, true, 240, 480);
+        assert_eq!((reassigned1, skipped1), (1, 0));
+        assert_eq!(proj.events[0].key, "piano");
+        assert_eq!(proj.events[1].key, "guitar");
+        assert_eq!(proj.events[1].note_id, 20);
+        assert_eq!(proj.events[2].gear_data[0], 1); // Gear slot untouched
+
+        // 2. Include gear = true for "ALL" -> "violin" inside [240..480): updates plain guitar + both gear slots
+        let (reassigned2, skipped2) =
+            reassign_project_instrument(&mut proj, "ALL", "violin", false, true, true, 240, 480);
+        assert_eq!((reassigned2, skipped2), (3, 0));
+        assert_eq!(proj.events[0].key, "piano"); // outside range
+        assert_eq!(proj.events[1].note_id, 23);
+        assert_eq!(proj.events[1].key, "violin");
+        assert_eq!(proj.events[2].gear_data[0], 23); // slot 0 -> Natural Violin
+        assert_eq!(proj.events[2].gear_data[1], 7);
+        assert_eq!(proj.events[2].gear_data[2], 23); // slot 1 -> Natural Violin
+        assert_eq!(proj.events[2].gear_data[3], 8);
+        assert_eq!(
+            proj.events[2].raw_midi,
+            proj.compute_raw_midi_for_cell(23, 7)
+        );
+    }
+
+    #[test]
+    fn reassign_instrument_supports_single_id_targets_spooky_festive_and_drum() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.legacy_drums = false;
+        let nat_midi = proj.compute_raw_midi_for_cell(1, 7); // 62 (rel=12 -> Natural row 7)
+        let sharp_midi = proj.compute_raw_midi_for_cell(2, 13); // 52 (rel=2 -> Sharp only, not in spooky/festive)
+        let kick_midi = 36i32; // DRUM_MIDI_NOTES[0] -> row 7 when !legacy_drums
+
+        proj.events.push(GMSUEvent::new(
+            0, 120, 0, 1, 7, 100, nat_midi as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            120, 120, 0, 2, 13, 100, sharp_midi as i32, 127, Some("piano"), None,
+        ));
+        proj.events.push(GMSUEvent::new(
+            240, 120, 0, 4, 3, 100, kick_midi, 127, Some("bass"), None,
+        ));
+
+        // 1. Reassign piano -> spooky with remap_pitch = true: natural note succeeds, sharp-only pitch is skipped_oob
+        let (r_spooky, s_spooky) =
+            reassign_project_instrument(&mut proj, "piano", "spooky", true, true, false, 0, 0);
+        assert_eq!((r_spooky, s_spooky), (1, 1));
+        assert_eq!(proj.events[0].note_id, 14);
+        assert_eq!(proj.events[0].key, "spooky");
+        assert_eq!(proj.events[1].note_id, 2); // skipped OOB, untouched
+
+        // 2. Reassign piano -> festive with remap_pitch = false: maps sharp piano (2) -> festive (19) preserving row_y
+        let (r_fest, s_fest) =
+            reassign_project_instrument(&mut proj, "piano", "festive", false, true, false, 0, 0);
+        assert_eq!((r_fest, s_fest), (1, 0));
+        assert_eq!(proj.events[1].note_id, 19);
+        assert_eq!(proj.events[1].row_y, 13);
+        assert_eq!(proj.events[1].key, "festive");
+        assert_eq!(proj.events[1].raw_midi, proj.compute_raw_midi_for_cell(19, 13));
+
+        // 3. Reassign bass (MIDI 36) -> drum with remap_pitch = true (DRUM_MIDI_NOTES[0] -> DRUM_ROWS_FIXED[0] = 7)
+        let (r_drum, s_drum) =
+            reassign_project_instrument(&mut proj, "bass", "drum", true, true, false, 0, 0);
+        assert_eq!((r_drum, s_drum), (1, 0));
+        assert_eq!(proj.events[2].note_id, 7);
+        assert_eq!(proj.events[2].row_y, DRUM_ROWS_FIXED[0] as u8);
+        assert_eq!(proj.events[2].key, "drum");
+
+        // 4. Reassign ALL -> drum with remap_pitch = true & legacy_drums = true (non-drum MIDI falls back to row_y % 7)
+        proj.legacy_drums = true;
+        let (r_drum2, s_drum2) =
+            reassign_project_instrument(&mut proj, "spooky", "drum", true, true, false, 0, 0);
+        assert_eq!((r_drum2, s_drum2), (1, 0));
+        assert_eq!(proj.events[0].note_id, 7);
+        assert_eq!(proj.events[0].row_y, DRUM_ROWS_LEGACY_BUGGY[7 % 7] as u8);
+        assert_eq!(proj.events[0].key, "drum");
+    }
+
+    #[test]
+    fn action_reassign_instrument_pushes_undo_only_when_mutating() {
+        let mut app = GmsWebStudioApp::new_for_test();
+        app.project = GMSUProject::new(480, 120.0);
+        let p_midi = app.project.compute_raw_midi_for_cell(1, 7);
+        app.project.events.push(GMSUEvent::new(
+            0, 120, 0, 1, 7, 100, p_midi as i32, 127, Some("piano"), None,
+        ));
+        assert_eq!(app.undo_stack.len(), 0);
+
+        // No matching "sax" notes -> no undo pushed
+        app.rep_from_key = "sax".to_string();
+        app.rep_to_key = "guitar".to_string();
+        app.action_reassign_instrument();
+        assert_eq!(app.undo_stack.len(), 0);
+        assert!(app.status_text.contains("No matching"));
+
+        // Matching "piano" -> "guitar" -> pushes undo and updates status
+        app.rep_from_key = "piano".to_string();
+        app.rep_to_key = "guitar".to_string();
+        app.action_reassign_instrument();
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.project.events[0].note_id, 20);
+        assert_eq!(app.project.events[0].key, "guitar");
+        assert!(app.status_text.contains("Reassigned 1 note(s)"));
     }
 }
