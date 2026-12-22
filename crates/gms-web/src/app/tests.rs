@@ -16,8 +16,8 @@ use crate::api::{AutoSweepRequest, CompactRequest};
 use super::playback::resolve_gmsu_playhead_tick;
 use super::projection::{build_gmsf_grid_from_project, build_gmsf_grid_from_project_with_opts};
 use super::transforms::{
-    apply_song_settings_to_project, reassign_project_instrument, replace_project_note_id,
-    shift_gear_data_rows, transpose_project_events,
+    apply_song_settings_to_project, format_gear_row_label, format_gear_slot_label,
+    reassign_project_instrument, shift_gear_data_rows, transpose_project_events,
 };
 use super::{GmsWebStudioApp, StudioTool, UndoEntry};
 
@@ -235,8 +235,10 @@ fn replace_transpose_and_gear_nudge_keep_raw_midi_and_slots_consistent() {
     ));
 
     // Replace piano (1) -> bass (4): raw_midi must update to bass's MIDI (28 + 13 = 41)
-    let swapped = replace_project_note_id(&mut proj, 1, 4, false, 0, 0);
+    let (swapped, skipped) =
+        reassign_project_instrument(&mut proj, "piano", "bass", false, false, false, 0, 0);
     assert_eq!(swapped, 1);
+    assert_eq!(skipped, 0);
     assert_eq!(proj.events[0].note_id, 4);
     assert_eq!(
         proj.events[0].raw_midi,
@@ -1416,10 +1418,67 @@ fn toggle_view_mode_persists_default_view_mode_and_initial_state_respects_settin
 }
 
 #[test]
-fn swap_instrument_mode_defaults_to_by_instrument() {
-    let app = GmsWebStudioApp::new_for_test();
-    assert_eq!(
-        app.transpose_panel.swap_inst_mode,
-        super::SwapInstrumentMode::ByInstrument
-    );
+fn format_gear_slot_and_row_labels_render_cleanly() {
+    assert_eq!(format_gear_slot_label(0), "Empty");
+    assert_eq!(format_gear_slot_label(8), "Empty");
+    assert_eq!(format_gear_slot_label(ID_AUDIO_GEAR), "Empty");
+    assert_eq!(format_gear_slot_label(ID_REPEAT_START), "Empty");
+    assert_eq!(format_gear_slot_label(1), "Piano");
+    assert_eq!(format_gear_slot_label(2), "Sharp Piano");
+    assert_eq!(format_gear_slot_label(3), "Flat Piano");
+    assert_eq!(format_gear_slot_label(7), "Drum");
+
+    assert_eq!(format_gear_row_label(0, 6), "—");
+    assert_eq!(format_gear_row_label(ID_AUDIO_GEAR, 6), "—");
+    assert_eq!(format_gear_row_label(1, 0), "0: B");
+    assert_eq!(format_gear_row_label(1, 6), "6: C");
+    assert_eq!(format_gear_row_label(2, 6), "6: C#");
+    assert_eq!(format_gear_row_label(3, 6), "6: Cb");
+    assert_eq!(format_gear_row_label(1, 99), "13: c");
+    assert_eq!(format_gear_row_label(7, 0), "0: Kick");
+    assert_eq!(format_gear_row_label(7, 6), "6: Crash");
+    assert_eq!(format_gear_row_label(7, 7), "7: Kick");
+}
+
+#[test]
+fn action_save_gear_slots_saves_musical_slots_strips_invalid_updates_raw_midi_and_pushes_undo() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.sel.selected_idx = Some(0);
+    app.note_panel.gear_slots = [
+        (1, 6),             // valid Piano row 6
+        (ID_AUDIO_GEAR, 3), // non-musical -> stripped to (0, 0)
+        (8, 2),             // Blank -> stripped to (0, 0)
+        (21, 99),           // Sharp Guitar, row clamped to 13
+        (0, 5),             // Empty -> (0, 0)
+    ];
+    app.note_panel.gear_vol = 88;
+
+    assert!(app.sel.undo_stack.is_empty());
+    app.action_save_gear_slots();
+
+    assert_eq!(app.sel.undo_stack.len(), 1);
+    let ev = &app.doc.project.events[0];
+    assert_eq!(ev.cell_type, 1);
+    assert_eq!(ev.note_id, ID_AUDIO_GEAR);
+    assert_eq!(ev.key.as_ref(), "audio_gear");
+    assert_eq!(ev.vol_pct, 88);
+    assert_eq!(ev.gear_data, [1, 6, 0, 0, 0, 0, 21, 13, 0, 0]);
+    assert_eq!(ev.raw_midi, app.doc.project.compute_raw_midi_for_cell(1, 6));
+    assert_eq!(app.note_panel.gear_slots[1], (0, 0));
+    assert_eq!(app.note_panel.gear_slots[2], (0, 0));
+    assert_eq!(app.note_panel.gear_slots[3], (21, 13));
+    assert_eq!(app.note_panel.gear_slots[4], (0, 0));
+    assert_eq!(app.ui.status_text, "Saved 5-slot AudioGear rack.");
 }

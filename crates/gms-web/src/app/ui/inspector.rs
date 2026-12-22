@@ -1,16 +1,19 @@
 //! Right-hand 4-tab workstation notebook (and mobile floating Inspector drawer).
 
 use egui::{RichText, Vec2};
+use gms_core_public::models::cells::is_musical_note_id;
 use gms_core_public::registry::{
-    default_base_midi_map, note_id_to_instrument_key, ID_AUDIO_GEAR, ID_REPEAT_END,
-    ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS,
+    default_base_midi_map, note_id_to_instrument_key, GT_REGISTRY, ID_AUDIO_GEAR, ID_REPEAT_END,
+    ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
 use gms_renderer::theme::ThemeMode;
 
 use crate::api::BundleAction;
 
-use super::super::transforms::apply_song_settings_to_project;
-use super::super::{GmsWebStudioApp, RightTab, SwapInstrumentMode};
+use super::super::transforms::{
+    apply_song_settings_to_project, format_gear_row_label, format_gear_slot_label,
+};
+use super::super::{GmsWebStudioApp, RightTab};
 
 impl GmsWebStudioApp {
     pub(super) fn show_notebook_tabs_content(&mut self, ui: &mut egui::Ui) {
@@ -264,7 +267,7 @@ impl GmsWebStudioApp {
         ui.group(|ui| {
             ui.label(RichText::new("Audio Gear (5-Slot Combo)").strong());
             egui::Grid::new("gear_slots_grid")
-                .num_columns(if narrow_inspector { 2 } else { 4 })
+                .num_columns(if narrow_inspector { 2 } else { 3 })
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     for (s, slot) in self
@@ -274,13 +277,42 @@ impl GmsWebStudioApp {
                         .enumerate()
                         .take(MAX_GEAR_SLOTS)
                     {
-                        ui.label(format!("Slot {} ID:", s + 1));
-                        ui.add(egui::DragValue::new(&mut slot.0).range(0..=34));
+                        ui.label(format!("Slot {}:", s + 1));
+                        let inst_w = if narrow_inspector { 148.0 } else { 130.0 };
+                        egui::ComboBox::from_id_salt(format!("gear_slot_inst_cb_{s}"))
+                            .selected_text(format_gear_slot_label(slot.0))
+                            .width(inst_w)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut slot.0, 0u8, "Empty");
+                                for &nid in &GT_REGISTRY.ui_order {
+                                    if is_musical_note_id(nid) {
+                                        ui.selectable_value(
+                                            &mut slot.0,
+                                            nid,
+                                            format_gear_slot_label(nid),
+                                        );
+                                    }
+                                }
+                            });
                         if narrow_inspector {
                             ui.end_row();
+                            ui.label("Pitch:");
                         }
-                        ui.label("Row (0..13):");
-                        ui.add(egui::DragValue::new(&mut slot.1).range(0..=13));
+                        let slot_active = slot.0 != 0 && is_musical_note_id(slot.0);
+                        ui.add_enabled_ui(slot_active, |ui| {
+                            egui::ComboBox::from_id_salt(format!("gear_slot_row_cb_{s}"))
+                                .selected_text(format_gear_row_label(slot.0, slot.1))
+                                .width(82.0)
+                                .show_ui(ui, |ui| {
+                                    for r in 0u8..(STAFF_ROWS as u8) {
+                                        ui.selectable_value(
+                                            &mut slot.1,
+                                            r,
+                                            format_gear_row_label(slot.0, r),
+                                        );
+                                    }
+                                });
+                        });
                         ui.end_row();
                     }
                 });
@@ -296,23 +328,7 @@ impl GmsWebStudioApp {
                     )
                     .clicked()
                 {
-                    if let Some(idx) = self.sel.selected_idx {
-                        self.push_undo();
-                        let mut gd = [0u8; 10];
-                        for s in 0..MAX_GEAR_SLOTS {
-                            gd[s * 2] = self.note_panel.gear_slots[s].0;
-                            gd[s * 2 + 1] = self.note_panel.gear_slots[s].1.min(13);
-                        }
-                        if let Some(ev) = self.doc.project.events.get_mut(idx) {
-                            ev.cell_type = 1;
-                            ev.note_id = ID_AUDIO_GEAR;
-                            ev.key = std::borrow::Cow::Borrowed("audio_gear");
-                            ev.gear_data = gd;
-                            ev.vol_pct = self.note_panel.gear_vol.clamp(1, 100);
-                        }
-                        self.mark_project_mutated();
-                        self.ui.status_text = "Saved 5-slot AudioGear rack.".to_string();
-                    }
+                    self.action_save_gear_slots();
                 }
                 if ui.button("Unpack Gears").clicked() {
                     self.dispatch_bundle(BundleAction::Unbundle, true);
@@ -408,83 +424,51 @@ impl GmsWebStudioApp {
 
         ui.add_space(6.0);
         ui.group(|ui| {
+            ui.label(RichText::new("Swap Instrument").strong());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Swap Instrument").strong());
-                ui.selectable_value(
-                    &mut self.transpose_panel.swap_inst_mode,
-                    SwapInstrumentMode::ByInstrument,
-                    "By Instrument",
-                );
-                ui.selectable_value(
-                    &mut self.transpose_panel.swap_inst_mode,
-                    SwapInstrumentMode::ByNoteId,
-                    "By Note ID",
-                );
+                ui.label("From:");
+                egui::ComboBox::from_id_salt("rep_from_inst_cb")
+                    .selected_text(&self.transpose_panel.rep_from_key)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.transpose_panel.rep_from_key,
+                            "ALL".to_string(),
+                            "ALL",
+                        );
+                        for &k in &INSTRUMENT_KEYS {
+                            ui.selectable_value(
+                                &mut self.transpose_panel.rep_from_key,
+                                k.to_string(),
+                                k,
+                            );
+                        }
+                    });
+                ui.label("To:");
+                egui::ComboBox::from_id_salt("rep_to_inst_cb")
+                    .selected_text(&self.transpose_panel.rep_to_key)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for &k in &INSTRUMENT_KEYS {
+                            ui.selectable_value(
+                                &mut self.transpose_panel.rep_to_key,
+                                k.to_string(),
+                                k,
+                            );
+                        }
+                    });
+                if ui.button("Reassign").clicked() {
+                    self.action_reassign_instrument();
+                }
             });
-            match self.transpose_panel.swap_inst_mode {
-                SwapInstrumentMode::ByNoteId => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("From ID:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.transpose_panel.rep_from_id)
-                                .range(1..=34),
-                        );
-                        ui.label("To ID:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.transpose_panel.rep_to_id).range(1..=34),
-                        );
-                        if ui.button("Swap").clicked() {
-                            self.action_replace_note_id();
-                        }
-                    });
-                }
-                SwapInstrumentMode::ByInstrument => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("From:");
-                        egui::ComboBox::from_id_salt("rep_from_inst_cb")
-                            .selected_text(&self.transpose_panel.rep_from_key)
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.transpose_panel.rep_from_key,
-                                    "ALL".to_string(),
-                                    "ALL",
-                                );
-                                for &k in &INSTRUMENT_KEYS {
-                                    ui.selectable_value(
-                                        &mut self.transpose_panel.rep_from_key,
-                                        k.to_string(),
-                                        k,
-                                    );
-                                }
-                            });
-                        ui.label("To:");
-                        egui::ComboBox::from_id_salt("rep_to_inst_cb")
-                            .selected_text(&self.transpose_panel.rep_to_key)
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                for &k in &INSTRUMENT_KEYS {
-                                    ui.selectable_value(
-                                        &mut self.transpose_panel.rep_to_key,
-                                        k.to_string(),
-                                        k,
-                                    );
-                                }
-                            });
-                        if ui.button("Reassign").clicked() {
-                            self.action_reassign_instrument();
-                        }
-                    });
-                    ui.checkbox(&mut self.transpose_panel.rep_remap_pitch, "Remap Pitch to Target Range")
-                        .on_hover_text(
-                            "Re-solve row & accidental from MIDI pitch using the target instrument's root MIDI and Octave Fold setting (matches MIDI Import).",
-                        );
-                    ui.checkbox(
-                        &mut self.transpose_panel.rep_include_gear,
-                        "Include AudioGear Slots",
-                    );
-                }
-            }
+            ui.checkbox(&mut self.transpose_panel.rep_remap_pitch, "Remap Pitch to Target Range")
+                .on_hover_text(
+                    "Re-solve row & accidental from MIDI pitch using the target instrument's root MIDI and Octave Fold setting (matches MIDI Import).",
+                );
+            ui.checkbox(
+                &mut self.transpose_panel.rep_include_gear,
+                "Include AudioGear Slots",
+            );
             ui.checkbox(
                 &mut self.transpose_panel.replace_in_range,
                 "Only Swap Notes Inside Selected Range",

@@ -6,13 +6,13 @@ use gms_core_public::models::cells::is_musical_note_id;
 use gms_core_public::models::gmsu::GMSUEvent;
 use gms_core_public::registry::{
     choose_pitch_candidate, default_base_midi_for_key, instrument_pitch_lookup, ID_AUDIO_GEAR,
-    STAFF_ROWS,
+    MAX_GEAR_SLOTS, STAFF_ROWS,
 };
 use gms_renderer::sequencer::SequencerViewMode;
 
 use super::transforms::{
-    compute_gear_raw_midi, reassign_project_instrument, replace_project_note_id,
-    shift_gear_data_rows, transpose_project_events,
+    compute_gear_raw_midi, reassign_project_instrument, shift_gear_data_rows,
+    transpose_project_events,
 };
 use super::{
     ActiveCompactTickRanges, EventDurDelta, EventPosDelta, GmsWebStudioApp, UndoEntry,
@@ -655,21 +655,34 @@ impl GmsWebStudioApp {
         );
     }
 
-    pub(super) fn action_replace_note_id(&mut self) {
-        let from_id = self.transpose_panel.rep_from_id;
-        let to_id = self.transpose_panel.rep_to_id;
+    pub(super) fn action_save_gear_slots(&mut self) {
+        let Some(idx) = self.sel.selected_idx else {
+            return;
+        };
+        let Some(ev_row) = self.doc.project.events.get(idx).map(|ev| ev.row_y) else {
+            return;
+        };
+        let mut gd = [0u8; 10];
+        for s in 0..MAX_GEAR_SLOTS {
+            let (sub_id, row) = self.note_panel.gear_slots[s];
+            if is_musical_note_id(sub_id) {
+                gd[s * 2] = sub_id;
+                gd[s * 2 + 1] = row.min((STAFF_ROWS - 1) as u8);
+            }
+        }
         self.push_undo();
-        let count = replace_project_note_id(
-            &mut self.doc.project,
-            from_id,
-            to_id,
-            self.transpose_panel.replace_in_range,
-            self.sel.range_start_tick,
-            self.sel.range_end_tick,
-        );
+        let raw_midi = compute_gear_raw_midi(&self.doc.project, ID_AUDIO_GEAR, ev_row, &gd);
+        if let Some(ev) = self.doc.project.events.get_mut(idx) {
+            ev.cell_type = 1;
+            ev.note_id = ID_AUDIO_GEAR;
+            ev.key = std::borrow::Cow::Borrowed("audio_gear");
+            ev.gear_data = gd;
+            ev.vol_pct = self.note_panel.gear_vol.clamp(1, 100);
+            ev.raw_midi = raw_midi;
+        }
         self.mark_project_mutated();
         self.sync_selected_inspector();
-        self.ui.status_text = format!("Swapped {count} note(s) from ID {from_id} to {to_id}.");
+        self.ui.status_text = "Saved 5-slot AudioGear rack.".to_string();
     }
 
     pub(super) fn action_reassign_instrument(&mut self) {

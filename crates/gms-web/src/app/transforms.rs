@@ -6,8 +6,8 @@ use gms_core_public::models::gmsu::GMSUProject;
 use gms_core_public::registry::{
     choose_pitch_candidate, compute_raw_midi_for_cell, default_base_midi_for_key, get_note_info,
     instrument_key_to_default_note_id, instrument_pitch_lookup, note_id_to_instrument_key,
-    DRUM_MIDI_NOTES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, ID_AUDIO_GEAR, ID_REPEAT_END,
-    ID_REPEAT_START, MAX_GEAR_SLOTS, STAFF_ROWS,
+    DRUM_MIDI_NOTES, DRUM_NAMES, DRUM_PITCHES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY,
+    GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
 use gms_renderer::sequencer::{SequencerViewMode, SequencerViewportState};
 
@@ -131,37 +131,6 @@ pub(super) fn transpose_project_events(
         }
     }
     moved
-}
-
-pub(super) fn replace_project_note_id(
-    project: &mut GMSUProject,
-    from_id: u8,
-    to_id: u8,
-    in_range: bool,
-    range_start_tick: u32,
-    range_end_tick: u32,
-) -> usize {
-    let to_key = note_id_to_instrument_key(to_id).unwrap_or("other");
-    let mut count = 0usize;
-    for idx in 0..project.events.len() {
-        let matches = {
-            let ev = &project.events[idx];
-            let within = !in_range
-                || range_end_tick <= range_start_tick
-                || (ev.tick >= range_start_tick && ev.tick < range_end_tick);
-            within && ev.cell_type == 0 && ev.note_id == from_id
-        };
-        if matches {
-            let row_y = project.events[idx].row_y as usize;
-            let new_midi = project.compute_raw_midi_for_cell(to_id, row_y);
-            let ev = &mut project.events[idx];
-            ev.note_id = to_id;
-            ev.key = gms_core_public::models::intern_instrument_key(to_key);
-            ev.raw_midi = new_midi;
-            count += 1;
-        }
-    }
-    count
 }
 
 pub(super) fn map_note_id_to_instrument(old_nid: u8, to_key: &str) -> u8 {
@@ -446,4 +415,29 @@ pub(super) fn format_note_label(nid: u8) -> String {
     } else {
         format!("[{nid:02}] Note {nid}")
     }
+}
+
+pub(super) fn format_gear_slot_label(nid: u8) -> String {
+    if nid == 0 || !is_musical_note_id(nid) {
+        return "Empty".to_string();
+    }
+    get_note_info(nid)
+        .map(|info| info.name.to_string())
+        .unwrap_or_else(|| "Empty".to_string())
+}
+
+pub(super) fn format_gear_row_label(nid: u8, row: u8) -> String {
+    let r = (row as usize).min(STAFF_ROWS - 1);
+    if nid == 0 || !is_musical_note_id(nid) {
+        return "—".to_string();
+    }
+    if note_id_to_instrument_key(nid) == Some("drum") {
+        return format!("{r}: {}", DRUM_NAMES[DRUM_PITCHES[r] as usize]);
+    }
+    let acc = match get_note_info(nid).and_then(|i| i.accidental) {
+        Some('#') => "#",
+        Some('b') => "b",
+        _ => "",
+    };
+    format!("{r}: {}{acc}", GT_ROW_NOTE_LETTERS[r])
 }

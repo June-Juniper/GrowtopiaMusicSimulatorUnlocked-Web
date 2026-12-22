@@ -68,12 +68,6 @@ pub enum RightTab {
     CompressSheet,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SwapInstrumentMode {
-    ByNoteId,
-    ByInstrument,
-}
-
 #[derive(Clone, Debug)]
 struct UndoSnapshot {
     project: GMSUProject,
@@ -312,9 +306,6 @@ pub struct TransposeGearPanelState {
     transpose_key: String,
     transpose_in_range: bool,
     manual_base_midi: i32,
-    swap_inst_mode: SwapInstrumentMode,
-    rep_from_id: u8,
-    rep_to_id: u8,
     rep_from_key: String,
     rep_to_key: String,
     rep_remap_pitch: bool,
@@ -603,9 +594,6 @@ impl GmsWebStudioApp {
                 transpose_key: "ALL".to_string(),
                 transpose_in_range: false,
                 manual_base_midi: 50,
-                swap_inst_mode: SwapInstrumentMode::ByInstrument,
-                rep_from_id: 1,
-                rep_to_id: 20,
                 rep_from_key: "piano".to_string(),
                 rep_to_key: "guitar".to_string(),
                 rep_remap_pitch: true,

@@ -2,6 +2,7 @@
 
 use gms_core_public::codecs::gmsf_io::GMSFProject;
 use gms_core_public::codecs::unroll::resolve_project_step_ticks;
+use gms_core_public::models::cells::is_musical_note_id;
 use gms_core_public::models::gmsu::GMSUProject;
 use gms_core_public::registry::{MAX_GEAR_SLOTS, STAFF_ROWS};
 use gms_renderer::sequencer::{SequencerRenderData, SequencerViewMode};
@@ -206,7 +207,13 @@ impl GmsWebStudioApp {
                 self.note_panel.ev_vol = ev.vol_pct;
                 self.note_panel.ev_midi = ev.raw_midi;
                 for s in 0..MAX_GEAR_SLOTS {
-                    self.note_panel.gear_slots[s] = (ev.gear_data[s * 2], ev.gear_data[s * 2 + 1]);
+                    let sub_id = ev.gear_data[s * 2];
+                    let sub_row = ev.gear_data[s * 2 + 1].min((STAFF_ROWS - 1) as u8);
+                    self.note_panel.gear_slots[s] = if is_musical_note_id(sub_id) {
+                        (sub_id, sub_row)
+                    } else {
+                        (0, 0)
+                    };
                 }
                 self.note_panel.gear_vol = ev.vol_pct;
             }
