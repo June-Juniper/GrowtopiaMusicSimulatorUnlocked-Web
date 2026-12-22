@@ -1,6 +1,7 @@
 //! Growtopia Music Simulator note registry, pitch lookup tables, and BaseMIDI solver.
 //! Exact port of `gms_studio/common/registry.py`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -31,6 +32,7 @@ pub const GT_ROW_NOTE_LETTERS: [&str; STAFF_ROWS] = [
 ];
 
 pub const DRUM_MIDI_NOTES: [u8; 7] = [36, 38, 42, 46, 41, 43, 49];
+pub const DRUM_NAMES: [&str; 7] = ["Kick", "Snare", "CHat", "OHat", "LTom", "HTom", "Crash"];
 pub const DRUM_ROWS_LEGACY_BUGGY: [usize; 7] = [13, 12, 11, 10, 9, 8, 7];
 pub const DRUM_ROWS_FIXED: [usize; 7] = [7, 8, 9, 10, 11, 12, 13];
 
@@ -284,14 +286,7 @@ pub const fn build_gt_note_registry() -> GtRegistry {
         None,
         None,
     );
-    set_single(
-        &mut notes,
-        14,
-        "Spooky",
-        Some(NATURAL_PITCHES),
-        None,
-        None,
-    );
+    set_single(&mut notes, 14, "Spooky", Some(NATURAL_PITCHES), None, None);
     set_single(
         &mut notes,
         ID_AUDIO_GEAR as usize,
@@ -309,14 +304,7 @@ pub const fn build_gt_note_registry() -> GtRegistry {
         "Flat Flute",
         'F',
     );
-    set_single(
-        &mut notes,
-        19,
-        "Festive",
-        Some(NATURAL_PITCHES),
-        None,
-        None,
-    );
+    set_single(&mut notes, 19, "Festive", Some(NATURAL_PITCHES), None, None);
     set_triad(
         &mut notes,
         &mut ui_order,
@@ -373,8 +361,83 @@ pub const fn build_gt_note_registry() -> GtRegistry {
     }
 }
 
+pub const NOTE_ID_TO_INSTRUMENT_KEY: [Option<&'static str>; 35] = [
+    None,            // 0: Empty
+    Some("piano"),   // 1: Piano
+    Some("piano"),   // 2: Sharp Piano
+    Some("piano"),   // 3: Flat Piano
+    Some("bass"),    // 4: Bass
+    Some("bass"),    // 5: Sharp Bass
+    Some("bass"),    // 6: Flat Bass
+    Some("drum"),    // 7: Drum
+    None,            // 8: Blank
+    Some("sax"),     // 9: Sax
+    Some("sax"),     // 10: Sharp Sax
+    Some("sax"),     // 11: Flat Sax
+    None,            // 12: Repeat Begin
+    None,            // 13: Repeat End
+    Some("spooky"),  // 14: Spooky
+    None,            // 15: Audio Gear
+    Some("flute"),   // 16: Flute
+    Some("flute"),   // 17: Sharp Flute
+    Some("flute"),   // 18: Flat Flute
+    Some("festive"), // 19: Festive
+    Some("guitar"),  // 20: Guitar
+    Some("guitar"),  // 21: Sharp Guitar
+    Some("guitar"),  // 22: Flat Guitar
+    Some("violin"),  // 23: Violin
+    Some("violin"),  // 24: Sharp Violin
+    Some("violin"),  // 25: Flat Violin
+    Some("lyre"),    // 26: Lyre
+    Some("lyre"),    // 27: Sharp Lyre
+    Some("lyre"),    // 28: Flat Lyre
+    Some("eguitar"), // 29: Electric Guitar
+    Some("eguitar"), // 30: Sharp Electric Guitar
+    Some("eguitar"), // 31: Flat Electric Guitar
+    Some("trumpet"), // 32: Mexican Trumpet
+    Some("trumpet"), // 33: Sharp Mexican Trumpet
+    Some("trumpet"), // 34: Flat Mexican Trumpet
+];
+
+/// Maps a canonical Growtopia instrument key to its index in `INSTRUMENT_KEYS` (`0..13`).
+#[inline]
+pub fn instrument_key_to_index(key: &str) -> Option<usize> {
+    match key {
+        "piano" => Some(0),
+        "bass" => Some(1),
+        "drum" => Some(2),
+        "sax" => Some(3),
+        "flute" => Some(4),
+        "guitar" => Some(5),
+        "violin" => Some(6),
+        "lyre" => Some(7),
+        "eguitar" => Some(8),
+        "trumpet" => Some(9),
+        "spooky" => Some(10),
+        "festive" => Some(11),
+        "other" => Some(12),
+        _ => None,
+    }
+}
+
+/// Returns the static `&'static str` for a canonical instrument key, if known.
+#[inline]
+pub fn static_instrument_key(key: &str) -> Option<&'static str> {
+    instrument_key_to_index(key).map(|idx| INSTRUMENT_KEYS[idx])
+}
+
+/// Interns an instrument key into `Cow::Borrowed(&'static str)` for all 13 canonical
+/// `INSTRUMENT_KEYS`, falling back to `Cow::Owned` for custom keys.
+#[inline]
+pub fn intern_instrument_key(s: &str) -> Cow<'static, str> {
+    match static_instrument_key(s) {
+        Some(k) => Cow::Borrowed(k),
+        None => Cow::Owned(s.to_string()),
+    }
+}
+
 pub fn is_valid_instrument_key(key: &str) -> bool {
-    INSTRUMENT_KEYS.contains(&key)
+    instrument_key_to_index(key).is_some()
 }
 
 pub fn default_base_midi_map() -> BTreeMap<String, i32> {
@@ -424,17 +487,13 @@ pub fn get_note_info(note_id: u8) -> Option<&'static NoteInfo> {
     GT_REGISTRY.notes.get(note_id as usize)
 }
 
-/// Maps a GMSF Note ID (1..34) to its instrument key.
+/// Maps a GMSF Note ID (1..34) to its instrument key via an O(1) const lookup table.
+#[inline]
 pub fn note_id_to_instrument_key(note_id: u8) -> Option<&'static str> {
-    if note_id == 14 {
-        return Some("spooky");
-    }
-    if note_id == 19 {
-        return Some("festive");
-    }
-    let info = GT_REGISTRY.notes.get(note_id as usize)?;
-    let letter = info.letter?;
-    letter_to_instrument_key(letter)
+    NOTE_ID_TO_INSTRUMENT_KEY
+        .get(note_id as usize)
+        .copied()
+        .flatten()
 }
 
 pub type InstrumentPitchLookup = BTreeMap<&'static str, BTreeMap<i32, Vec<PitchCandidate>>>;
@@ -467,11 +526,14 @@ pub fn build_instrument_pitch_lookup() -> InstrumentPitchLookup {
         let inst_map = lookup.entry(inst_key).or_default();
         let row_limit = if inst_key == "drum" { 7 } else { STAFF_ROWS };
         for (row_y, &semi) in pitches[..row_limit].iter().enumerate() {
-            inst_map.entry(semi as i32).or_default().push(PitchCandidate {
-                note_id: info.id,
-                row_y,
-                accidental: acc_name,
-            });
+            inst_map
+                .entry(semi as i32)
+                .or_default()
+                .push(PitchCandidate {
+                    note_id: info.id,
+                    row_y,
+                    accidental: acc_name,
+                });
         }
     }
 
@@ -495,7 +557,10 @@ pub fn choose_pitch_candidate(
     let pc = midi_note.rem_euclid(12) as usize;
     let pref = PITCH_CLASS_ACCIDENTAL[pc];
     if pref == Accidental::Sharp {
-        if let Some(&c) = candidates.iter().find(|c| c.accidental == Accidental::Sharp) {
+        if let Some(&c) = candidates
+            .iter()
+            .find(|c| c.accidental == Accidental::Sharp)
+        {
             return Some(c);
         }
         if let Some(&c) = candidates.iter().find(|c| c.accidental == Accidental::Flat) {
@@ -503,4 +568,241 @@ pub fn choose_pitch_candidate(
         }
     }
     Some(candidates[0])
+}
+
+/// Maps any General MIDI percussion pitch (35..81) to one of the 7 Growtopia drum notes.
+pub fn remap_gm_drum_to_gt(midi_note: i32) -> u8 {
+    match midi_note {
+        36 | 38 | 42 | 46 | 41 | 43 | 49 => midi_note as u8,
+        35 => 36,
+        37 | 39 | 40 => 38,
+        44 | 69 | 70 | 73 | 74 | 75 => 42,
+        51 | 53 | 59 | 71 | 72 => 46,
+        45 | 47 | 62..=68 | 78 => 41,
+        48 | 50 | 60 | 61 | 76 | 77 | 79 => 43,
+        52 | 54..=58 | 80 | 81 => 49,
+        n if n < 37 => 36,
+        n if n <= 40 => 38,
+        _ => 49,
+    }
+}
+
+/// Maps a canonical Growtopia instrument key to its default (natural) Note ID.
+pub fn instrument_key_to_default_note_id(key: &str) -> u8 {
+    match key {
+        "piano" | "other" => 1,
+        "bass" => 4,
+        "drum" => 7,
+        "sax" => 9,
+        "spooky" => 14,
+        "flute" => 16,
+        "festive" => 19,
+        "guitar" => 20,
+        "violin" => 23,
+        "lyre" => 26,
+        "eguitar" => 29,
+        "trumpet" => 32,
+        _ => 1,
+    }
+}
+
+/// Maps a Growtopia Note ID (`1..=34`) to `(letter, accidental)` matching `registry.py` + `gui.py`.
+pub fn note_letter_and_accidental(note_id: u8) -> (&'static str, &'static str) {
+    match note_id {
+        1 => ("P", ""),
+        2 => ("P", "#"),
+        3 => ("P", "b"),
+        4 => ("B", ""),
+        5 => ("B", "#"),
+        6 => ("B", "b"),
+        7 => ("D", ""),
+        9 => ("S", ""),
+        10 => ("S", "#"),
+        11 => ("S", "b"),
+        12 => ("|:", ""),
+        13 => (":|", ""),
+        14 => ("S", ""),
+        15 => ("@G", ""),
+        16 => ("F", ""),
+        17 => ("F", "#"),
+        18 => ("F", "b"),
+        19 => ("F", ""),
+        20 => ("G", ""),
+        21 => ("G", "#"),
+        22 => ("G", "b"),
+        23 => ("V", ""),
+        24 => ("V", "#"),
+        25 => ("V", "b"),
+        26 => ("L", ""),
+        27 => ("L", "#"),
+        28 => ("L", "b"),
+        29 => ("E", ""),
+        30 => ("E", "#"),
+        31 => ("E", "b"),
+        32 => ("T", ""),
+        33 => ("T", "#"),
+        34 => ("T", "b"),
+        _ => ("?", ""),
+    }
+}
+
+/// Pre-resolves `base_midi_by_key` into a flat `[i32; 13]` table indexed by `instrument_key_to_index`.
+pub fn resolve_base_midi_table(base_midi_by_key: &BTreeMap<String, i32>) -> [i32; 13] {
+    let mut table = [DEFAULT_BASE_MIDI; 13];
+    for (idx, &(k, def)) in DEFAULT_BASE_MIDI_BY_KEY.iter().enumerate() {
+        let lookup_key = if k == "other" { "piano" } else { k };
+        table[idx] = base_midi_by_key
+            .get(k)
+            .or_else(|| base_midi_by_key.get(lookup_key))
+            .copied()
+            .unwrap_or_else(|| {
+                if k == "other" {
+                    default_base_midi_for_key("piano")
+                } else {
+                    def
+                }
+            });
+    }
+    table
+}
+
+/// Fast table-backed variant of [`compute_cell_midi_note`] using a pre-resolved `[i32; 13]` table.
+#[inline]
+pub fn compute_cell_midi_note_fast(
+    note_id: u8,
+    row_y: usize,
+    base_midi_table: &[i32; 13],
+    drum_rows: &[usize; 7],
+) -> (Option<&'static str>, Option<u8>) {
+    let Some(ikey) = note_id_to_instrument_key(note_id) else {
+        return (None, None);
+    };
+    if ikey == "drum" || note_id == 7 {
+        let d_idx = drum_rows
+            .iter()
+            .position(|&dr| dr == row_y)
+            .unwrap_or(row_y % DRUM_MIDI_NOTES.len());
+        return (Some("drum"), Some(DRUM_MIDI_NOTES[d_idx]));
+    }
+    let Some(pitches) = GT_REGISTRY
+        .notes
+        .get(note_id as usize)
+        .and_then(|n| n.pitches)
+    else {
+        return (Some(ikey), None);
+    };
+    if row_y >= pitches.len() {
+        return (Some(ikey), None);
+    }
+    let semi = pitches[row_y] as i32;
+    let base = instrument_key_to_index(ikey)
+        .map(|idx| base_midi_table[idx])
+        .unwrap_or_else(|| default_base_midi_for_key(ikey));
+    let midi = base.saturating_add(semi).clamp(0, 127) as u8;
+    (Some(ikey), Some(midi))
+}
+
+/// Fast table-backed variant of [`compute_raw_midi_for_cell`] using a pre-resolved `[i32; 13]` table.
+#[inline]
+pub fn compute_raw_midi_for_cell_fast(
+    rows: usize,
+    legacy_drums: bool,
+    base_midi_table: &[i32; 13],
+    note_id: u8,
+    row_y: usize,
+) -> u8 {
+    let max_row = rows.min(STAFF_ROWS).saturating_sub(1);
+    let r = row_y.min(max_row);
+    let drum_rows = if legacy_drums {
+        &DRUM_ROWS_LEGACY_BUGGY
+    } else {
+        &DRUM_ROWS_FIXED
+    };
+    if let (_, Some(midi)) = compute_cell_midi_note_fast(note_id, r, base_midi_table, drum_rows) {
+        return midi;
+    }
+    let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
+    let pitches = GT_REGISTRY
+        .notes
+        .get(note_id as usize)
+        .and_then(|n| n.pitches)
+        .unwrap_or(NATURAL_PITCHES);
+    let semi = pitches.get(r).copied().unwrap_or(0) as i32;
+    let base_m = instrument_key_to_index(ikey)
+        .map(|idx| base_midi_table[idx])
+        .unwrap_or_else(|| default_base_midi_for_key(ikey));
+    base_m.saturating_add(semi).clamp(0, 127) as u8
+}
+
+/// Resolves `(instrument_key, midi_note)` for a plain/sub-slot cell, or `(ikey, None)` if out of pitch bounds.
+pub fn compute_cell_midi_note(
+    note_id: u8,
+    row_y: usize,
+    base_midi_by_key: &BTreeMap<String, i32>,
+    drum_rows: &[usize; 7],
+) -> (Option<&'static str>, Option<u8>) {
+    let Some(ikey) = note_id_to_instrument_key(note_id) else {
+        return (None, None);
+    };
+    if ikey == "drum" || note_id == 7 {
+        let d_idx = drum_rows
+            .iter()
+            .position(|&dr| dr == row_y)
+            .unwrap_or(row_y % DRUM_MIDI_NOTES.len());
+        return (Some("drum"), Some(DRUM_MIDI_NOTES[d_idx]));
+    }
+    let Some(pitches) = GT_REGISTRY
+        .notes
+        .get(note_id as usize)
+        .and_then(|n| n.pitches)
+    else {
+        return (Some(ikey), None);
+    };
+    if row_y >= pitches.len() {
+        return (Some(ikey), None);
+    }
+    let semi = pitches[row_y] as i32;
+    let lookup_key = if ikey == "other" { "piano" } else { ikey };
+    let base = base_midi_by_key
+        .get(ikey)
+        .or_else(|| base_midi_by_key.get(lookup_key))
+        .copied()
+        .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
+    let midi = base.saturating_add(semi).clamp(0, 127) as u8;
+    (Some(ikey), Some(midi))
+}
+
+/// Resolves the raw MIDI note number (`0..=127`) for a `(note_id, row_y)` cell,
+/// clamping `row_y` to `rows` and falling back to piano/`NATURAL_PITCHES` when `note_id` has no pitch table.
+pub fn compute_raw_midi_for_cell(
+    rows: usize,
+    legacy_drums: bool,
+    base_midi_by_key: &BTreeMap<String, i32>,
+    note_id: u8,
+    row_y: usize,
+) -> u8 {
+    let max_row = rows.min(STAFF_ROWS).saturating_sub(1);
+    let r = row_y.min(max_row);
+    let drum_rows = if legacy_drums {
+        &DRUM_ROWS_LEGACY_BUGGY
+    } else {
+        &DRUM_ROWS_FIXED
+    };
+    if let (_, Some(midi)) = compute_cell_midi_note(note_id, r, base_midi_by_key, drum_rows) {
+        return midi;
+    }
+    let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
+    let pitches = GT_REGISTRY
+        .notes
+        .get(note_id as usize)
+        .and_then(|n| n.pitches)
+        .unwrap_or(NATURAL_PITCHES);
+    let semi = pitches.get(r).copied().unwrap_or(0) as i32;
+    let lookup_key = if ikey == "other" { "piano" } else { ikey };
+    let base_m = base_midi_by_key
+        .get(ikey)
+        .or_else(|| base_midi_by_key.get(lookup_key))
+        .copied()
+        .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
+    base_m.saturating_add(semi).clamp(0, 127) as u8
 }

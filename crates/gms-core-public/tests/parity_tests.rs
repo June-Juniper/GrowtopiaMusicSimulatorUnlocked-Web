@@ -10,15 +10,15 @@ use gms_core_public::codecs::gmsf_io::{
 use gms_core_public::codecs::gmsu_io::{parse_gmsu_bytes, serialize_gmsu_bytes};
 use gms_core_public::codecs::smf::{
     gmsf_to_midi_bytes, gmsu_to_midi_bytes, meta_event, parse_smf_bytes,
-    parse_smf_bytes_with_limits, read_gmsf_sideband_from_smf, read_vlq, write_smf_bytes,
-    write_vlq, SmfEventKind, SmfWriteEvent,
+    parse_smf_bytes_with_limits, read_gmsf_sideband_from_smf, read_vlq, write_smf_bytes, write_vlq,
+    SmfEventKind, SmfWriteEvent,
 };
-use gms_core_public::error::CodecError;
 use gms_core_public::codecs::unroll::{
     compute_cell_midi_note, extract_base_midi_from_metadata, gmsf_to_gmsu,
     resolve_project_step_ticks, try_unroll_gmsu_events, unroll_gmsu_events,
     unroll_repeat_grid_columns, unroll_tempo_map,
 };
+use gms_core_public::error::CodecError;
 use gms_core_public::models::cells::{
     count_musical_notes, is_musical_note, is_musical_note_id, AudioGearCell, Cell,
 };
@@ -30,9 +30,7 @@ use gms_core_public::registry::{
     ID_AUDIO_GEAR, ID_BLANK, ID_EMPTY, ID_REPEAT_END, ID_REPEAT_START, INSTRUMENT_KEYS,
     MAX_GEAR_SLOTS, NATURAL_PITCHES, SHARP_PITCHES, STAFF_ROWS,
 };
-use gms_core_public::settings::{
-    deep_merge_defaults, AppSettings, BaseMidiSetting,
-};
+use gms_core_public::settings::{deep_merge_defaults, AppSettings, BaseMidiSetting};
 use gms_core_public::{round_half_up, truncate_utf8_bytes};
 
 fn archive_dir() -> PathBuf {
@@ -113,7 +111,12 @@ fn test_cells_and_musical_note_predicates() {
     assert!(is_musical_note_id(34));
 
     let cols = vec![
-        vec![Cell::Note(0), Cell::Note(1), Cell::Note(12), Cell::AudioGear(gear)],
+        vec![
+            Cell::Note(0),
+            Cell::Note(1),
+            Cell::Note(12),
+            Cell::AudioGear(gear),
+        ],
         vec![Cell::Note(8), Cell::Note(15), Cell::AudioGear(zero_gear)],
     ];
     assert_eq!(count_musical_notes(&cols), 2);
@@ -140,9 +143,15 @@ fn test_gmsu_tempo_map_coalescing_and_time_conversions() {
 
     // Drum raw midi fixed vs legacy
     proj.legacy_drums = false;
-    assert_eq!(proj.compute_raw_midi_for_cell(7, DRUM_ROWS_FIXED[0]), DRUM_MIDI_NOTES[0]);
+    assert_eq!(
+        proj.compute_raw_midi_for_cell(7, DRUM_ROWS_FIXED[0]),
+        DRUM_MIDI_NOTES[0]
+    );
     proj.legacy_drums = true;
-    assert_eq!(proj.compute_raw_midi_for_cell(7, DRUM_ROWS_LEGACY_BUGGY[0]), DRUM_MIDI_NOTES[0]);
+    assert_eq!(
+        proj.compute_raw_midi_for_cell(7, DRUM_ROWS_LEGACY_BUGGY[0]),
+        DRUM_MIDI_NOTES[0]
+    );
 
     // Remap pitches
     proj.legacy_drums = false;
@@ -168,32 +177,29 @@ fn test_lineage_sync_and_merge_window() {
 
     let sub_ev_plain = GMSUEvent::new(0, 120, 0, 1, 5, 100, 62, 127, Some("piano"), None);
     let sub_ev_pruned = GMSUEvent::new(0, 120, 0, 1, 2, 100, 65, 127, Some("piano"), None);
-    let sub_ev_gear = GMSUEvent::new(
-        10,
-        120,
-        1,
-        15,
-        10,
-        80,
-        60,
-        102,
-        Some("bass"),
-        Some(&[4, 8]),
-    );
+    let sub_ev_gear = GMSUEvent::new(10, 120, 1, 15, 10, 80, 60, 102, Some("bass"), Some(&[4, 8]));
     let mut col0 = LineageColumn::new(
         cells.clone(),
         vec![0],
         false,
         None,
-        Some(vec![(-12, sub_ev_plain), (0, sub_ev_pruned), (10, sub_ev_gear)]),
+        Some(vec![
+            (-12, sub_ev_plain),
+            (0, sub_ev_pruned),
+            (10, sub_ev_gear),
+        ]),
     );
     col0.sync_sub_events_with_cells(STAFF_ROWS, 120);
     let subs = col0.sub_events.as_ref().unwrap();
     // Pruned note on row 2 removed; gear volume updated from 80 -> 60; repeat marker appended
     assert!(subs.iter().any(|(dt, e)| *dt == -12 && e.row_y == 5));
     assert!(!subs.iter().any(|(_, e)| e.row_y == 2));
-    assert!(subs.iter().any(|(_, e)| e.cell_type == 1 && e.vol_pct == 60));
-    assert!(subs.iter().any(|(_, e)| e.cell_type == 2 && e.note_id == ID_REPEAT_END));
+    assert!(subs
+        .iter()
+        .any(|(_, e)| e.cell_type == 1 && e.vol_pct == 60));
+    assert!(subs
+        .iter()
+        .any(|(_, e)| e.cell_type == 2 && e.note_id == ID_REPEAT_END));
 
     // Merge 2-column window
     let mut cells1 = vec![Cell::Note(0); STAFF_ROWS];
@@ -217,7 +223,9 @@ fn test_lineage_sync_and_merge_window() {
     // Frame 0 negative dt -12 / 2 = -6 (preserved since w_idx == 0 and dt < 0)
     assert!(merged.iter().any(|(dt, e)| *dt == -6 && e.row_y == 5));
     // Frame 1 dt (120 + 40) / 2 = 80
-    assert!(merged.iter().any(|(dt, e)| *dt == 80 && e.row_y == 6 && e.duration_ticks == 60));
+    assert!(merged
+        .iter()
+        .any(|(dt, e)| *dt == 80 && e.row_y == 6 && e.duration_ticks == 60));
 }
 
 #[test]
@@ -225,7 +233,10 @@ fn test_settings_schema_validation_and_deep_merge() {
     let mut s = AppSettings::default();
     assert_eq!(s.version, 1);
     assert_eq!(s.ui.theme, "dark");
-    assert_eq!(s.project_defaults.base_midi, BaseMidiSetting::Mode("auto".to_string()));
+    assert_eq!(
+        s.project_defaults.base_midi,
+        BaseMidiSetting::Mode("auto".to_string())
+    );
 
     let raw = json!({
         "ui": {
@@ -277,7 +288,10 @@ fn test_settings_schema_validation_and_deep_merge() {
 
     let parsed = AppSettings::from_json_value_merged(&raw);
     assert_eq!(parsed.ui.row_height, 128);
-    assert_eq!(parsed.project_defaults.base_midi, BaseMidiSetting::Fixed(127));
+    assert_eq!(
+        parsed.project_defaults.base_midi,
+        BaseMidiSetting::Fixed(127)
+    );
     assert_eq!(parsed.compact5.balance_mode, "custom");
 
     s.set("ui.theme", json!("light")).unwrap();
@@ -313,11 +327,7 @@ fn test_gmsf_byte_invariants() {
     let mut grid = vec![vec![Cell::Note(0); 4]; STAFF_ROWS];
     grid[2][0] = Cell::AudioGear(AudioGearCell::new(99, &[1, 6, 4, 10], 77));
     grid[5][1] = Cell::Note(ID_AUDIO_GEAR);
-    grid[13][3] = Cell::AudioGear(AudioGearCell::new(
-        ID_AUDIO_GEAR,
-        b"META\x04FAKE\x00",
-        100,
-    ));
+    grid[13][3] = Cell::AudioGear(AudioGearCell::new(ID_AUDIO_GEAR, b"META\x04FAKE\x00", 100));
 
     let bytes = serialize_gmsf_bytes(120, 4, &grid, ID_AUDIO_GEAR, "Real Meta").unwrap();
     let parsed = parse_gmsf_bytes(&bytes).unwrap();
@@ -521,7 +531,12 @@ fn test_archive_real_fixtures() {
 
             let re_bytes = serialize_gmsu_bytes(&proj);
             let re_proj = parse_gmsu_bytes(&re_bytes).unwrap();
-            assert_eq!(re_proj, proj, "GMSU roundtrip mismatch on {}", path.display());
+            assert_eq!(
+                re_proj,
+                proj,
+                "GMSU roundtrip mismatch on {}",
+                path.display()
+            );
 
             let probe = probe_gms_bytes(&data).expect("probe_gms_bytes should succeed for GMSU");
             assert_eq!(probe.format, "GMSU");
@@ -536,8 +551,18 @@ fn test_archive_real_fixtures() {
 
             let re_bytes = serialize_gmsf_project(&gmsf).unwrap();
             let re_gmsf = parse_gmsf_bytes(&re_bytes).unwrap();
-            assert_eq!(re_gmsf, gmsf, "GMSF roundtrip mismatch on {}", path.display());
-            assert_eq!(re_bytes, data, "GMSF byte-exact parity on {}", path.display());
+            assert_eq!(
+                re_gmsf,
+                gmsf,
+                "GMSF roundtrip mismatch on {}",
+                path.display()
+            );
+            assert_eq!(
+                re_bytes,
+                data,
+                "GMSF byte-exact parity on {}",
+                path.display()
+            );
 
             let probe = probe_gms_bytes(&data).expect("probe_gms_bytes should succeed for GMSF");
             assert_eq!(probe.format, "GMSF");
@@ -552,9 +577,18 @@ fn test_archive_real_fixtures() {
         }
     }
 
-    assert!(gmsu_count >= 1, "Expected at least 1 .gmsu fixture in _archive");
-    assert!(gmsf_count >= 1, "Expected at least 1 .gmsf fixture in _archive");
-    assert!(mid_count >= 1, "Expected at least 1 .mid fixture in _archive");
+    assert!(
+        gmsu_count >= 1,
+        "Expected at least 1 .gmsu fixture in _archive"
+    );
+    assert!(
+        gmsf_count >= 1,
+        "Expected at least 1 .gmsf fixture in _archive"
+    );
+    assert!(
+        mid_count >= 1,
+        "Expected at least 1 .mid fixture in _archive"
+    );
 
     // Specifically verify Dance_me_to_the_end_of_love.GMSF known values
     let dance_gmsf_path =
@@ -656,7 +690,8 @@ fn test_gmsu_remap_all_pitches_extreme_base_midi_no_spin_or_overflow() {
     for extreme_base in [i32::MIN, -2_000_000_000, 2_000_000_000, i32::MAX] {
         let mut proj = GMSUProject::new(480, 120.0);
         proj.fold_octave = true;
-        proj.base_midi_by_key.insert("piano".to_string(), extreme_base);
+        proj.base_midi_by_key
+            .insert("piano".to_string(), extreme_base);
         proj.events.push(GMSUEvent::new(
             0,
             120,
@@ -707,19 +742,39 @@ fn test_c1_h1_lineage_sync_unpacked_audiogear_and_real_raw_midi() {
     let fb_subs = fb_col.sub_events.as_ref().unwrap();
     assert_eq!(fb_subs.len(), 4);
     assert_eq!(
-        fb_subs.iter().find(|(_, e)| e.cell_type == 0 && e.note_id == 1).unwrap().1.raw_midi,
+        fb_subs
+            .iter()
+            .find(|(_, e)| e.cell_type == 0 && e.note_id == 1)
+            .unwrap()
+            .1
+            .raw_midi,
         74
     );
     assert_eq!(
-        fb_subs.iter().find(|(_, e)| e.cell_type == 0 && e.note_id == 4).unwrap().1.raw_midi,
+        fb_subs
+            .iter()
+            .find(|(_, e)| e.cell_type == 0 && e.note_id == 4)
+            .unwrap()
+            .1
+            .raw_midi,
         38
     );
     assert_eq!(
-        fb_subs.iter().find(|(_, e)| e.cell_type == 0 && e.note_id == 7).unwrap().1.raw_midi,
+        fb_subs
+            .iter()
+            .find(|(_, e)| e.cell_type == 0 && e.note_id == 7)
+            .unwrap()
+            .1
+            .raw_midi,
         36
     );
     assert_eq!(
-        fb_subs.iter().find(|(_, e)| e.cell_type == 1).unwrap().1.raw_midi,
+        fb_subs
+            .iter()
+            .find(|(_, e)| e.cell_type == 1)
+            .unwrap()
+            .1
+            .raw_midi,
         36
     );
 
@@ -769,9 +824,31 @@ fn test_h2_fallback_base_midi_uses_instrument_default() {
 fn test_h3_unroll_gmsu_events_with_repeats_and_end_tick() {
     let mut proj = GMSUProject::new(480, 120.0);
     proj.events = vec![
-        GMSUEvent::new(120, 120, 2, ID_REPEAT_START as i32, 0, 100, 60, 127, Some("other"), None),
+        GMSUEvent::new(
+            120,
+            120,
+            2,
+            ID_REPEAT_START as i32,
+            0,
+            100,
+            60,
+            127,
+            Some("other"),
+            None,
+        ),
         GMSUEvent::new(240, 120, 0, 1, 5, 100, 65, 127, Some("piano"), None),
-        GMSUEvent::new(360, 120, 2, ID_REPEAT_END as i32, 0, 100, 60, 127, Some("other"), None),
+        GMSUEvent::new(
+            360,
+            120,
+            2,
+            ID_REPEAT_END as i32,
+            0,
+            100,
+            60,
+            127,
+            Some("other"),
+            None,
+        ),
         GMSUEvent::new(480, 120, 0, 1, 6, 100, 63, 127, Some("piano"), None),
         GMSUEvent::new(520, 120, 0, 1, 7, 100, 62, 127, Some("piano"), None), // > end_tick 500
         GMSUEvent::new(600, 120, 0, 1, 8, 100, 60, 127, Some("piano"), None), // col 5 > end_c 4
@@ -867,16 +944,49 @@ fn test_smf_overlapping_same_pitch_notes_and_5byte_vlq() {
     let piano_evs: Vec<(u32, SmfEventKind)> = smf.tracks[1]
         .events
         .iter()
-        .filter(|e| matches!(e.kind, SmfEventKind::NoteOn { .. } | SmfEventKind::NoteOff { .. }))
+        .filter(|e| {
+            matches!(
+                e.kind,
+                SmfEventKind::NoteOn { .. } | SmfEventKind::NoteOff { .. }
+            )
+        })
         .map(|e| (e.tick, e.kind.clone()))
         .collect();
     assert_eq!(
         piano_evs,
         vec![
-            (0, SmfEventKind::NoteOn { ch: 0, note: 60, vel: 127 }),
-            (240, SmfEventKind::NoteOff { ch: 0, note: 60, vel: 0 }),
-            (240, SmfEventKind::NoteOn { ch: 0, note: 60, vel: 100 }),
-            (720, SmfEventKind::NoteOff { ch: 0, note: 60, vel: 0 }),
+            (
+                0,
+                SmfEventKind::NoteOn {
+                    ch: 0,
+                    note: 60,
+                    vel: 127
+                }
+            ),
+            (
+                240,
+                SmfEventKind::NoteOff {
+                    ch: 0,
+                    note: 60,
+                    vel: 0
+                }
+            ),
+            (
+                240,
+                SmfEventKind::NoteOn {
+                    ch: 0,
+                    note: 60,
+                    vel: 100
+                }
+            ),
+            (
+                720,
+                SmfEventKind::NoteOff {
+                    ch: 0,
+                    note: 60,
+                    vel: 0
+                }
+            ),
         ]
     );
 
@@ -890,14 +1000,33 @@ fn test_smf_overlapping_same_pitch_notes_and_5byte_vlq() {
     let dup_evs: Vec<(u32, SmfEventKind)> = smf_dup.tracks[1]
         .events
         .iter()
-        .filter(|e| matches!(e.kind, SmfEventKind::NoteOn { .. } | SmfEventKind::NoteOff { .. }))
+        .filter(|e| {
+            matches!(
+                e.kind,
+                SmfEventKind::NoteOn { .. } | SmfEventKind::NoteOff { .. }
+            )
+        })
         .map(|e| (e.tick, e.kind.clone()))
         .collect();
     assert_eq!(
         dup_evs,
         vec![
-            (0, SmfEventKind::NoteOn { ch: 0, note: 60, vel: 127 }),
-            (480, SmfEventKind::NoteOff { ch: 0, note: 60, vel: 0 }),
+            (
+                0,
+                SmfEventKind::NoteOn {
+                    ch: 0,
+                    note: 60,
+                    vel: 127
+                }
+            ),
+            (
+                480,
+                SmfEventKind::NoteOff {
+                    ch: 0,
+                    note: 60,
+                    vel: 0
+                }
+            ),
         ]
     );
 
@@ -922,7 +1051,8 @@ fn test_unroll_tempo_map_leading_default_and_intra_frame_sort() {
     assert_eq!(tmap, vec![(0, 500_000), (240, 250_000)]);
 
     // Intra-frame entries (both rounding to frame 1 at st=120) must be sorted by dt
-    let tmap_unsorted = unroll_tempo_map(&[(140, 300_000), (110, 400_000)], &[0, 1, 2], 120, 500_000);
+    let tmap_unsorted =
+        unroll_tempo_map(&[(140, 300_000), (110, 400_000)], &[0, 1, 2], 120, 500_000);
     assert_eq!(
         tmap_unsorted,
         vec![(0, 500_000), (110, 400_000), (140, 300_000)]
@@ -943,4 +1073,222 @@ fn test_unroll_tempo_map_leading_default_and_intra_frame_sort() {
     );
     let merged = merge_window_sub_events(&[col0], &cells, 0, STAFF_ROWS).unwrap();
     assert_eq!(merged[0].0, -1);
+}
+
+#[test]
+fn test_c1_instrument_key_interning() {
+    use gms_core_public::models::intern_instrument_key;
+    use std::borrow::Cow;
+
+    for &k in &INSTRUMENT_KEYS {
+        let interned = intern_instrument_key(k);
+        assert!(
+            matches!(interned, Cow::Borrowed(_)),
+            "Expected Cow::Borrowed for canonical key {k}"
+        );
+        assert_eq!(interned.as_ref(), k);
+    }
+
+    let custom = intern_instrument_key("custom_synth");
+    assert!(matches!(custom, Cow::Owned(_)));
+    assert_eq!(custom.as_ref(), "custom_synth");
+
+    // GMSUEvent::new interns canonical keys
+    let ev = GMSUEvent::new(0, 120, 0, 1, 5, 100, 62, 127, Some("piano"), None);
+    assert!(matches!(ev.key, Cow::Borrowed("piano")));
+
+    // sanitize interns an owned canonical key back to Borrowed
+    let mut ev_owned = ev.clone();
+    ev_owned.key = Cow::Owned("violin".to_string());
+    ev_owned.sanitize();
+    assert!(matches!(ev_owned.key, Cow::Borrowed("violin")));
+
+    // JSON deserialization interns canonical keys
+    let json = serde_json::to_string(&ev).unwrap();
+    let parsed_json: GMSUEvent = serde_json::from_str(&json).unwrap();
+    assert!(matches!(parsed_json.key, Cow::Borrowed("piano")));
+
+    // Binary .GMSU roundtrip interns canonical keys and preserves custom keys
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.events.push(ev);
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        0,
+        1,
+        5,
+        100,
+        62,
+        127,
+        Some("custom_lead"),
+        None,
+    ));
+    let bin = serialize_gmsu_bytes(&proj);
+    let parsed_bin = parse_gmsu_bytes(&bin).unwrap();
+    assert!(matches!(parsed_bin.events[0].key, Cow::Borrowed("piano")));
+    assert!(matches!(parsed_bin.events[1].key, Cow::Owned(_)));
+    assert_eq!(parsed_bin.events[1].key.as_ref(), "custom_lead");
+}
+
+#[test]
+fn test_c2_single_tempo_fast_path_and_timeline_parity() {
+    use gms_core_public::models::{build_tempo_segments_from_map, TempoTimeline};
+
+    let cases: &[Vec<(u32, u32)>] = &[
+        vec![],
+        vec![(0, 500_000)],
+        vec![(480, 300_000)],
+        vec![(0, 500_000), (960, 400_000), (1920, 600_000)],
+        vec![(960, 400_000), (0, 500_000), (960, 350_000)],
+    ];
+
+    for tmap in cases {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.tempo_map = tmap.clone();
+        let timeline = TempoTimeline::from_project(&proj);
+        let segs = build_tempo_segments_from_map(&proj.tempo_map, proj.bpm as f64, proj.ppqn);
+        assert_eq!(timeline.segments(), segs.as_slice());
+
+        for &tick in &[0.0, 120.0, 480.0, 720.0, 960.0, 1500.0, 2400.0] {
+            let s_proj = proj.tick_to_seconds(tick);
+            let s_tl = timeline.tick_to_seconds(tick);
+            assert!(
+                (s_proj - s_tl).abs() < 1e-12,
+                "tick_to_seconds mismatch for tmap={tmap:?} tick={tick}: {s_proj} vs {s_tl}"
+            );
+            let rt_proj = proj.seconds_to_tick(s_proj);
+            let rt_tl = timeline.seconds_to_tick(s_tl);
+            assert!(
+                (rt_proj - rt_tl).abs() < 1e-9,
+                "seconds_to_tick mismatch for tmap={tmap:?} sec={s_proj}: {rt_proj} vs {rt_tl}"
+            );
+            assert!((rt_proj - tick).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn test_c3_unroll_repeat_free_fast_path_and_flat_grid() {
+    let grid = vec![vec![Cell::Note(1); 10]; STAFF_ROWS];
+    assert_eq!(
+        unroll_repeat_grid_columns(&grid, 10, STAFF_ROWS, 0, None, None),
+        (0..10).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        unroll_repeat_grid_columns(&grid, 10, STAFF_ROWS, 2, Some(6), None),
+        vec![2, 3, 4, 5, 6]
+    );
+    assert_eq!(
+        unroll_repeat_grid_columns(&grid, 10, STAFF_ROWS, 2, Some(8), Some(3)),
+        vec![2, 3, 4]
+    );
+
+    // GMSU with repeat markers uses flat Vec<u8> grid + sorted-by-frame grouping
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.duration_ticks = 480;
+    proj.events = vec![
+        GMSUEvent::new(
+            0,
+            120,
+            2,
+            ID_REPEAT_START as i32,
+            0,
+            100,
+            60,
+            127,
+            Some("other"),
+            None,
+        ),
+        GMSUEvent::new(10, 120, 0, 1, 5, 100, 62, 127, Some("piano"), None),
+        GMSUEvent::new(
+            240,
+            120,
+            2,
+            ID_REPEAT_END as i32,
+            0,
+            100,
+            60,
+            127,
+            Some("other"),
+            None,
+        ),
+        GMSUEvent::new(360, 120, 0, 4, 6, 100, 45, 127, Some("bass"), None),
+    ];
+    let (evs, tl, _dur) = try_unroll_gmsu_events(&proj, 0, None, Some(120)).unwrap();
+    assert_eq!(tl, vec![0, 1, 2, 0, 1, 2, 3]);
+    let piano_ticks: Vec<u32> = evs
+        .iter()
+        .filter(|e| e.note_id == 1)
+        .map(|e| e.tick)
+        .collect();
+    assert_eq!(piano_ticks, vec![10, 370]);
+    let bass_ticks: Vec<u32> = evs
+        .iter()
+        .filter(|e| e.note_id == 4)
+        .map(|e| e.tick)
+        .collect();
+    assert_eq!(bass_ticks, vec![720]);
+}
+
+#[test]
+fn test_c5_smf_event_size_compact() {
+    use gms_core_public::codecs::smf::{SmfEvent, SmfEventKind};
+    assert!(
+        std::mem::size_of::<SmfEventKind>() <= 16,
+        "Expected SmfEventKind <= 16 bytes, got {}",
+        std::mem::size_of::<SmfEventKind>()
+    );
+    assert!(
+        std::mem::size_of::<SmfEvent>() <= 24,
+        "Expected SmfEvent <= 24 bytes, got {}",
+        std::mem::size_of::<SmfEvent>()
+    );
+}
+
+#[test]
+fn test_c7_note_id_lut_and_key_index_parity() {
+    use gms_core_public::registry::{
+        compute_cell_midi_note, compute_cell_midi_note_fast, default_base_midi_map,
+        instrument_key_to_index, letter_to_instrument_key, resolve_base_midi_table,
+        DRUM_ROWS_FIXED, GT_REGISTRY,
+    };
+
+    for nid in 0u8..=255 {
+        let expected = if nid == 14 {
+            Some("spooky")
+        } else if nid == 19 {
+            Some("festive")
+        } else {
+            GT_REGISTRY
+                .notes
+                .get(nid as usize)
+                .and_then(|info| info.letter)
+                .and_then(letter_to_instrument_key)
+        };
+        assert_eq!(
+            note_id_to_instrument_key(nid),
+            expected,
+            "LUT mismatch for note_id={nid}"
+        );
+    }
+
+    for (idx, &k) in INSTRUMENT_KEYS.iter().enumerate() {
+        assert_eq!(instrument_key_to_index(k), Some(idx));
+    }
+    assert_eq!(instrument_key_to_index("nonexistent"), None);
+
+    let mut base_map = default_base_midi_map();
+    base_map.insert("piano".to_string(), 52);
+    base_map.insert("guitar".to_string(), 48);
+    let table = resolve_base_midi_table(&base_map);
+
+    for nid in 0u8..=34 {
+        for r in 0..STAFF_ROWS {
+            assert_eq!(
+                compute_cell_midi_note_fast(nid, r, &table, &DRUM_ROWS_FIXED),
+                compute_cell_midi_note(nid, r, &base_map, &DRUM_ROWS_FIXED),
+                "compute_cell_midi_note_fast mismatch for nid={nid}, r={r}"
+            );
+        }
+    }
 }

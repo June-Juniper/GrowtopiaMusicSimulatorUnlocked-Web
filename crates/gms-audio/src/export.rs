@@ -5,7 +5,11 @@ use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
 use crate::error::AudioError;
+use crate::render::MAX_RENDER_SAMPLES;
 use crate::riff::{quantize_f32_to_i16, try_f32_to_wav_bytes};
+
+/// Maximum FLAC specification sample rate in Hz (`655_350` Hz).
+pub const MAX_FLAC_SAMPLE_RATE: u32 = 655_350;
 
 /// Encodes interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) into a 16-bit PCM RIFF WAVE buffer.
 pub fn encode_wav_stereo_f32(
@@ -35,10 +39,10 @@ pub fn encode_flac_stereo_f32(
     stereo_interleaved: &[f32],
     sample_rate: u32,
 ) -> Result<Vec<u8>, AudioError> {
-    if sample_rate == 0 {
-        return Err(AudioError::InvalidInput(
-            "sample_rate must be > 0".to_string(),
-        ));
+    if sample_rate == 0 || sample_rate > MAX_FLAC_SAMPLE_RATE {
+        return Err(AudioError::InvalidInput(format!(
+            "sample_rate {sample_rate} must be in 1..={MAX_FLAC_SAMPLE_RATE}"
+        )));
     }
     if stereo_interleaved.is_empty() {
         return Err(AudioError::InvalidInput(
@@ -50,14 +54,22 @@ pub fn encode_flac_stereo_f32(
             "stereo_interleaved length must be even".to_string(),
         ));
     }
+    let frames = stereo_interleaved.len() / 2;
+    if frames > MAX_RENDER_SAMPLES {
+        return Err(AudioError::RenderLimitExceeded(format!(
+            "FLAC export frame count {frames} exceeds maximum {MAX_RENDER_SAMPLES}"
+        )));
+    }
 
     let mut pcm_i32 = Vec::new();
-    pcm_i32.try_reserve_exact(stereo_interleaved.len()).map_err(|e| {
-        AudioError::RenderLimitExceeded(format!(
-            "Failed to allocate {} FLAC PCM samples: {e}",
-            stereo_interleaved.len()
-        ))
-    })?;
+    pcm_i32
+        .try_reserve_exact(stereo_interleaved.len())
+        .map_err(|e| {
+            AudioError::RenderLimitExceeded(format!(
+                "Failed to allocate {} FLAC PCM samples: {e}",
+                stereo_interleaved.len()
+            ))
+        })?;
     for &s in stereo_interleaved {
         pcm_i32.push(quantize_f32_to_i16(s) as i32);
     }
@@ -76,7 +88,7 @@ pub fn encode_flac_stereo_f32(
     // Free intermediate i32 PCM buffer before allocating the output FLAC bitstream.
     drop(pcm_i32);
 
-    let mut sink = ByteSink::new();
+    let mut sink = ByteSink::with_capacity(stereo_interleaved.len());
     stream
         .write(&mut sink)
         .map_err(|e| AudioError::EncodeError(format!("FLAC bitstream write failed: {e}")))?;

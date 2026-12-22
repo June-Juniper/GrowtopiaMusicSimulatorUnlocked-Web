@@ -9,6 +9,9 @@ license.workspace = true
 gms-core-public.workspace = true
 bytemuck.workspace = true
 fontdue.workspace = true
-egui = "0.31"
-egui-wgpu = "0.31"
-wgpu = { version = "24", features = ["webgpu", "webgl"] }
+egui.workspace = true
+egui-wgpu.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

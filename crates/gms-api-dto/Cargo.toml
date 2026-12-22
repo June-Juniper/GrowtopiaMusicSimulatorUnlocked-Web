@@ -1,0 +1,16 @@
+[package]
+name = "gms-api-dto"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# PRIVACY INVARIANT: gms-api-dto is public (GPL-3.0-or-later) and MUST NEVER depend on gms-private!
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

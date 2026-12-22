@@ -1,0 +1,1380 @@
+//! Unit tests for `GmsWebStudioApp` dual-projection, transforms, undo/redo, and API DTOs.
+
+use egui::{Modifiers, Pos2};
+use gms_core_public::codecs::unroll::{
+    build_unrolled_tempo_project, compute_unrolled_gmsu_span_sec, try_unroll_gmsu_events,
+};
+use gms_core_public::models::cells::Cell;
+use gms_core_public::models::gmsu::{GMSUEvent, GMSUProject};
+use gms_core_public::registry::{
+    DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, ID_AUDIO_GEAR, ID_REPEAT_START, STAFF_ROWS,
+};
+use gms_renderer::sequencer::{SequencerViewMode, SequencerViewportState};
+
+use crate::api::{AutoSweepRequest, CompactRequest};
+
+use super::playback::resolve_gmsu_playhead_tick;
+use super::projection::{build_gmsf_grid_from_project, build_gmsf_grid_from_project_with_opts};
+use super::transforms::{
+    apply_song_settings_to_project, reassign_project_instrument, replace_project_note_id,
+    shift_gear_data_rows, transpose_project_events,
+};
+use super::{GmsWebStudioApp, StudioTool, UndoEntry};
+
+#[test]
+fn gmsf_cache_rejects_oversized_column_count_without_oom() {
+    let mut proj = GMSUProject::new(4, 120.0);
+    proj.duration_ticks = u32::MAX;
+    let err = build_gmsf_grid_from_project(&proj, 1, u32::MAX).unwrap_err();
+    assert!(err.contains("exceeding maximum"));
+
+    let ok = build_gmsf_grid_from_project(&proj, 1, 16).unwrap();
+    assert_eq!(ok.columns, 16);
+    assert_eq!(ok.grid.len(), STAFF_ROWS);
+}
+
+#[test]
+fn gmsu_repeat_playback_span_and_playhead_jump() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    let st = 120u32;
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        240,
+        120,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        360,
+        120,
+        2,
+        gms_core_public::registry::ID_REPEAT_END as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    proj.duration_ticks = 480; // 4 cols -> 0, 1, 2, 3, 1, 2, 3 = 7 unrolled cols
+
+    let (_, col_timeline, _) = try_unroll_gmsu_events(&proj, 0, None, Some(st)).unwrap();
+    assert_eq!(col_timeline, vec![0, 1, 2, 3, 1, 2, 3]);
+    let u_proj = build_unrolled_tempo_project(&proj, &col_timeline, st);
+    // 7 steps * 0.125s = 0.875s (vs un-unrolled 4 * 0.125 = 0.5s)
+    let (origin_sec, span_sec) =
+        compute_unrolled_gmsu_span_sec(&u_proj, &col_timeline, st, 0, 3.0, false);
+    assert!((origin_sec - 0.0).abs() < 1e-6);
+    assert!((span_sec - 0.875).abs() < 1e-6);
+
+    // At step 4 (0.5s), playhead should jump back to col 1 (tick 120), not tick 480!
+    let tick_at_pass2 = resolve_gmsu_playhead_tick(&proj, Some(&u_proj), &col_timeline, st, 0.50);
+    assert!((tick_at_pass2 - 120.0).abs() < 1.0);
+}
+
+#[test]
+fn ppqn_change_rescales_ticks_and_bpm_updates_tempo_map() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.events.push(GMSUEvent::new(
+        480,
+        240,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    let mut r0 = 480u32;
+    let mut r1 = 960u32;
+    let mut pinned = vec![(120u32, 360u32), (960u32, 1440u32)];
+    let mut q_st = 120u32;
+    let mut vp = SequencerViewportState::default();
+    apply_song_settings_to_project(
+        &mut proj,
+        240,
+        960,
+        5,
+        false,
+        false,
+        &mut r0,
+        &mut r1,
+        &mut pinned,
+        &mut q_st,
+        &mut vp,
+    );
+
+    assert_eq!(proj.ppqn, 960);
+    assert_eq!(proj.bpm, 240);
+    assert_eq!(proj.events[0].tick, 960);
+    assert_eq!(proj.events[0].duration_ticks, 480);
+    assert_eq!(r0, 960);
+    assert_eq!(r1, 1920);
+    assert_eq!(pinned, vec![(240u32, 720u32), (1920u32, 2880u32)]);
+    assert_eq!(q_st, 240);
+    // 960 ticks @ 960 PPQN & 240 BPM = 0.25s (half of 120 BPM's 0.5s)
+    assert!((proj.tick_to_seconds(960.0) - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn build_gmsf_grid_respects_floor_sustain_empty_repeats_and_repeat_protection() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    let st = 120u32;
+    // Note at tick 119: floor => col 0, round => col 1
+    // Plus long note at col 0 dur=360 (3 steps), and repeat marker at (row 6, col 0)
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        6,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        119,
+        360,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        1080,
+        120,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+
+    let gmsf_floor = build_gmsf_grid_from_project_with_opts(
+        &proj,
+        st,
+        10,
+        "floor",
+        "Hold 1 (Flat Sustain)",
+        true,
+    )
+    .unwrap();
+    // Repeat marker at (row 6, col 0) must stay Cell::Note(12), NOT packed into AudioGear!
+    assert_eq!(gmsf_floor.grid[6][0], Cell::Note(ID_REPEAT_START));
+    // Colliding musical note at (6, 0) was safely relocated to an AudioGear on another row in col 0 with slot=(1, 6)
+    assert!(
+        matches!(gmsf_floor.grid[0][0], Cell::AudioGear(g) if g.gear_data[0] == 1 && g.gear_data[1] == 6)
+    );
+    // Hold 1 sustain expanded to col 1 & col 2
+    assert_eq!(gmsf_floor.grid[6][1], Cell::Note(1));
+    assert_eq!(gmsf_floor.grid[6][2], Cell::Note(1));
+    // Empty columns 3..9 (6 cols) compressed into 2 repeat columns, so total cols = 6 < 10
+    assert!(gmsf_floor.columns < 10);
+}
+
+#[test]
+fn replace_transpose_and_gear_nudge_keep_raw_midi_and_slots_consistent() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    // Piano C4 (note_id=1, row=6 => MIDI 50+13=63)
+    let piano_midi = proj.compute_raw_midi_for_cell(1, 6);
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        piano_midi as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    // AudioGear with slot 0 = (1, 6)
+    let mut gd = [0u8; 10];
+    gd[0] = 1;
+    gd[1] = 6;
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        6,
+        100,
+        63,
+        127,
+        Some("other"),
+        Some(&gd),
+    ));
+
+    // Replace piano (1) -> bass (4): raw_midi must update to bass's MIDI (28 + 13 = 41)
+    let swapped = replace_project_note_id(&mut proj, 1, 4, false, 0, 0);
+    assert_eq!(swapped, 1);
+    assert_eq!(proj.events[0].note_id, 4);
+    assert_eq!(
+        proj.events[0].raw_midi,
+        proj.compute_raw_midi_for_cell(4, 6)
+    );
+
+    // Out-of-range transpose (+48 semitones) must NOT corrupt raw_midi!
+    let before_midi = proj.events[0].raw_midi;
+    let moved_oob = transpose_project_events(&mut proj, 48, "ALL", false, 0, 0);
+    assert_eq!(moved_oob, 0);
+    assert_eq!(proj.events[0].raw_midi, before_midi);
+
+    // In-range transpose (+2 semitones) updates both plain note and AudioGear slot
+    let moved_ok = transpose_project_events(&mut proj, 2, "ALL", false, 0, 0);
+    assert_eq!(moved_ok, 2);
+    assert_eq!(proj.events[0].raw_midi, before_midi + 2);
+    assert_eq!(proj.events[1].gear_data[1], 5); // row 6 -> row 5 (+2 semitones)
+
+    // Vertical gear slot shift
+    let shifted = shift_gear_data_rows(&proj.events[1].gear_data, -1);
+    assert_eq!(shifted[1], 4);
+}
+
+#[test]
+fn set_range_from_selected_notes_aligns_bounding_span_to_step_ticks() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.timing_panel.q_step_ticks = 0; // active_step_ticks == 120
+    app.doc.project.events.push(GMSUEvent::new(
+        150,
+        60,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        300,
+        200,
+        0,
+        1,
+        7,
+        100,
+        62,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        960,
+        120,
+        0,
+        1,
+        8,
+        100,
+        64,
+        127,
+        Some("piano"),
+        None,
+    ));
+
+    // No explicit selection: keeps existing range intact
+    app.sel.range_start_tick = 120;
+    app.sel.range_end_tick = 240;
+    app.set_range_from_selected_notes();
+    assert_eq!(
+        (app.sel.range_start_tick, app.sel.range_end_tick),
+        (120, 240)
+    );
+
+    // Single note selection: tick 150..210 -> step-aligned 120..240
+    app.sel.selected_idx = Some(0);
+    app.set_range_from_selected_notes();
+    assert_eq!(
+        (app.sel.range_start_tick, app.sel.range_end_tick),
+        (120, 240)
+    );
+
+    // Multi-note selection: 150..(300+200=500) -> step-aligned 120..600
+    app.sel.multi_indices = vec![0, 1];
+    app.set_range_from_selected_notes();
+    assert_eq!(
+        (app.sel.range_start_tick, app.sel.range_end_tick),
+        (120, 600)
+    );
+}
+
+#[test]
+fn active_compact_tick_ranges_resolves_full_single_and_pinned_modes() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.sel.range_start_tick = 240;
+    app.sel.range_end_tick = 720;
+
+    // 1. Disabled -> full song
+    app.compact5.c5_selected_range_only = false;
+    assert_eq!(app.active_compact_tick_ranges(), (None, None));
+
+    // 2. Enabled with no pins and valid range -> single range
+    app.compact5.c5_selected_range_only = true;
+    assert_eq!(app.active_compact_tick_ranges(), (Some((240, 720)), None));
+
+    // 3. Enabled with pinned ranges -> multi-range takes precedence
+    app.compact5.c5_pinned_ranges = vec![(0, 240), (960, 1440)];
+    assert_eq!(
+        app.active_compact_tick_ranges(),
+        (None, Some(vec![(0, 240), (960, 1440)]))
+    );
+
+    // 4. Undo/redo restores pinned ranges
+    app.push_undo();
+    app.compact5.c5_pinned_ranges.clear();
+    assert_eq!(app.active_compact_tick_ranges(), (Some((240, 720)), None));
+    app.undo();
+    assert_eq!(app.compact5.c5_pinned_ranges, vec![(0, 240), (960, 1440)]);
+    app.redo();
+    assert!(app.compact5.c5_pinned_ranges.is_empty());
+
+    // 5. Inverted/empty single range without pins -> full song fallback
+    app.sel.range_end_tick = app.sel.range_start_tick;
+    assert_eq!(app.active_compact_tick_ranges(), (None, None));
+}
+
+#[test]
+fn compact_and_auto_sweep_requests_serialize_with_and_without_tick_ranges() {
+    let base_compact = CompactRequest {
+        gmsu_base64: "AAAA".to_string(),
+        target: 100,
+        max_passes: 5,
+        max_loops: Some(4),
+        max_subpasses: 2,
+        balance_bias: 0.5,
+        balance_mode: "dynamic".to_string(),
+        tempo_mode: "uniform".to_string(),
+        gap_mode: "rhythm_safe".to_string(),
+        recalibrate_bpm: false,
+        fallback_compaction: false,
+        step_ticks: Some(120),
+        output_format: "gmsu".to_string(),
+        groove_strength: 0.0,
+        swing: 0.5,
+        humanize_ticks: 0,
+        tick_range: None,
+        tick_ranges: None,
+    };
+    let json_full = serde_json::to_value(&base_compact).unwrap();
+    assert!(json_full.get("tick_range").is_none());
+    assert!(json_full.get("tick_ranges").is_none());
+    let roundtrip_full: CompactRequest = serde_json::from_value(json_full).unwrap();
+    assert_eq!(roundtrip_full, base_compact);
+
+    let mut single_compact = base_compact.clone();
+    single_compact.tick_range = Some((240, 960));
+    let json_single = serde_json::to_value(&single_compact).unwrap();
+    assert_eq!(json_single["tick_range"], serde_json::json!([240, 960]));
+    assert!(json_single.get("tick_ranges").is_none());
+    let roundtrip_single: CompactRequest = serde_json::from_value(json_single).unwrap();
+    assert_eq!(roundtrip_single, single_compact);
+
+    let mut multi_compact = base_compact;
+    multi_compact.tick_ranges = Some(vec![(0, 240), (720, 1200)]);
+    let json_multi = serde_json::to_value(&multi_compact).unwrap();
+    assert!(json_multi.get("tick_range").is_none());
+    assert_eq!(
+        json_multi["tick_ranges"],
+        serde_json::json!([[0, 240], [720, 1200]])
+    );
+    let roundtrip_multi: CompactRequest = serde_json::from_value(json_multi).unwrap();
+    assert_eq!(roundtrip_multi, multi_compact);
+
+    let base_sweep = AutoSweepRequest {
+        gmsu_base64: "AAAA".to_string(),
+        target: 100,
+        max_passes: 5,
+        max_loops: 4,
+        max_subpasses: 2,
+        balance_bias: 0.5,
+        balance_mode: None,
+        step_ticks: Some(120),
+        output_format: "gmsf".to_string(),
+        groove_strength: 0.0,
+        swing: 0.5,
+        humanize_ticks: 0,
+        strict_payoff_only: false,
+        combo_configs: None,
+        tick_range: None,
+        tick_ranges: None,
+    };
+    let sweep_full = serde_json::to_value(&base_sweep).unwrap();
+    assert!(sweep_full.get("balance_mode").is_none());
+    assert!(sweep_full.get("tick_range").is_none());
+    assert!(sweep_full.get("tick_ranges").is_none());
+    let rt_sweep_full: AutoSweepRequest = serde_json::from_value(sweep_full).unwrap();
+    assert_eq!(rt_sweep_full, base_sweep);
+
+    let mut partial_sweep = base_sweep;
+    partial_sweep.balance_mode = Some("manual".to_string());
+    partial_sweep.tick_range = Some((480, 960));
+    partial_sweep.tick_ranges = Some(vec![(480, 960), (1440, 1920)]);
+    let sweep_partial = serde_json::to_value(&partial_sweep).unwrap();
+    assert_eq!(sweep_partial["balance_mode"], serde_json::json!("manual"));
+    assert_eq!(sweep_partial["tick_range"], serde_json::json!([480, 960]));
+    assert_eq!(
+        sweep_partial["tick_ranges"],
+        serde_json::json!([[480, 960], [1440, 1920]])
+    );
+    let rt_sweep_partial: AutoSweepRequest = serde_json::from_value(sweep_partial).unwrap();
+    assert_eq!(rt_sweep_partial, partial_sweep);
+}
+
+#[test]
+fn reassign_instrument_preserves_triads_and_recomputes_raw_midi_without_pitch_remap() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    // Natural (1), Sharp (2), Flat (3) piano + repeat marker
+    let m_nat = proj.compute_raw_midi_for_cell(1, 6);
+    let m_shp = proj.compute_raw_midi_for_cell(2, 7);
+    let m_flt = proj.compute_raw_midi_for_cell(3, 5);
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        m_nat as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        0,
+        2,
+        7,
+        100,
+        m_shp as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        240,
+        120,
+        0,
+        3,
+        5,
+        100,
+        m_flt as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        360,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+
+    let (reassigned, skipped) =
+        reassign_project_instrument(&mut proj, "piano", "bass", false, true, false, 0, 0);
+    assert_eq!((reassigned, skipped), (3, 0));
+    assert_eq!(proj.events[0].note_id, 4);
+    assert_eq!(proj.events[0].row_y, 6);
+    assert_eq!(proj.events[0].key, "bass");
+    assert_eq!(
+        proj.events[0].raw_midi,
+        proj.compute_raw_midi_for_cell(4, 6)
+    );
+
+    assert_eq!(proj.events[1].note_id, 5);
+    assert_eq!(proj.events[1].row_y, 7);
+    assert_eq!(proj.events[1].key, "bass");
+    assert_eq!(
+        proj.events[1].raw_midi,
+        proj.compute_raw_midi_for_cell(5, 7)
+    );
+
+    assert_eq!(proj.events[2].note_id, 6);
+    assert_eq!(proj.events[2].row_y, 5);
+    assert_eq!(proj.events[2].key, "bass");
+    assert_eq!(
+        proj.events[2].raw_midi,
+        proj.compute_raw_midi_for_cell(6, 5)
+    );
+
+    // Repeat marker untouched
+    assert_eq!(proj.events[3].note_id, ID_REPEAT_START);
+    assert_eq!(proj.events[3].cell_type, 2);
+}
+
+#[test]
+fn reassign_instrument_with_pitch_remap_handles_oob_and_fold_octave() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.fold_octave = false;
+    // Piano row 7 => semi=12 => raw_midi=62 (D4, white key).
+    // Bass base=28 => range 28..=53, so MIDI 62 (rel=34) is OOB when !fold_octave.
+    let m_oob = proj.compute_raw_midi_for_cell(1, 7); // 62
+    assert_eq!(m_oob, 62);
+    // Piano row 13 => semi=1 => raw_midi=51 (rel=23 in bass => Sharp Bass row 1).
+    let m_in = proj.compute_raw_midi_for_cell(1, 13); // 51
+    assert_eq!(m_in, 51);
+
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        7,
+        100,
+        m_oob as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        0,
+        1,
+        13,
+        100,
+        m_in as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+
+    let (reassigned, skipped) =
+        reassign_project_instrument(&mut proj, "piano", "bass", true, true, false, 0, 0);
+    assert_eq!((reassigned, skipped), (1, 1));
+    // OOB event left completely untouched
+    assert_eq!(proj.events[0].note_id, 1);
+    assert_eq!(proj.events[0].row_y, 7);
+    assert_eq!(proj.events[0].key, "piano");
+    assert_eq!(proj.events[0].raw_midi, 62);
+    // In-range event remapped to bass (rel=23 -> Sharp Bass id=5, row=1)
+    assert_eq!(proj.events[1].note_id, 5);
+    assert_eq!(proj.events[1].row_y, 1);
+    assert_eq!(proj.events[1].key, "bass");
+
+    // Now enable fold_octave: the remaining piano note (MIDI 62) folds into bass range (rel=34 -> 22 -> Natural Bass id=4, row=1).
+    proj.fold_octave = true;
+    let (reassigned2, skipped2) =
+        reassign_project_instrument(&mut proj, "piano", "bass", true, true, false, 0, 0);
+    assert_eq!((reassigned2, skipped2), (1, 0));
+    assert_eq!(proj.events[0].note_id, 4);
+    assert_eq!(proj.events[0].row_y, 1);
+    assert_eq!(proj.events[0].key, "bass");
+    assert_eq!(proj.events[0].raw_midi, 62);
+}
+
+#[test]
+fn reassign_instrument_respects_selected_range_and_audio_gear_flag() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    let p_midi = proj.compute_raw_midi_for_cell(1, 7); // 62
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        7,
+        100,
+        p_midi as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        240,
+        120,
+        0,
+        1,
+        7,
+        100,
+        p_midi as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    // AudioGear at tick 240 with slot 0 = piano (1, 7), slot 1 = bass (4, 8)
+    let mut gd = [0u8; 10];
+    gd[0] = 1;
+    gd[1] = 7;
+    gd[2] = 4;
+    gd[3] = 8;
+    proj.events.push(GMSUEvent::new(
+        240,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        7,
+        100,
+        p_midi as i32,
+        127,
+        Some("audio_gear"),
+        Some(&gd),
+    ));
+
+    // 1. Range [240..480) with include_gear = false: only plain note at tick 240 changes
+    let (reassigned1, skipped1) =
+        reassign_project_instrument(&mut proj, "piano", "guitar", false, false, true, 240, 480);
+    assert_eq!((reassigned1, skipped1), (1, 0));
+    assert_eq!(proj.events[0].key, "piano");
+    assert_eq!(proj.events[1].key, "guitar");
+    assert_eq!(proj.events[1].note_id, 20);
+    assert_eq!(proj.events[2].gear_data[0], 1); // Gear slot untouched
+
+    // 2. Include gear = true for "ALL" -> "violin" inside [240..480): updates plain guitar + both gear slots
+    let (reassigned2, skipped2) =
+        reassign_project_instrument(&mut proj, "ALL", "violin", false, true, true, 240, 480);
+    assert_eq!((reassigned2, skipped2), (3, 0));
+    assert_eq!(proj.events[0].key, "piano"); // outside range
+    assert_eq!(proj.events[1].note_id, 23);
+    assert_eq!(proj.events[1].key, "violin");
+    assert_eq!(proj.events[2].gear_data[0], 23); // slot 0 -> Natural Violin
+    assert_eq!(proj.events[2].gear_data[1], 7);
+    assert_eq!(proj.events[2].gear_data[2], 23); // slot 1 -> Natural Violin
+    assert_eq!(proj.events[2].gear_data[3], 8);
+    assert_eq!(
+        proj.events[2].raw_midi,
+        proj.compute_raw_midi_for_cell(23, 7)
+    );
+}
+
+#[test]
+fn reassign_instrument_supports_single_id_targets_spooky_festive_and_drum() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.legacy_drums = false;
+    let nat_midi = proj.compute_raw_midi_for_cell(1, 7); // 62 (rel=12 -> Natural row 7)
+    let sharp_midi = proj.compute_raw_midi_for_cell(2, 13); // 52 (rel=2 -> Sharp only, not in spooky/festive)
+    let kick_midi = 36i32; // DRUM_MIDI_NOTES[0] -> row 7 when !legacy_drums
+
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        7,
+        100,
+        nat_midi as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        0,
+        2,
+        13,
+        100,
+        sharp_midi as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        240,
+        120,
+        0,
+        4,
+        3,
+        100,
+        kick_midi,
+        127,
+        Some("bass"),
+        None,
+    ));
+
+    // 1. Reassign piano -> spooky with remap_pitch = true: natural note succeeds, sharp-only pitch is skipped_oob
+    let (r_spooky, s_spooky) =
+        reassign_project_instrument(&mut proj, "piano", "spooky", true, true, false, 0, 0);
+    assert_eq!((r_spooky, s_spooky), (1, 1));
+    assert_eq!(proj.events[0].note_id, 14);
+    assert_eq!(proj.events[0].key, "spooky");
+    assert_eq!(proj.events[1].note_id, 2); // skipped OOB, untouched
+
+    // 2. Reassign piano -> festive with remap_pitch = false: maps sharp piano (2) -> festive (19) preserving row_y
+    let (r_fest, s_fest) =
+        reassign_project_instrument(&mut proj, "piano", "festive", false, true, false, 0, 0);
+    assert_eq!((r_fest, s_fest), (1, 0));
+    assert_eq!(proj.events[1].note_id, 19);
+    assert_eq!(proj.events[1].row_y, 13);
+    assert_eq!(proj.events[1].key, "festive");
+    assert_eq!(
+        proj.events[1].raw_midi,
+        proj.compute_raw_midi_for_cell(19, 13)
+    );
+
+    // 3. Reassign bass (MIDI 36) -> drum with remap_pitch = true (DRUM_MIDI_NOTES[0] -> DRUM_ROWS_FIXED[0] = 7)
+    let (r_drum, s_drum) =
+        reassign_project_instrument(&mut proj, "bass", "drum", true, true, false, 0, 0);
+    assert_eq!((r_drum, s_drum), (1, 0));
+    assert_eq!(proj.events[2].note_id, 7);
+    assert_eq!(proj.events[2].row_y, DRUM_ROWS_FIXED[0] as u8);
+    assert_eq!(proj.events[2].key, "drum");
+
+    // 4. Reassign ALL -> drum with remap_pitch = true & legacy_drums = true (non-drum MIDI falls back to row_y % 7)
+    proj.legacy_drums = true;
+    let (r_drum2, s_drum2) =
+        reassign_project_instrument(&mut proj, "spooky", "drum", true, true, false, 0, 0);
+    assert_eq!((r_drum2, s_drum2), (1, 0));
+    assert_eq!(proj.events[0].note_id, 7);
+    assert_eq!(proj.events[0].row_y, DRUM_ROWS_LEGACY_BUGGY[7 % 7] as u8);
+    assert_eq!(proj.events[0].key, "drum");
+}
+
+#[test]
+fn action_reassign_instrument_pushes_undo_only_when_mutating() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    let p_midi = app.doc.project.compute_raw_midi_for_cell(1, 7);
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        7,
+        100,
+        p_midi as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    assert_eq!(app.sel.undo_stack.len(), 0);
+
+    // No matching "sax" notes -> no undo pushed
+    app.transpose_panel.rep_from_key = "sax".to_string();
+    app.transpose_panel.rep_to_key = "guitar".to_string();
+    app.action_reassign_instrument();
+    assert_eq!(app.sel.undo_stack.len(), 0);
+    assert!(app.ui.status_text.contains("No matching"));
+
+    // Matching "piano" -> "guitar" -> pushes undo and updates status
+    app.transpose_panel.rep_from_key = "piano".to_string();
+    app.transpose_panel.rep_to_key = "guitar".to_string();
+    app.action_reassign_instrument();
+    assert_eq!(app.sel.undo_stack.len(), 1);
+    assert_eq!(app.doc.project.events[0].note_id, 20);
+    assert_eq!(app.doc.project.events[0].key, "guitar");
+    assert!(app.ui.status_text.contains("Reassigned 1 note(s)"));
+}
+
+#[test]
+fn w1_total_project_cols_cache_tracks_mutations_and_q_step_ticks() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.duration_ticks = 960;
+    app.timing_panel.q_step_ticks = 0; // active_step_ticks == 120 -> 8 cols
+    app.sync_ui_from_project();
+
+    assert_eq!(app.total_project_cols(), 8);
+    assert!(app.doc.cols_cache_valid);
+    assert_eq!(app.doc.cached_total_cols, 8);
+    assert_eq!(app.doc.cached_step_ticks, 120);
+
+    // Mutate events behind the cache's back: cached result stays 8 until invalidated
+    app.doc.project.events.push(GMSUEvent::new(
+        1440,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    assert_eq!(app.total_project_cols(), 8);
+
+    // mark_project_mutated() invalidates and recomputes (1560 / 120 = 13 cols)
+    app.mark_project_mutated();
+    assert_eq!(app.total_project_cols(), 13);
+    assert_eq!(app.note_panel.ui_total_cols, 13);
+    assert_eq!(app.doc.cached_total_cols, 13);
+
+    // Changing q_step_ticks invalidates via step_ticks mismatch (1560 / 60 = 26 cols)
+    app.timing_panel.q_step_ticks = 60;
+    assert_eq!(app.total_project_cols(), 26);
+    assert_eq!(app.doc.cached_total_cols, 26);
+    assert_eq!(app.doc.cached_step_ticks, 60);
+}
+
+#[test]
+fn w6_lazy_drag_undo_and_delta_undo_redo_parity() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.duration_ticks = 960;
+    app.tools.audition_on_click = false;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.step_ticks = 120;
+    app.tools.vp.snap_step_ticks = 120;
+    app.tools.tool = StudioTool::Select;
+
+    let m0 = app.doc.project.compute_raw_midi_for_cell(1, 6);
+    app.doc.project.events.push(GMSUEvent::new(
+        240,
+        240,
+        0,
+        1,
+        6,
+        100,
+        m0 as i32,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.sync_ui_from_project();
+    app.ui.autosave_pending = false;
+
+    let click_x = app.tools.vp.tick_to_x(260.0);
+    let click_y = app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5;
+    let local = Pos2::new(click_x, click_y);
+
+    // 1. Select press + release without moving -> ZERO undo snapshot captured, autosave stays false
+    app.handle_primary_press(local, local, 240, 6, Modifiers::NONE, 2.0);
+    assert!(app.sel.pending_drag_undo.is_none());
+    assert!(app.sel.undo_stack.is_empty());
+    app.handle_primary_drag(local, local, 500.0, 2.0);
+    assert!(app.sel.pending_drag_undo.is_none());
+    app.finish_drag_op();
+    assert!(app.sel.undo_stack.is_empty());
+    assert!(!app.ui.autosave_pending);
+
+    // 2. Select press + drag to +1 step, -2 rows -> lazily captures MoveEvents delta
+    app.handle_primary_press(local, local, 240, 6, Modifiers::NONE, 2.0);
+    assert!(app.sel.pending_drag_undo.is_none());
+    let drag_x = app.tools.vp.tick_to_x(380.0);
+    let drag_y = app.tools.vp.row_to_y(4) + app.tools.vp.row_height * 0.5;
+    app.handle_primary_drag(
+        Pos2::new(drag_x, drag_y),
+        Pos2::new(drag_x, drag_y),
+        500.0,
+        2.0,
+    );
+    assert!(matches!(
+        app.sel.pending_drag_undo,
+        Some(UndoEntry::MoveEvents { .. })
+    ));
+    assert!(!app.ui.autosave_pending);
+    app.finish_drag_op();
+    assert!(app.ui.autosave_pending);
+    assert_eq!(app.sel.undo_stack.len(), 1);
+    assert_eq!(app.doc.project.events[0].tick, 360);
+    assert_eq!(app.doc.project.events[0].row_y, 4);
+
+    // Undo / Redo parity for MoveEvents
+    app.undo();
+    assert_eq!(app.doc.project.events[0].tick, 240);
+    assert_eq!(app.doc.project.events[0].row_y, 6);
+    assert_eq!(app.doc.project.events[0].raw_midi, m0);
+    app.redo();
+    assert_eq!(app.doc.project.events[0].tick, 360);
+    assert_eq!(app.doc.project.events[0].row_y, 4);
+
+    // 3. DrawNote -> TailEvents delta undo/redo restores duration_ticks & selection
+    app.tools.tool = StudioTool::Draw;
+    let draw_x = app.tools.vp.tick_to_x(1200.0);
+    let draw_y = app.tools.vp.row_to_y(5) + app.tools.vp.row_height * 0.5;
+    app.handle_primary_press(
+        Pos2::new(draw_x, draw_y),
+        Pos2::new(draw_x, draw_y),
+        1200,
+        5,
+        Modifiers::NONE,
+        2.0,
+    );
+    app.finish_drag_op();
+    assert_eq!(app.doc.project.events.len(), 2);
+    assert_eq!(app.doc.project.duration_ticks, 1320);
+    app.undo();
+    assert_eq!(app.doc.project.events.len(), 1);
+    assert_eq!(app.doc.project.duration_ticks, 960);
+    app.redo();
+    assert_eq!(app.doc.project.events.len(), 2);
+    assert_eq!(app.doc.project.duration_ticks, 1320);
+
+    // 4. Resize & horizontal/vertical nudge delta parity
+    app.sel.selected_idx = Some(0);
+    app.sel.multi_indices = vec![0];
+    app.action_adjust_duration(1, false);
+    assert_eq!(app.doc.project.events[0].duration_ticks, 360);
+    app.undo();
+    assert_eq!(app.doc.project.events[0].duration_ticks, 240);
+    app.redo();
+    assert_eq!(app.doc.project.events[0].duration_ticks, 360);
+
+    app.action_nudge_horizontal(2, false);
+    assert_eq!(app.doc.project.events[0].tick, 600);
+    app.undo();
+    assert_eq!(app.doc.project.events[0].tick, 360);
+
+    // 5. BatchErase (> 8 items) via action_smart_delete O(N) restore parity
+    for i in 0..12u32 {
+        app.doc.project.events.push(GMSUEvent::new(
+            (i * 120) as i64,
+            120,
+            0,
+            1,
+            (i % 14) as i32,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    let total_before = app.doc.project.events.len();
+    app.sel.multi_indices = (1..11).collect();
+    app.sel.selected_idx = Some(1);
+    let snapshot_before_del = app.doc.project.events.clone();
+    app.action_smart_delete();
+    assert_eq!(app.doc.project.events.len(), total_before - 10);
+    app.undo();
+    assert_eq!(app.doc.project.events, snapshot_before_del);
+    assert_eq!(app.sel.multi_indices, (1..11).collect::<Vec<_>>());
+    app.redo();
+    assert_eq!(app.doc.project.events.len(), total_before - 10);
+}
+
+#[test]
+fn w7_spatial_index_hit_test_and_marquee_parity_on_unsorted_overlapping_events() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.step_ticks = 120;
+    app.tools.vp.pixels_per_col = 28.0;
+    app.tools.vp.pixels_per_tick = 28.0 / 120.0;
+    app.tools.vp.row_height = 28.0;
+
+    // Populate > 256 events in deliberately unsorted tick order with overlapping durations
+    for i in 0..300usize {
+        let tick = ((299 - i) * 60) as u32;
+        let row = (i % STAFF_ROWS) as u8;
+        let dur = if i == 5 { 4800 } else { 120 };
+        app.doc.project.events.push(GMSUEvent::new(
+            tick as i64,
+            dur,
+            0,
+            1,
+            row as i32,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    // Insert duplicate overlapping notes on row 4 at tick 600: earlier idx 10 and topmost idx 301
+    app.doc.project.events[10].tick = 600;
+    app.doc.project.events[10].row_y = 4;
+    app.doc.project.events[10].duration_ticks = 360;
+    app.doc.project.events.push(GMSUEvent::new(
+        600,
+        240,
+        0,
+        1,
+        4,
+        100,
+        62,
+        127,
+        Some("piano"),
+        None,
+    )); // idx 300
+    app.doc.project.events.push(GMSUEvent::new(
+        600,
+        240,
+        0,
+        1,
+        4,
+        100,
+        64,
+        127,
+        Some("piano"),
+        None,
+    )); // idx 301 (topmost)
+
+    // Ensure event 5 (long note starting at tick (299-5)*60 = 17640? Put it at tick 0 on row 6!)
+    app.doc.project.events[5].tick = 0;
+    app.doc.project.events[5].row_y = 6;
+    app.doc.project.events[5].duration_ticks = 4800;
+
+    app.mark_project_mutated();
+    app.sync_ui_from_project();
+
+    // Brute-force reference matching existing reverse-scan semantics
+    let brute_hit = |app_ref: &GmsWebStudioApp, pos: Pos2| -> Option<(usize, bool)> {
+        let vp = &app_ref.tools.vp;
+        let row = vp.y_to_row(pos.y);
+        let st = vp.step_ticks.max(1);
+        let x_pad = 4.0_f32;
+        for (idx, ev) in app_ref.doc.project.events.iter().enumerate().rev() {
+            if ev.row_y != row {
+                continue;
+            }
+            let (x0, x1) = match vp.view_mode {
+                SequencerViewMode::Gmsu => {
+                    let x0 = vp.tick_to_x(ev.tick as f32);
+                    let x1 = vp
+                        .tick_to_x(ev.tick.saturating_add(ev.duration_ticks.max(1)) as f32)
+                        .max(x0 + 6.0);
+                    (x0, x1)
+                }
+                SequencerViewMode::Gmsf => {
+                    let c = (ev.tick as f64 / st as f64).round() as f32;
+                    let x0 = vp.col_to_x(c);
+                    (x0, x0 + vp.pixels_per_col)
+                }
+            };
+            if pos.x >= x0 - x_pad && pos.x <= x1 + x_pad + 2.0 {
+                let near_right = (x1 - pos.x).abs() <= 7.0 && (x1 - x0) >= 14.0;
+                return Some((idx, near_right));
+            }
+        }
+        None
+    };
+
+    // Check topmost overlapping note at (tick 600, row 4) returns idx 301
+    let overlap_pos = Pos2::new(
+        app.tools.vp.tick_to_x(640.0),
+        app.tools.vp.row_to_y(4) + 14.0,
+    );
+    assert_eq!(app.hit_test_event(overlap_pos, 2.0).map(|x| x.0), Some(301));
+    assert_eq!(
+        app.hit_test_event(overlap_pos, 2.0),
+        brute_hit(&app, overlap_pos)
+    );
+
+    // Check long-duration overlapping note at row 6 (tick 2400 inside 0..4800)
+    let long_pos = Pos2::new(
+        app.tools.vp.tick_to_x(2400.0),
+        app.tools.vp.row_to_y(6) + 14.0,
+    );
+    assert_eq!(app.hit_test_event(long_pos, 2.0), brute_hit(&app, long_pos));
+
+    // Check GMSF mode parity across grid samples
+    app.tools.vp.view_mode = SequencerViewMode::Gmsf;
+    for r in [0u8, 4, 6, 13] {
+        for c in [0u32, 5, 10, 15] {
+            let p = Pos2::new(
+                app.tools.vp.col_to_x(c as f32) + 14.0,
+                app.tools.vp.row_to_y(r) + 14.0,
+            );
+            assert_eq!(app.hit_test_event(p, 2.0), brute_hit(&app, p));
+        }
+    }
+
+    // Check Marquee selection returns sorted, deduped multi_indices matching brute force
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    let m0 = Pos2::new(
+        app.tools.vp.tick_to_x(400.0),
+        app.tools.vp.row_to_y(2) + 4.0,
+    );
+    let m1 = Pos2::new(
+        app.tools.vp.tick_to_x(1600.0),
+        app.tools.vp.row_to_y(7) + 20.0,
+    );
+    app.sel.drag_op = super::DragOperation::Marquee {
+        origin_local: m0,
+        current_local: m0,
+    };
+    app.handle_primary_drag(m1, m1, 600.0, 2.0);
+    let expected_marquee: Vec<usize> = app
+        .doc
+        .project
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| {
+            let ey0 = app.tools.vp.row_to_y(ev.row_y);
+            let ey1 = ey0 + app.tools.vp.row_height;
+            let ex0 = app.tools.vp.tick_to_x(ev.tick as f32);
+            let ex1 = app
+                .tools
+                .vp
+                .tick_to_x(ev.tick.saturating_add(ev.duration_ticks) as f32);
+            (ex1 >= m0.x && ex0 <= m1.x && ey1 >= m0.y && ey0 <= m1.y).then_some(idx)
+        })
+        .collect();
+    assert_eq!(app.sel.multi_indices, expected_marquee);
+    assert!(app.sel.multi_indices.windows(2).all(|w| w[0] < w[1]));
+
+    // Check place_gmsf_cell_if_absent via spatial index (row 4, col 5 == tick 600 already has note_id=1)
+    app.tools.active_note_id = 1;
+    assert!(!app.place_gmsf_cell_if_absent(600, 4, false));
+    assert!(app.place_gmsf_cell_if_absent(600, 1, false));
+}
+
+#[test]
+fn handle_opened_bytes_rejects_oversized_gmsf_gmsu_and_json_without_mutation() {
+    use gms_core_public::codecs::gmsf_io::{serialize_gmsf_project, GMSFProject};
+    use gms_core_public::codecs::gmsu_io::serialize_gmsu_bytes;
+    use gms_core_public::models::cells::AudioGearCell;
+
+    let ctx = egui::Context::default();
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.current_path = "existing.gmsu".to_string();
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    let orig_epoch = app.doc.project_epoch;
+    let orig_events = app.doc.project.events.clone();
+    app.ui.autosave_pending = false;
+
+    // 1a. .gmsf exceeding MAX_GMSF_CACHE_COLS (20_000) is rejected before gmsf_to_gmsu
+    let cols_over = super::MAX_GMSF_CACHE_COLS + 1;
+    let big_cols_gmsf = GMSFProject {
+        ver: 1,
+        magic: 0x0500,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: cols_over,
+        rows: STAFF_ROWS,
+        grid: vec![vec![Cell::Note(0); cols_over]; STAFF_ROWS],
+        metadata: String::new(),
+    };
+    let gmsf_bytes = serialize_gmsf_project(&big_cols_gmsf).unwrap();
+    app.handle_opened_bytes("too_wide.gmsf".to_string(), gmsf_bytes, &ctx);
+    assert!(app.ui.status_text.contains("exceeds maximum"));
+    assert_eq!(app.doc.current_path, "existing.gmsu");
+    assert_eq!(app.doc.project_epoch, orig_epoch);
+    assert_eq!(app.doc.project.events, orig_events);
+    assert!(!app.ui.autosave_pending);
+
+    // 1b. .gmsf within MAX_GMSF_CACHE_COLS whose lifted events exceed MAX_CLIENT_EVENTS (50_000)
+    let packed_cols = 2_000usize;
+    let gear = AudioGearCell::new(ID_AUDIO_GEAR, &[1, 0, 1, 1, 1, 2, 1, 3, 1, 4], 100);
+    let mut dense_grid = vec![vec![Cell::Note(0); packed_cols]; STAFF_ROWS];
+    for row in dense_grid.iter_mut().take(6) {
+        for cell in row.iter_mut() {
+            *cell = Cell::AudioGear(gear);
+        }
+    }
+    // 2_000 * 6 * 5 = 60_000 > 50_000
+    let dense_gmsf = GMSFProject {
+        ver: 1,
+        magic: 0x0500,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: packed_cols,
+        rows: STAFF_ROWS,
+        grid: dense_grid,
+        metadata: String::new(),
+    };
+    let dense_bytes = serialize_gmsf_project(&dense_gmsf).unwrap();
+    app.handle_opened_bytes("dense.gmsf".to_string(), dense_bytes, &ctx);
+    assert!(app.ui.status_text.contains("exceeds maximum"));
+    assert_eq!(app.doc.current_path, "existing.gmsu");
+    assert_eq!(app.doc.project_epoch, orig_epoch);
+    assert_eq!(app.doc.project.events, orig_events);
+    assert!(!app.ui.autosave_pending);
+
+    // 2. .gmsu exceeding MAX_CLIENT_EVENTS (50_000) is rejected without mutating doc
+    let mut big_gmsu = GMSUProject::new(480, 120.0);
+    big_gmsu
+        .events
+        .resize_with(super::MAX_CLIENT_EVENTS + 1, || {
+            GMSUEvent::new(0, 120, 0, 1, 6, 100, 60, 127, Some("piano"), None)
+        });
+    let gmsu_bytes = serialize_gmsu_bytes(&big_gmsu);
+    app.handle_opened_bytes("too_many.gmsu".to_string(), gmsu_bytes, &ctx);
+    assert!(app.ui.status_text.contains("exceeds maximum"));
+    assert_eq!(app.doc.current_path, "existing.gmsu");
+    assert_eq!(app.doc.project_epoch, orig_epoch);
+    assert_eq!(app.doc.project.events, orig_events);
+    assert!(!app.ui.autosave_pending);
+
+    // 3. Oversized .json settings file is rejected before UTF-8/JSON parsing
+    let oversized_json = vec![0xFFu8; crate::storage::MAX_SETTINGS_JSON_BYTES + 1];
+    app.handle_opened_bytes("bad_settings.json".to_string(), oversized_json, &ctx);
+    assert!(app.ui.status_text.contains("exceeds maximum allowed size"));
+    assert_eq!(app.doc.project_epoch, orig_epoch);
+    assert!(!app.ui.autosave_pending);
+}
+
+#[test]
+fn sustain_roll_dedup_merge_and_iteration_cap_prevent_dos() {
+    // 1. Duplicate (onset_col, note_id, row_y) keeps the maximum sustain span
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.duration_ticks = 120 * 10;
+    // Shorter duplicate first (span 2 steps), longer duplicate second (span 6 steps)
+    proj.events.push(GMSUEvent::new(
+        0,
+        240,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    proj.events.push(GMSUEvent::new(
+        0,
+        720,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    let gmsf =
+        build_gmsf_grid_from_project_with_opts(&proj, 120, 10, "round", "hold_1", false).unwrap();
+    assert_ne!(gmsf.grid[6][0].id(), 0, "expected onset at col 0");
+    for (col, cell) in gmsf.grid[6].iter().enumerate().take(6).skip(1) {
+        assert_eq!(cell.id(), 1, "expected sustained note at col {col}");
+    }
+    assert_eq!(gmsf.grid[6][6].id(), 0);
+
+    // 2. Staggered overlapping spans on the same (note_id, row_y) with decay_1
+    let mut staggered = GMSUProject::new(480, 120.0);
+    staggered.duration_ticks = 120 * 12;
+    staggered.events.push(GMSUEvent::new(
+        0,
+        480,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    )); // onset col 0, covers 1..4
+    staggered.events.push(GMSUEvent::new(
+        240,
+        720,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    )); // onset col 2, covers 3..8
+    let dec =
+        build_gmsf_grid_from_project_with_opts(&staggered, 120, 12, "round", "decay_1", false)
+            .unwrap();
+    for (col, cell) in dec.grid[6].iter().enumerate().take(8) {
+        assert_ne!(cell.id(), 0, "col {col} should be populated");
+    }
+    assert_eq!(dec.grid[6][8].id(), 0);
+
+    // 3. Adversarial 50,000 events with max duration across MAX_GMSF_CACHE_COLS finishes quickly
+    let mut evil = GMSUProject::new(480, 120.0);
+    evil.duration_ticks = super::MAX_GMSF_CACHE_COLS as u32;
+    evil.events.reserve(super::MAX_CLIENT_EVENTS);
+    for i in 0..super::MAX_CLIENT_EVENTS {
+        let tick = (i % super::MAX_GMSF_CACHE_COLS) as i64;
+        let row = (i % STAFF_ROWS) as i32;
+        evil.events.push(GMSUEvent::new(
+            tick,
+            u32::MAX as i64,
+            0,
+            1,
+            row,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    let out = build_gmsf_grid_from_project_with_opts(
+        &evil,
+        1,
+        super::MAX_GMSF_CACHE_COLS as u32,
+        "round",
+        "hold_1",
+        false,
+    )
+    .unwrap();
+    assert_eq!(out.columns, super::MAX_GMSF_CACHE_COLS);
+}
+
+#[test]
+fn viewport_hit_test_and_marquee_survive_extreme_scroll_without_panic() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    for i in 0..300usize {
+        app.doc.project.events.push(GMSUEvent::new(
+            (i * 120) as i64,
+            120,
+            0,
+            1,
+            (i % STAFF_ROWS) as i32,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    app.mark_project_mutated();
+
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.sidebar_width = 50.0;
+    app.tools.vp.header_height = 24.0;
+    app.tools.vp.row_height = 28.0;
+    app.tools.vp.pixels_per_tick = 0.01;
+    // Scroll far beyond u32::MAX so vp.x_to_tick(...) exceeds u32::MAX as i64
+    app.tools.vp.scroll_x_units = (u32::MAX as f32) * 4.0;
+
+    let pos = Pos2::new(100.0, app.tools.vp.row_to_y(0) + 10.0);
+    assert!(app.hit_test_event(pos, 2.0).is_none());
+
+    let m0 = Pos2::new(100.0, app.tools.vp.row_to_y(0) + 4.0);
+    let m1 = Pos2::new(300.0, app.tools.vp.row_to_y(5) + 12.0);
+    app.sel.drag_op = super::DragOperation::Marquee {
+        origin_local: m0,
+        current_local: m0,
+    };
+    app.handle_primary_drag(m1, m1, 600.0, 2.0);
+    assert!(app.sel.multi_indices.is_empty());
+}

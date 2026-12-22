@@ -1,100 +1,26 @@
-//! Repeat loop unrolling, step resolution, and GMSF <-> GMSU lifting helpers.
-//! Exact port of repeat/unroll/lifting functions from `gms_studio/codecs/converters.py`.
+//! Repeat loop unrolling, step resolution, and unrolled tempo-timeline helpers.
+//! Exact port of repeat/unroll functions from `gms_studio/codecs/converters.py`.
 
 use std::collections::BTreeMap;
 
-use crate::codecs::gmsf_io::GMSFProject;
 use crate::error::CodecError;
-use crate::models::cells::{get_cell_id, is_musical_note_id, Cell};
+use crate::models::cells::{get_cell_id, Cell};
 use crate::models::gmsu::{GMSUEvent, GMSUProject};
-use crate::registry::{
-    default_base_midi_for_key, default_base_midi_map, note_id_to_instrument_key, DRUM_MIDI_NOTES,
-    DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_REGISTRY, ID_REPEAT_END, ID_REPEAT_START,
-    NATURAL_PITCHES, STAFF_ROWS,
-};
-use crate::round_half_up_clamped;
+use crate::registry::{ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS};
+use crate::{bpm_to_us_per_qn, round_half_up_clamped};
+
+// Re-exports preserving backward-compatible paths from `codecs::unroll`.
+pub use crate::codecs::lift::{extract_base_midi_from_metadata, gmsf_to_gmsu, merge_base_midi_map};
+pub use crate::registry::compute_cell_midi_note;
 
 /// Maximum dense grid column width allowed during repeat-loop unrolling.
 pub const MAX_UNROLL_GRID_COLS: usize = 200_000;
 /// Maximum step timeline length emitted during repeat-loop unrolling.
 pub const MAX_UNROLL_STEPS: usize = 1_000_000;
-
-/// Extracts custom solved base MIDI mappings from metadata string (e.g. `'baseMidi: piano=50, guitar=52'`).
-pub fn extract_base_midi_from_metadata(metadata: &str) -> BTreeMap<String, i32> {
-    let mut res = BTreeMap::new();
-    let Some(pos) = metadata.find("baseMidi:") else {
-        return res;
-    };
-    let rest = &metadata[pos + "baseMidi:".len()..];
-    let line = rest.split(['\n', '\r']).next().unwrap_or("");
-    for pair in line.split(',') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let k_trim = k.trim();
-            let v_trim = v.trim();
-            if !k_trim.is_empty() {
-                if let Ok(parsed) = v_trim.parse::<i32>() {
-                    res.insert(k_trim.to_string(), parsed);
-                }
-            }
-        }
-    }
-    res
-}
-
-/// Merges `DEFAULT_BASE_MIDI_BY_KEY` with any `baseMidi:` tag embedded in `metadata`.
-pub fn merge_base_midi_map(
-    extra_map: Option<&BTreeMap<String, i32>>,
-    metadata: &str,
-) -> BTreeMap<String, i32> {
-    let mut base_midi_by_key = default_base_midi_map();
-    if let Some(extra) = extra_map {
-        for (k, &v) in extra {
-            base_midi_by_key.insert(k.clone(), v);
-        }
-    }
-    for (k, v) in extract_base_midi_from_metadata(metadata) {
-        base_midi_by_key.insert(k, v);
-    }
-    base_midi_by_key
-}
-
-/// Resolves `(instrument_key, midi_note)` for a plain/sub-slot cell, or `(ikey, None)` if out of pitch bounds.
-pub fn compute_cell_midi_note(
-    note_id: u8,
-    row_y: usize,
-    base_midi_by_key: &BTreeMap<String, i32>,
-    drum_rows: &[usize; 7],
-) -> (Option<&'static str>, Option<u8>) {
-    let Some(ikey) = note_id_to_instrument_key(note_id) else {
-        return (None, None);
-    };
-    if ikey == "drum" || note_id == 7 {
-        let d_idx = drum_rows
-            .iter()
-            .position(|&dr| dr == row_y)
-            .unwrap_or(row_y % DRUM_MIDI_NOTES.len());
-        return (Some("drum"), Some(DRUM_MIDI_NOTES[d_idx]));
-    }
-    let Some(pitches) = GT_REGISTRY
-        .notes
-        .get(note_id as usize)
-        .and_then(|n| n.pitches)
-    else {
-        return (Some(ikey), None);
-    };
-    if row_y >= pitches.len() {
-        return (Some(ikey), None);
-    }
-    let semi = pitches[row_y] as i32;
-    let lookup_key = if ikey == "other" { "piano" } else { ikey };
-    let base = base_midi_by_key
-        .get(ikey)
-        .or_else(|| base_midi_by_key.get(lookup_key))
-        .copied()
-        .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
-    let midi = (base + semi).clamp(0, 127) as u8;
-    (Some(ikey), Some(midi))
-}
+/// Maximum number of unrolled `GMSUEvent` items emitted by `try_unroll_gmsu_events`.
+pub const MAX_UNROLLED_EVENTS: usize = 1_000_000;
+/// Maximum number of unrolled tempo map entries emitted by `unroll_tempo_map`.
+pub const MAX_UNROLLED_TEMPO_EVENTS: usize = 200_000;
 
 /// Resolves the canonical step grid resolution (in MIDI ticks per step frame) for a `GMSUProject`.
 /// Priority:
@@ -157,7 +83,6 @@ pub fn unroll_repeat_grid_columns(
         return Vec::new();
     }
 
-    let mut visited_repeats = vec![vec![false; eff_width]; eff_rows];
     let min_x = start_col.min(eff_width.saturating_sub(1));
     let mut x = min_x;
     let limit_col = match end_col {
@@ -168,6 +93,20 @@ pub fn unroll_repeat_grid_columns(
         Some(ms) if ms > 0 => ms.min(MAX_UNROLL_STEPS),
         _ => eff_width.saturating_mul(50).clamp(4000, MAX_UNROLL_STEPS),
     };
+
+    let has_repeat_end = grid.iter().take(eff_rows).any(|row| {
+        let row_end = limit_col.min(row.len());
+        min_x < row_end
+            && row[min_x..row_end]
+                .iter()
+                .any(|c| get_cell_id(c) == ID_REPEAT_END)
+    });
+    if !has_repeat_end {
+        let count = limit_col.saturating_sub(min_x).min(max_s);
+        return (min_x..min_x + count).collect();
+    }
+
+    let mut visited_repeats = vec![vec![false; eff_width]; eff_rows];
 
     let mut col_timeline = Vec::new();
     let mut loops = 0usize;
@@ -215,6 +154,84 @@ pub fn unroll_repeat_grid_columns(
     col_timeline
 }
 
+/// Flat 1-byte-per-cell repeat unroller used internally by `try_unroll_gmsu_events`.
+fn unroll_repeat_flat_grid(
+    grid: &[u8],
+    width: usize,
+    rows: usize,
+    start_col: usize,
+    end_col: Option<usize>,
+    max_steps: Option<usize>,
+) -> Vec<usize> {
+    let eff_width = width.min(MAX_UNROLL_GRID_COLS);
+    if eff_width == 0 || rows == 0 || grid.len() < rows.saturating_mul(eff_width) {
+        return Vec::new();
+    }
+
+    let min_x = start_col.min(eff_width.saturating_sub(1));
+    let mut x = min_x;
+    let limit_col = match end_col {
+        None => eff_width,
+        Some(ec) => eff_width.min(x.max(ec).saturating_add(1)),
+    };
+    let max_s = match max_steps {
+        Some(ms) if ms > 0 => ms.min(MAX_UNROLL_STEPS),
+        _ => eff_width.saturating_mul(50).clamp(4000, MAX_UNROLL_STEPS),
+    };
+
+    let has_repeat_end = (0..rows).any(|y| {
+        let row_start = y * eff_width;
+        grid[row_start + min_x..row_start + limit_col].contains(&ID_REPEAT_END)
+    });
+    if !has_repeat_end {
+        let count = limit_col.saturating_sub(min_x).min(max_s);
+        return (min_x..min_x + count).collect();
+    }
+
+    let mut visited_repeats = vec![false; rows * eff_width];
+    let mut col_timeline = Vec::new();
+    let mut loops = 0usize;
+
+    while x < limit_col && loops < max_s {
+        loops += 1;
+        col_timeline.push(x);
+
+        let mut repeat_row = None;
+        for y in 0..rows {
+            let idx = y * eff_width + x;
+            if grid[idx] == ID_REPEAT_END && !visited_repeats[idx] && repeat_row.is_none() {
+                repeat_row = Some(y);
+            }
+        }
+
+        if let Some(rep_y) = repeat_row {
+            visited_repeats[rep_y * eff_width + x] = true;
+            let row_base = rep_y * eff_width;
+            let start_x = (min_x..x)
+                .rev()
+                .find(|&sx| grid[row_base + sx] == ID_REPEAT_START);
+            let clear_from = if let Some(sx) = start_x {
+                x = sx;
+                sx + 1
+            } else {
+                x = min_x;
+                min_x
+            };
+            let clear_to = col_timeline.last().copied().unwrap_or(0);
+            if clear_from < clear_to {
+                for y in 0..rows {
+                    let rb = y * eff_width;
+                    visited_repeats[rb + clear_from..rb + clear_to].fill(false);
+                }
+            }
+        } else {
+            x += 1;
+        }
+    }
+
+    col_timeline
+}
+
 /// Fallible variant of [`unroll_gmsu_events`] that rejects timelines whose unroll grid
 /// would exceed `MAX_UNROLL_GRID_COLS` before allocating `rep_grid`.
 pub fn try_unroll_gmsu_events(
@@ -225,24 +242,20 @@ pub fn try_unroll_gmsu_events(
 ) -> Result<(Vec<GMSUEvent>, Vec<usize>, u32), CodecError> {
     let st = resolve_project_step_ticks(project, step_ticks);
     let rows = (project.rows as usize).clamp(1, STAFF_ROWS);
-    let has_repeats = project
-        .events
-        .iter()
-        .any(|e| e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END);
+    let has_repeats = project.events.iter().any(GMSUEvent::is_repeat);
 
     if !has_repeats {
-        let active: Vec<GMSUEvent> = project
-            .events
-            .iter()
-            .filter(|e| {
-                e.tick >= start_tick
-                    && end_tick.is_none_or(|et| e.tick <= et)
-                    && e.cell_type != 2
-                    && e.note_id != ID_REPEAT_START
-                    && e.note_id != ID_REPEAT_END
-            })
-            .cloned()
-            .collect();
+        let mut active: Vec<GMSUEvent> = Vec::new();
+        for e in &project.events {
+            if e.tick >= start_tick && end_tick.is_none_or(|et| e.tick <= et) && !e.is_repeat() {
+                if active.len() >= MAX_UNROLLED_EVENTS {
+                    return Err(CodecError::InvalidData(format!(
+                        "Unrolled event count exceeds maximum {MAX_UNROLLED_EVENTS} events."
+                    )));
+                }
+                active.push(e.clone());
+            }
+        }
         return Ok((active, Vec::new(), project.duration_ticks));
     }
 
@@ -277,51 +290,61 @@ pub fn try_unroll_gmsu_events(
         )));
     }
 
-    let mut rep_grid = vec![vec![Cell::Note(0); width]; rows];
+    let mut rep_grid = vec![0u8; rows * width];
     for e in &project.events {
-        if e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END {
-            let c = round_half_up_clamped(e.tick as f64 / st as f64)
-                .clamp(0, (width - 1) as i64) as usize;
+        if e.is_repeat() {
+            let c = round_half_up_clamped(e.tick as f64 / st as f64).clamp(0, (width - 1) as i64)
+                as usize;
             let r = (e.row_y as usize).min(rows - 1);
-            if rep_grid[r][c].id() == 0 || e.note_id == ID_REPEAT_END {
-                rep_grid[r][c] = Cell::Note(e.note_id);
+            let slot = &mut rep_grid[r * width + c];
+            if *slot == 0 || e.note_id == ID_REPEAT_END {
+                *slot = e.note_id;
             }
         }
     }
 
     let start_c = (start_tick / st).min((width - 1) as u32) as usize;
     let end_c = end_tick.map(|et| (et / st).min((width - 1) as u32) as usize);
-    let col_timeline = unroll_repeat_grid_columns(&rep_grid, width, rows, start_c, end_c, None);
+    let col_timeline = unroll_repeat_flat_grid(&rep_grid, width, rows, start_c, end_c, None);
 
-    let mut by_frame: BTreeMap<usize, Vec<(i64, &GMSUEvent)>> = BTreeMap::new();
-    for e in &project.events {
-        if e.cell_type == 2 || e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END {
+    let mut by_frame: Vec<(usize, i64, usize)> = Vec::with_capacity(project.events.len());
+    for (ev_idx, e) in project.events.iter().enumerate() {
+        if e.is_repeat() {
             continue;
         }
         let f_idx = round_half_up_clamped(e.tick as f64 / st as f64).max(0) as usize;
         let dt = e.tick as i64 - (f_idx as i64 * st as i64);
-        by_frame.entry(f_idx).or_default().push((dt, e));
+        by_frame.push((f_idx, dt, ev_idx));
     }
+    by_frame.sort_by_key(|&(f_idx, _, _)| f_idx);
 
     let mut active_evs: Vec<GMSUEvent> = Vec::new();
     let origin_tick = start_c as i64 * st as i64;
     for (play_step, &f_idx) in col_timeline.iter().enumerate() {
         let base_t = origin_tick + play_step as i64 * st as i64;
-        if let Some(frame_evs) = by_frame.get(&f_idx) {
-            for &(dt, e) in frame_evs {
-                let ev_t = (base_t + dt).max(0);
-                if ev_t < start_tick as i64 && play_step == 0 && start_tick > 0 {
+        let start_pos = by_frame.partition_point(|&(f, _, _)| f < f_idx);
+        for &(f, dt, ev_idx) in &by_frame[start_pos..] {
+            if f != f_idx {
+                break;
+            }
+            let e = &project.events[ev_idx];
+            let ev_t = (base_t + dt).max(0);
+            if ev_t < start_tick as i64 && play_step == 0 && start_tick > 0 {
+                continue;
+            }
+            if let Some(et) = end_tick {
+                if e.tick > et {
                     continue;
                 }
-                if let Some(et) = end_tick {
-                    if e.tick > et {
-                        continue;
-                    }
-                }
-                let mut ec = e.clone();
-                ec.tick = ev_t.min(u32::MAX as i64) as u32;
-                active_evs.push(ec);
             }
+            if active_evs.len() >= MAX_UNROLLED_EVENTS {
+                return Err(CodecError::InvalidData(format!(
+                    "Unrolled event count exceeds maximum {MAX_UNROLLED_EVENTS} events."
+                )));
+            }
+            let mut ec = e.clone();
+            ec.tick = ev_t.min(u32::MAX as i64) as u32;
+            active_evs.push(ec);
         }
     }
 
@@ -331,8 +354,8 @@ pub fn try_unroll_gmsu_events(
         .map(|e| e.tick as u64 + e.duration_ticks.max(1) as u64)
         .max()
         .unwrap_or(0);
-    let unrolled_dur = ((col_timeline.len() as u64 * st as u64).max(max_active_end))
-        .min(u32::MAX as u64) as u32;
+    let unrolled_dur =
+        ((col_timeline.len() as u64 * st as u64).max(max_active_end)).min(u32::MAX as u64) as u32;
 
     Ok((active_evs, col_timeline, unrolled_dur))
 }
@@ -363,16 +386,16 @@ pub fn unroll_tempo_map(
     let st = step_ticks.max(1);
     let def_us = default_us.max(1);
     if col_timeline.is_empty() {
-        let mut res: Vec<(u32, u32)> = tempo_map
-            .iter()
-            .map(|&(t, u)| (t, u.max(1)))
-            .collect();
+        let mut res: Vec<(u32, u32)> = tempo_map.iter().map(|&(t, u)| (t, u.max(1))).collect();
         res.sort_by_key(|&(t, _)| t);
         if res.is_empty() {
             return vec![(0, def_us)];
         }
         if res[0].0 > 0 {
             res.insert(0, (0, def_us));
+        }
+        if res.len() > MAX_UNROLLED_TEMPO_EVENTS {
+            res.truncate(MAX_UNROLLED_TEMPO_EVENTS);
         }
         return res;
     }
@@ -390,7 +413,7 @@ pub fn unroll_tempo_map(
 
     let mut unrolled: Vec<(u32, u32)> = Vec::new();
     let mut last_us: Option<u32> = None;
-    for (play_step, &f_idx) in col_timeline.iter().enumerate() {
+    'timeline: for (play_step, &f_idx) in col_timeline.iter().enumerate() {
         let base_t = play_step as i64 * st as i64;
         if let Some(entries) = by_frame.get(&f_idx) {
             for &(dt, us_val) in entries {
@@ -403,6 +426,9 @@ pub fn unroll_tempo_map(
                     }
                 }
                 if last_us != Some(us_val) || ev_t == 0 {
+                    if unrolled.len() >= MAX_UNROLLED_TEMPO_EVENTS {
+                        break 'timeline;
+                    }
                     unrolled.push((ev_t, us_val));
                     last_us = Some(us_val);
                 }
@@ -414,128 +440,75 @@ pub fn unroll_tempo_map(
         vec![(0, def_us)]
     } else {
         if unrolled[0].0 > 0 {
+            if unrolled.len() >= MAX_UNROLLED_TEMPO_EVENTS {
+                unrolled.pop();
+            }
             unrolled.insert(0, (0, def_us));
         }
         unrolled
     }
 }
 
-/// Lifts a quantized `GMSFProject` into an unquantized `GMSUProject` for editing.
-pub fn gmsf_to_gmsu(gmsf: &GMSFProject, ppqn: u16, legacy_drums: bool) -> GMSUProject {
-    let drum_rows = if legacy_drums {
-        &DRUM_ROWS_LEGACY_BUGGY
+/// Builds a lightweight `GMSUProject` carrying only the unrolled `tempo_map` for playhead
+/// tick/second conversion across expanded repeat loops.
+pub fn build_unrolled_tempo_project(
+    project: &GMSUProject,
+    col_timeline: &[usize],
+    step_ticks: u32,
+) -> GMSUProject {
+    let mut u_proj = GMSUProject::new(project.ppqn, project.bpm as f64);
+    if col_timeline.is_empty() {
+        u_proj.tempo_map = project.tempo_map.clone();
+        return u_proj;
+    }
+    let base_segs = project.build_tempo_segments();
+    let default_us = bpm_to_us_per_qn(project.bpm.max(1) as f64);
+    let origin_tick = (col_timeline[0] as u64)
+        .saturating_mul(step_ticks.max(1) as u64)
+        .min(u32::MAX as u64) as u32;
+    let init_us = if origin_tick > 0 {
+        let idx = base_segs
+            .partition_point(|s| s.start_tick <= origin_tick)
+            .saturating_sub(1);
+        base_segs[idx].us_per_qn
     } else {
-        &DRUM_ROWS_FIXED
+        default_us
     };
-    let ppqn_val = ppqn.max(1);
-    let step_ticks = (ppqn_val as u32 / 4).max(1);
-    let rows = gmsf.rows.min(STAFF_ROWS);
-    let cols = gmsf.columns;
-    let bpm = gmsf.bpm;
-    let base_midi_by_key = merge_base_midi_map(None, &gmsf.metadata);
-    let mut events = Vec::new();
-
-    for c in 0..cols {
-        let tick = (c as u32).saturating_mul(step_ticks);
-        for (r, row) in gmsf.grid.iter().enumerate().take(rows) {
-            let cell = row.get(c).copied().unwrap_or(Cell::Note(0));
-            match cell {
-                Cell::AudioGear(gear) => {
-                    for s in 0..crate::registry::MAX_GEAR_SLOTS {
-                        let nid = gear.gear_data[s * 2];
-                        let s_row = (gear.gear_data[s * 2 + 1] as usize).min(rows.saturating_sub(1));
-                        if !is_musical_note_id(nid) {
-                            continue;
-                        }
-                        let (ikey_opt, raw_midi_opt) =
-                            compute_cell_midi_note(nid, s_row, &base_midi_by_key, drum_rows);
-                        let ikey = ikey_opt.unwrap_or("piano");
-                        let raw_midi = raw_midi_opt.unwrap_or_else(|| {
-                            let pitches = GT_REGISTRY
-                                .notes
-                                .get(nid as usize)
-                                .and_then(|n| n.pitches)
-                                .unwrap_or(NATURAL_PITCHES);
-                            let semi = pitches.get(s_row).copied().unwrap_or(0) as i32;
-                            let base = base_midi_by_key
-                                .get(ikey)
-                                .copied()
-                                .unwrap_or_else(|| default_base_midi_for_key(ikey));
-                            (base + semi).clamp(0, 127) as u8
-                        });
-                        let raw_vel = ((gear.volume as f64 * 127.0) / 100.0)
-                            .round_ties_even()
-                            .clamp(1.0, 127.0) as i32;
-                        events.push(GMSUEvent::new(
-                            tick as i64,
-                            step_ticks as i64,
-                            0,
-                            nid as i32,
-                            s_row as i32,
-                            gear.volume as i32,
-                            raw_midi as i32,
-                            raw_vel,
-                            Some(ikey),
-                            None,
-                        ));
-                    }
-                }
-                Cell::Note(cid) if cid == ID_REPEAT_START || cid == ID_REPEAT_END => {
-                    events.push(GMSUEvent::new(
-                        tick as i64,
-                        step_ticks as i64,
-                        2,
-                        cid as i32,
-                        r as i32,
-                        100,
-                        60,
-                        127,
-                        Some("other"),
-                        None,
-                    ));
-                }
-                Cell::Note(nid) if is_musical_note_id(nid) => {
-                    let (ikey_opt, raw_midi_opt) =
-                        compute_cell_midi_note(nid, r, &base_midi_by_key, drum_rows);
-                    let ikey = ikey_opt.unwrap_or("piano");
-                    let raw_midi = raw_midi_opt.unwrap_or_else(|| {
-                        let pitches = GT_REGISTRY
-                            .notes
-                            .get(nid as usize)
-                            .and_then(|n| n.pitches)
-                            .unwrap_or(NATURAL_PITCHES);
-                        let semi = pitches.get(r).copied().unwrap_or(0) as i32;
-                        let base = base_midi_by_key
-                            .get(ikey)
-                            .copied()
-                            .unwrap_or_else(|| default_base_midi_for_key(ikey));
-                        (base + semi).clamp(0, 127) as u8
-                    });
-                    events.push(GMSUEvent::new(
-                        tick as i64,
-                        step_ticks as i64,
-                        0,
-                        nid as i32,
-                        r as i32,
-                        100,
-                        raw_midi as i32,
-                        127,
-                        Some(ikey),
-                        None,
-                    ));
-                }
-                _ => {}
-            }
+    let mut unrolled_tmap = unroll_tempo_map(&project.tempo_map, col_timeline, step_ticks, init_us);
+    if origin_tick > 0 {
+        for (t, _) in &mut unrolled_tmap {
+            *t = t.saturating_add(origin_tick);
+        }
+        if unrolled_tmap.first().is_none_or(|&(t, _)| t > 0) {
+            unrolled_tmap.insert(0, (0, init_us));
         }
     }
+    u_proj.tempo_map = unrolled_tmap;
+    u_proj
+}
 
-    let mut proj = GMSUProject::new(ppqn_val, bpm as f64);
-    proj.audio_gear_id = gmsf.audio_gear_id;
-    proj.rows = rows as u8;
-    proj.legacy_drums = legacy_drums;
-    proj.duration_ticks = (cols as u32).saturating_mul(step_ticks);
-    proj.base_midi_by_key = base_midi_by_key;
-    proj.events = events;
-    proj.metadata = gmsf.metadata.clone();
-    proj
+/// Computes `(origin_sec, span_sec)` for an unrolled GMSU playback slice.
+pub fn compute_unrolled_gmsu_span_sec(
+    unrolled_proj: &GMSUProject,
+    col_timeline: &[usize],
+    step_ticks: u32,
+    start_tick: u32,
+    rendered_duration_sec: f64,
+    from_range: bool,
+) -> (f64, f64) {
+    let origin_tick = (col_timeline[0] as u64)
+        .saturating_mul(step_ticks.max(1) as u64)
+        .min(u32::MAX as u64) as u32;
+    let eff_start_tick = start_tick.max(origin_tick);
+    let origin_sec = unrolled_proj.tick_to_seconds(eff_start_tick as f64);
+    let unrolled_end_tick = (origin_tick as u64)
+        .saturating_add((col_timeline.len() as u64).saturating_mul(step_ticks.max(1) as u64))
+        .min(u32::MAX as u64) as u32;
+    let musical_span =
+        (unrolled_proj.tick_to_seconds(unrolled_end_tick as f64) - origin_sec).max(0.0);
+    let min_span = if from_range { 0.05 } else { 0.25 };
+    let span_sec = musical_span
+        .max(min_span)
+        .min(rendered_duration_sec.max(min_span));
+    (origin_sec, span_sec)
 }

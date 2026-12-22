@@ -31,14 +31,7 @@ pub struct LegalDialogState {
 }
 
 impl LegalDialogState {
-    /// Creates a closed modal state defaulting to the [`LegalTab::Notice`] tab.
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Opens the modal directly to the requested [`LegalTab`].
-    #[allow(dead_code)]
     pub fn open_tab(&mut self, tab: LegalTab) {
         self.active_tab = tab;
         self.open = true;
@@ -51,19 +44,16 @@ impl LegalDialogState {
             return;
         }
 
-        let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 16.0).max(1.0);
-        let max_h = (screen.height() - 16.0).max(1.0);
-        let default_w = max_w.min(620.0);
-        let default_h = max_h.min(520.0);
+        let (default_w, default_h, max_w, max_h) =
+            crate::ui_widgets::clamp_window_size(ctx, 620.0, 520.0);
 
         let mut open = self.open;
         let mut close_clicked = false;
 
         let title = if max_w < 360.0 {
-            crate::dialogs::truncate_window_title("Legal & Credits", max_w)
+            crate::ui_widgets::truncate_window_title("Legal & Credits", max_w)
         } else {
-            crate::dialogs::truncate_window_title("Legal Notice, Credits & License", max_w)
+            crate::ui_widgets::truncate_window_title("Legal Notice, Credits & License", max_w)
         };
 
         egui::Window::new(title)
@@ -159,28 +149,9 @@ impl LegalDialogState {
     }
 }
 
-/// Convenience wrapper matching `dialogs.rs` function style.
-#[allow(dead_code)]
+/// Convenience wrapper matching `dialogs` function style.
 pub fn show_legal_modal(ctx: &egui::Context, state: &mut LegalDialogState) {
     state.show(ctx);
-}
-
-/// Stateless-friendly helper if a caller only tracks `open: &mut bool`.
-/// Persists the active tab inside `egui::Context` memory.
-#[allow(dead_code)]
-pub fn show_legal_dialog(ctx: &egui::Context, open: &mut bool) {
-    if !*open {
-        return;
-    }
-    let tab_id = egui::Id::new("gmsu_legal_modal_active_tab");
-    let active_tab = ctx.data_mut(|d| d.get_temp::<LegalTab>(tab_id).unwrap_or_default());
-    let mut state = LegalDialogState {
-        open: *open,
-        active_tab,
-    };
-    state.show(ctx);
-    *open = state.open;
-    ctx.data_mut(|d| d.insert_temp(tab_id, state.active_tab));
 }
 
 /// Subtle, non-intrusive disclaimer strip items rendered directly into an
@@ -210,17 +181,6 @@ pub fn show_disclaimer_strip_inline(ui: &mut Ui, state: &mut LegalDialogState, c
     ui.hyperlink_to(RichText::new("GitHub").small(), PROJECT_REPO_URL);
 }
 
-/// Subtle, non-intrusive single-line/wrapped disclaimer strip with a clickable
-/// button that opens the Legal Notice, Credits & License modal.
-#[allow(dead_code)]
-pub fn show_disclaimer_strip(ui: &mut Ui, state: &mut LegalDialogState) {
-    let compact = ui.available_width() < 420.0;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        show_disclaimer_strip_inline(ui, state, compact);
-    });
-}
-
 fn section_heading(ui: &mut Ui, title: &str) {
     let accent = ui.visuals().hyperlink_color;
     ui.add_space(4.0);
@@ -231,7 +191,11 @@ fn show_notice_tab(ui: &mut Ui) {
     let warn = ui.visuals().warn_fg_color;
 
     ui.group(|ui| {
-        ui.label(RichText::new("Trademarks & Non-Affiliation").color(warn).strong());
+        ui.label(
+            RichText::new("Trademarks & Non-Affiliation")
+                .color(warn)
+                .strong(),
+        );
         ui.label(
             "Growtopia and Ubisoft are trademarks and properties of their respective owners \
              (Ubisoft Entertainment). GMSU Studio Web is NOT affiliated with, \
@@ -292,7 +256,10 @@ fn show_credits_tab(ui: &mut Ui) {
     ui.add_space(4.0);
 
     let credits = [
-        ("Kixdev", "GrowtopiaMusicSimulatorFinal-Web (adapted files, GPL-3.0-or-later)"),
+        (
+            "Kixdev",
+            "GrowtopiaMusicSimulatorFinal-Web (adapted files, GPL-3.0-or-later)",
+        ),
         ("MyLegGuy", "Original GMSF Programming & Format"),
         ("Bonk", "BPM Formula"),
     ];

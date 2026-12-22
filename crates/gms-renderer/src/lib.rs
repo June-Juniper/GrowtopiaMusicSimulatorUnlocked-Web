@@ -6,14 +6,14 @@ pub mod sequencer;
 pub mod theme;
 
 pub use atlas::{AtlasFontFamily, GlyphAtlas, TextAnchor, TextInstance, TextStyle};
-pub use import_canvases::{
-    heatmap_density_color, show_collision_heatmap, show_mini_roll, show_pitch_matrix,
-    HeatmapData, HeatmapResponse, MiniRollData, MiniRollLane, MiniRollNote, MiniRollResponse,
-    PitchMatrixData, PitchMatrixHit, HEATMAP_HEIGHT, IMPORT_COL_WIDTH, IMPORT_HEADER_WIDTH,
-    MINI_ROLL_HEIGHT, PITCH_CLASS_NAMES,
-};
 pub use gms_core_public::registry::{
     DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_ROW_NOTE_LETTERS, NATURAL_PITCHES, STAFF_ROWS,
+};
+pub use import_canvases::{
+    heatmap_density_color, show_collision_heatmap, show_mini_roll, show_pitch_matrix, HeatmapData,
+    HeatmapResponse, MiniRollData, MiniRollLane, MiniRollNote, MiniRollResponse, PitchMatrixData,
+    PitchMatrixHit, HEATMAP_HEIGHT, IMPORT_COL_WIDTH, IMPORT_HEADER_WIDTH, MINI_ROLL_HEIGHT,
+    PITCH_CLASS_NAMES,
 };
 pub use sequencer::{
     build_sequencer_batches, init_sequencer_resources, note_instrument_key,

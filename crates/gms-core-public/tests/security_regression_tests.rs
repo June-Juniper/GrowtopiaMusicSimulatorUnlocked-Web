@@ -219,10 +219,8 @@ fn h18_m14_smf_checked_hdr_len_running_status_truncation_and_limits() {
 
     // 3. SysEx (0xF0) clears running_status
     let trk_sysex_rs = [
-        0x00, 0x90, 60, 100,
-        0x00, 0xF0, 0x01, 0xF7, // SysEx clears running_status
-        0x00, 62, 100,
-        0x00, 0xFF, 0x2F, 0x00,
+        0x00, 0x90, 60, 100, 0x00, 0xF0, 0x01, 0xF7, // SysEx clears running_status
+        0x00, 62, 100, 0x00, 0xFF, 0x2F, 0x00,
     ];
     let mut midi_sysex_rs = Vec::new();
     midi_sysex_rs.extend_from_slice(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xE0");
@@ -360,4 +358,146 @@ fn h19_sanitize_bounds_jagged_gmsf_and_json_deserialize() {
     // Ensure roundtrip of sanitized project works cleanly
     let rt_bytes = serialize_gmsu_bytes(&parsed_gmsu);
     assert!(parse_gmsu_bytes(&rt_bytes).is_ok());
+}
+
+#[test]
+fn f_99dd656e6c_gmsf_to_midi_bytes_enforces_max_export_note_spans() {
+    use gms_core_public::codecs::smf::gmsf_to_midi_bytes;
+    use gms_core_public::models::cells::AudioGearCell;
+    use gms_core_public::registry::{ID_AUDIO_GEAR, ID_REPEAT_END};
+
+    // 14 rows x 400 cols -> max_s = 400 * 50 = 20_000 steps;
+    // 14 rows * 5 AudioGear sub-notes = 70 note spans/step -> 1.4M > MAX_EXPORT_NOTE_SPANS (1M).
+    let cols = 400usize;
+    let mut grid = vec![vec![Cell::Note(0); cols]; STAFF_ROWS];
+    let gear = Cell::AudioGear(AudioGearCell {
+        gear_id: ID_AUDIO_GEAR,
+        volume: 100,
+        gear_data: [1, 0, 1, 1, 1, 2, 1, 3, 1, 4],
+    });
+    for row in &mut grid {
+        for cell in row.iter_mut().take(380) {
+            *cell = gear;
+        }
+    }
+    for (r, row) in grid.iter_mut().enumerate().take(STAFF_ROWS) {
+        row[380 + r] = Cell::Note(ID_REPEAT_END);
+    }
+    let gmsf = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: cols,
+        rows: STAFF_ROWS,
+        grid,
+        metadata: String::new(),
+    };
+    assert!(matches!(
+        gmsf_to_midi_bytes(&gmsf, 480, false, false),
+        Err(CodecError::InvalidData(_))
+    ));
+}
+
+#[test]
+fn f_b42aefb057_f_b4de3bb372_unroll_caps_events_and_tempo_map() {
+    use gms_core_public::codecs::unroll::{unroll_tempo_map, MAX_UNROLLED_TEMPO_EVENTS};
+    use gms_core_public::registry::ID_REPEAT_END;
+
+    // 1. try_unroll_gmsu_events enforces MAX_UNROLLED_EVENTS (1_000_000)
+    let mut proj = GMSUProject::new(480, 120.0);
+    // 12 nested repeat ends -> 4000-step timeline; 1_200 events on frame 0 exceeds 1_000_000.
+    for i in 0..1_200u32 {
+        proj.events.push(GMSUEvent::new(
+            0,
+            120,
+            0,
+            1,
+            (i % 14) as i32,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    for r in 0..12u32 {
+        proj.events.push(GMSUEvent::new(
+            ((r + 1) * 120) as i64,
+            120,
+            2,
+            ID_REPEAT_END as i32,
+            r as i32,
+            100,
+            60,
+            127,
+            Some("other"),
+            None,
+        ));
+    }
+    assert!(matches!(
+        try_unroll_gmsu_events(&proj, 0, None, Some(120)),
+        Err(CodecError::InvalidData(_))
+    ));
+
+    // 2. unroll_tempo_map caps output at MAX_UNROLLED_TEMPO_EVENTS (200_000)
+    let tempo_map = vec![(0u32, 500_000u32), (10u32, 400_000u32)];
+    let col_timeline = vec![0usize; MAX_UNROLLED_TEMPO_EVENTS + 5_000];
+    let unrolled = unroll_tempo_map(&tempo_map, &col_timeline, 120, 500_000);
+    assert_eq!(unrolled.len(), MAX_UNROLLED_TEMPO_EVENTS);
+}
+
+#[test]
+fn x_d3d4269664_x_163616119d_settings_json_size_and_field_length_caps() {
+    use gms_core_public::settings::{
+        validate_value_for_key, AppSettings, GpuSettings, MAX_COMPACT5_ARRAY_LEN,
+        MAX_SETTINGS_JSON_BYTES,
+    };
+
+    // 1. Oversized JSON rejected by from_json_str and falls back to defaults in lenient mode
+    let oversized = format!(
+        "{{\"gpu\":{{\"preferred_gpu\":\"{}\"}}}}",
+        "a".repeat(MAX_SETTINGS_JSON_BYTES + 16)
+    );
+    assert!(AppSettings::from_json_str(&oversized).is_err());
+    assert_eq!(
+        AppSettings::from_json_str_lenient(&oversized),
+        AppSettings::default()
+    );
+
+    // 2. gpu.preferred_gpu capped at 128 chars in both validate_value_for_key and AppSettings::validate
+    let long_gpu = "G".repeat(300);
+    let validated_gpu =
+        validate_value_for_key("gpu.preferred_gpu", &json!("auto"), &json!(long_gpu));
+    assert_eq!(
+        validated_gpu.as_str().unwrap().chars().count(),
+        GpuSettings::MAX_PREFERRED_GPU_CHARS
+    );
+
+    let mut s = AppSettings::default();
+    s.gpu.preferred_gpu = "X".repeat(250);
+    s.compact5.h_spans = vec![4; MAX_COMPACT5_ARRAY_LEN + 1];
+    s.compact5.micro_chunk_sizes = vec![8; MAX_COMPACT5_ARRAY_LEN + 5];
+    s.validate();
+    assert_eq!(
+        s.gpu.preferred_gpu.chars().count(),
+        GpuSettings::MAX_PREFERRED_GPU_CHARS
+    );
+    assert_eq!(s.compact5.h_spans, AppSettings::default().compact5.h_spans);
+    assert_eq!(
+        s.compact5.micro_chunk_sizes,
+        AppSettings::default().compact5.micro_chunk_sizes
+    );
+
+    // 3. validate_value_for_key rejects compact5 arrays > 32 entries
+    let over_arr = json!(vec![4u32; MAX_COMPACT5_ARRAY_LEN + 1]);
+    let def_arr = json!([4, 3, 2]);
+    assert_eq!(
+        validate_value_for_key("compact5.h_spans", &def_arr, &over_arr),
+        def_arr
+    );
+    assert_eq!(
+        validate_value_for_key("compact5.micro_chunk_sizes", &def_arr, &over_arr),
+        def_arr
+    );
 }

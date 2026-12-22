@@ -1,17 +1,47 @@
 //! Unquantized `GMSUEvent` and `GMSUProject` container models.
 //! Exact port of `gms_studio/models/gmsu.py`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::models::cells::is_musical_note_id;
+pub use crate::registry::intern_instrument_key;
 use crate::registry::{
-    choose_pitch_candidate, default_base_midi_for_key, default_base_midi_map,
-    instrument_pitch_lookup, note_id_to_instrument_key, PitchCandidate, DRUM_MIDI_NOTES,
-    DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_REGISTRY, ID_AUDIO_GEAR, ID_REPEAT_END,
-    ID_REPEAT_START, NATURAL_PITCHES, STAFF_ROWS,
+    choose_pitch_candidate, compute_raw_midi_for_cell, default_base_midi_for_key,
+    default_base_midi_map, instrument_key_to_index, instrument_pitch_lookup,
+    resolve_base_midi_table, static_instrument_key, PitchCandidate, DRUM_MIDI_NOTES,
+    DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START,
+    STAFF_ROWS,
 };
+use crate::{bpm_to_us_per_qn, midi_vel_to_vol_pct};
+
+fn deserialize_interned_key<'de, D>(deserializer: D) -> Result<Cow<'static, str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct KeyVisitor;
+    impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+        type Value = Cow<'static, str>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an instrument key string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(intern_instrument_key(v))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(match static_instrument_key(&v) {
+                Some(k) => Cow::Borrowed(k),
+                None => Cow::Owned(v),
+            })
+        }
+    }
+    deserializer.deserialize_str(KeyVisitor)
+}
 
 /// Represents an unquantized Growtopia musical event in tick-space.
 /// `cell_type`: `0` = Note, `1` = Unquantized AudioGear bundle, `2` = Repeat Marker (`12` or `13`).
@@ -25,7 +55,8 @@ pub struct GMSUEvent {
     pub vol_pct: u8,
     pub raw_midi: u8,
     pub raw_eff_vel: u8,
-    pub key: String,
+    #[serde(deserialize_with = "deserialize_interned_key")]
+    pub key: Cow<'static, str>,
     pub gear_data: [u8; 10],
     #[serde(default)]
     pub source_track_idx: u32,
@@ -61,7 +92,7 @@ impl GMSUEvent {
             vol_pct: vol_pct.clamp(1, 100) as u8,
             raw_midi: raw_midi.clamp(0, 127) as u8,
             raw_eff_vel: raw_eff_vel.clamp(1, 127) as u8,
-            key: key.unwrap_or("other").to_string(),
+            key: intern_instrument_key(key.unwrap_or("other")),
             gear_data: gd,
             source_track_idx: 0,
             force_gear: false,
@@ -76,6 +107,17 @@ impl GMSUEvent {
         self.vol_pct = self.vol_pct.clamp(1, 100);
         self.raw_midi = self.raw_midi.min(127);
         self.raw_eff_vel = self.raw_eff_vel.clamp(1, 127);
+        if let Cow::Owned(ref s) = self.key {
+            if let Some(static_k) = static_instrument_key(s) {
+                self.key = Cow::Borrowed(static_k);
+            }
+        }
+    }
+
+    /// Returns `true` if this event is a repeat marker (`|:` or `:|`).
+    #[inline]
+    pub fn is_repeat(&self) -> bool {
+        self.cell_type == 2 || self.note_id == ID_REPEAT_START || self.note_id == ID_REPEAT_END
     }
 }
 
@@ -85,6 +127,191 @@ pub struct TempoSegment {
     pub start_tick: u32,
     pub start_sec: f64,
     pub us_per_qn: u32,
+}
+
+/// Builds sorted piecewise-linear tempo segments from a raw `tempo_map`,
+/// coalescing duplicate ticks (last wins).
+pub fn build_tempo_segments_from_map(
+    tempo_map: &[(u32, u32)],
+    default_bpm: f64,
+    ppqn: u16,
+) -> Vec<TempoSegment> {
+    let default_us = bpm_to_us_per_qn(default_bpm);
+
+    if tempo_map.is_empty() {
+        return vec![TempoSegment {
+            start_tick: 0,
+            start_sec: 0.0,
+            us_per_qn: default_us,
+        }];
+    }
+
+    let ppqn_f = ppqn.max(1) as f64;
+    let is_strictly_sorted = tempo_map.windows(2).all(|w| w[0].0 < w[1].0);
+
+    if is_strictly_sorted {
+        let mut segments = Vec::with_capacity(tempo_map.len() + 1);
+        let mut cur_tick = 0u32;
+        let mut cur_sec = 0.0f64;
+        let mut cur_us = default_us;
+
+        let mut idx = 0usize;
+        if tempo_map[0].0 == 0 {
+            let us0 = tempo_map[0].1;
+            cur_us = if us0 > 0 { us0 } else { default_us };
+            idx = 1;
+        }
+
+        segments.push(TempoSegment {
+            start_tick: cur_tick,
+            start_sec: cur_sec,
+            us_per_qn: cur_us,
+        });
+
+        for &(t_tick, raw_us) in &tempo_map[idx..] {
+            let us_qn = if raw_us > 0 { raw_us } else { default_us };
+            if t_tick > cur_tick {
+                cur_sec += ((t_tick - cur_tick) as f64 / ppqn_f) * (cur_us as f64 / 1_000_000.0);
+                cur_tick = t_tick;
+            }
+            cur_us = us_qn;
+            segments.push(TempoSegment {
+                start_tick: cur_tick,
+                start_sec: cur_sec,
+                us_per_qn: cur_us,
+            });
+        }
+
+        return segments;
+    }
+
+    let mut entries: Vec<(u32, u32)> = tempo_map
+        .iter()
+        .map(|&(t_tick, us_qn)| (t_tick, if us_qn > 0 { us_qn } else { default_us }))
+        .collect();
+
+    // Stable sort by tick so the last event at a given tick remains last.
+    entries.sort_by_key(|&(t_tick, _)| t_tick);
+
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+    for (t_tick, us_qn) in entries {
+        if let Some(last) = coalesced.last_mut() {
+            if last.0 == t_tick {
+                last.1 = us_qn;
+                continue;
+            }
+        }
+        coalesced.push((t_tick, us_qn));
+    }
+
+    let mut segments = Vec::with_capacity(coalesced.len() + 1);
+    let mut cur_tick = 0u32;
+    let mut cur_sec = 0.0f64;
+    let mut cur_us = default_us;
+
+    let mut idx = 0usize;
+    if coalesced[0].0 == 0 {
+        cur_us = coalesced[0].1;
+        idx = 1;
+    }
+
+    segments.push(TempoSegment {
+        start_tick: cur_tick,
+        start_sec: cur_sec,
+        us_per_qn: cur_us,
+    });
+
+    for &(t_tick, us_qn) in &coalesced[idx..] {
+        if t_tick > cur_tick {
+            cur_sec += ((t_tick - cur_tick) as f64 / ppqn_f) * (cur_us as f64 / 1_000_000.0);
+            cur_tick = t_tick;
+        }
+        cur_us = us_qn;
+        segments.push(TempoSegment {
+            start_tick: cur_tick,
+            start_sec: cur_sec,
+            us_per_qn: cur_us,
+        });
+    }
+
+    segments
+}
+
+/// Reusable precomputed piecewise-linear tempo timeline for O(1) (single-tempo)
+/// or O(log N) (multi-tempo) tick <-> seconds conversions without per-call allocation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TempoTimeline {
+    ppqn: u16,
+    segments: Vec<TempoSegment>,
+}
+
+impl TempoTimeline {
+    /// Builds a `TempoTimeline` from a `GMSUProject`.
+    pub fn from_project(project: &GMSUProject) -> Self {
+        Self {
+            ppqn: project.ppqn,
+            segments: project.build_tempo_segments(),
+        }
+    }
+
+    /// Builds a `TempoTimeline` directly from a raw `tempo_map`, default BPM, and PPQN.
+    pub fn from_tempo_map(tempo_map: &[(u32, u32)], default_bpm: f64, ppqn: u16) -> Self {
+        Self {
+            ppqn,
+            segments: build_tempo_segments_from_map(tempo_map, default_bpm, ppqn),
+        }
+    }
+
+    #[inline]
+    pub fn ppqn(&self) -> u16 {
+        self.ppqn
+    }
+
+    #[inline]
+    pub fn segments(&self) -> &[TempoSegment] {
+        &self.segments
+    }
+
+    /// Converts a tick position to seconds.
+    #[inline]
+    pub fn tick_to_seconds(&self, tick: f64) -> f64 {
+        let t_val = tick.max(0.0);
+        if self.ppqn == 0 || t_val <= 0.0 || self.segments.is_empty() {
+            return 0.0;
+        }
+        let seg = if self.segments.len() == 1 {
+            self.segments[0]
+        } else {
+            let idx = self
+                .segments
+                .partition_point(|s| (s.start_tick as f64) <= t_val)
+                .saturating_sub(1);
+            self.segments[idx]
+        };
+        seg.start_sec
+            + ((t_val - seg.start_tick as f64) / self.ppqn as f64)
+                * (seg.us_per_qn as f64 / 1_000_000.0)
+    }
+
+    /// Converts elapsed seconds back to ticks.
+    #[inline]
+    pub fn seconds_to_tick(&self, seconds: f64) -> f64 {
+        let sec_val = seconds.max(0.0);
+        if self.ppqn == 0 || sec_val <= 0.0 || self.segments.is_empty() {
+            return 0.0;
+        }
+        let seg = if self.segments.len() == 1 {
+            self.segments[0]
+        } else {
+            let idx = self
+                .segments
+                .partition_point(|s| s.start_sec <= sec_val)
+                .saturating_sub(1);
+            self.segments[idx]
+        };
+        seg.start_tick as f64
+            + ((sec_val - seg.start_sec) * 1_000_000.0 / seg.us_per_qn as f64) * (self.ppqn as f64)
+    }
 }
 
 #[derive(Deserialize)]
@@ -173,7 +400,7 @@ impl GMSUProject {
             120.0
         };
         let bpm_clamped = (eff_bpm.round_ties_even() as i64).clamp(1, 1000) as u16;
-        let us_per_qn = (60_000_000.0 / eff_bpm).round_ties_even().max(1.0) as u32;
+        let us_per_qn = bpm_to_us_per_qn(eff_bpm);
         Self {
             ver: 1,
             ppqn: ppqn_clamped,
@@ -204,9 +431,7 @@ impl GMSUProject {
         }
         self.rows = self.rows.clamp(1, STAFF_ROWS as u8);
         self.vel_tolerance = self.vel_tolerance.min(50);
-        let default_us = (60_000_000.0 / self.bpm as f64)
-            .round_ties_even()
-            .max(1.0) as u32;
+        let default_us = bpm_to_us_per_qn(self.bpm as f64);
         for (_, us_qn) in &mut self.tempo_map {
             if *us_qn == 0 {
                 *us_qn = default_us;
@@ -219,70 +444,12 @@ impl GMSUProject {
 
     /// Returns sorted piecewise-linear tempo segments, coalescing duplicate ticks (last wins).
     pub fn build_tempo_segments(&self) -> Vec<TempoSegment> {
-        let default_us = (60_000_000.0 / self.bpm.max(1) as f64)
-            .round_ties_even()
-            .max(1.0) as u32;
+        build_tempo_segments_from_map(&self.tempo_map, self.bpm.max(1) as f64, self.ppqn)
+    }
 
-        if self.tempo_map.is_empty() {
-            return vec![TempoSegment {
-                start_tick: 0,
-                start_sec: 0.0,
-                us_per_qn: default_us,
-            }];
-        }
-
-        let mut entries: Vec<(u32, u32)> = self
-            .tempo_map
-            .iter()
-            .map(|&(t_tick, us_qn)| (t_tick, if us_qn > 0 { us_qn } else { default_us }))
-            .collect();
-
-        // Stable sort by tick so the last event at a given tick remains last.
-        entries.sort_by_key(|&(t_tick, _)| t_tick);
-
-        let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
-        for (t_tick, us_qn) in entries {
-            if let Some(last) = coalesced.last_mut() {
-                if last.0 == t_tick {
-                    last.1 = us_qn;
-                    continue;
-                }
-            }
-            coalesced.push((t_tick, us_qn));
-        }
-
-        let mut segments = Vec::with_capacity(coalesced.len() + 1);
-        let mut cur_tick = 0u32;
-        let mut cur_sec = 0.0f64;
-        let mut cur_us = default_us;
-        let ppqn_f = self.ppqn.max(1) as f64;
-
-        let mut idx = 0usize;
-        if coalesced[0].0 == 0 {
-            cur_us = coalesced[0].1;
-            idx = 1;
-        }
-
-        segments.push(TempoSegment {
-            start_tick: cur_tick,
-            start_sec: cur_sec,
-            us_per_qn: cur_us,
-        });
-
-        for &(t_tick, us_qn) in &coalesced[idx..] {
-            if t_tick > cur_tick {
-                cur_sec += ((t_tick - cur_tick) as f64 / ppqn_f) * (cur_us as f64 / 1_000_000.0);
-                cur_tick = t_tick;
-            }
-            cur_us = us_qn;
-            segments.push(TempoSegment {
-                start_tick: cur_tick,
-                start_sec: cur_sec,
-                us_per_qn: cur_us,
-            });
-        }
-
-        segments
+    /// Builds a reusable [`TempoTimeline`] for repeated tick <-> seconds queries.
+    pub fn tempo_timeline(&self) -> TempoTimeline {
+        TempoTimeline::from_project(self)
     }
 
     /// Converts an unrolled or timeline tick position to seconds using `tempo_map`.
@@ -291,14 +458,34 @@ impl GMSUProject {
         if self.bpm == 0 || self.ppqn == 0 || t_val <= 0.0 {
             return 0.0;
         }
+        let ppqn_f = self.ppqn as f64;
+        if self.tempo_map.len() <= 1 {
+            let default_us = bpm_to_us_per_qn(self.bpm.max(1) as f64);
+            return match self.tempo_map.first() {
+                None => (t_val / ppqn_f) * (default_us as f64 / 1_000_000.0),
+                Some(&(0, us0)) => {
+                    let eff_us = if us0 > 0 { us0 } else { default_us };
+                    (t_val / ppqn_f) * (eff_us as f64 / 1_000_000.0)
+                }
+                Some(&(t0, us0)) => {
+                    let eff_us = if us0 > 0 { us0 } else { default_us };
+                    let t0_f = t0 as f64;
+                    if t_val < t0_f {
+                        (t_val / ppqn_f) * (default_us as f64 / 1_000_000.0)
+                    } else {
+                        let sec0 = (t0_f / ppqn_f) * (default_us as f64 / 1_000_000.0);
+                        sec0 + ((t_val - t0_f) / ppqn_f) * (eff_us as f64 / 1_000_000.0)
+                    }
+                }
+            };
+        }
         let segments = self.build_tempo_segments();
         let idx = segments
             .partition_point(|s| (s.start_tick as f64) <= t_val)
             .saturating_sub(1);
         let seg = segments[idx];
         seg.start_sec
-            + ((t_val - seg.start_tick as f64) / self.ppqn as f64)
-                * (seg.us_per_qn as f64 / 1_000_000.0)
+            + ((t_val - seg.start_tick as f64) / ppqn_f) * (seg.us_per_qn as f64 / 1_000_000.0)
     }
 
     /// Converts elapsed playback seconds back to timeline ticks using `tempo_map`.
@@ -307,14 +494,34 @@ impl GMSUProject {
         if self.bpm == 0 || self.ppqn == 0 || sec_val <= 0.0 {
             return 0.0;
         }
+        let ppqn_f = self.ppqn as f64;
+        if self.tempo_map.len() <= 1 {
+            let default_us = bpm_to_us_per_qn(self.bpm.max(1) as f64);
+            return match self.tempo_map.first() {
+                None => (sec_val * 1_000_000.0 / default_us as f64) * ppqn_f,
+                Some(&(0, us0)) => {
+                    let eff_us = if us0 > 0 { us0 } else { default_us };
+                    (sec_val * 1_000_000.0 / eff_us as f64) * ppqn_f
+                }
+                Some(&(t0, us0)) => {
+                    let eff_us = if us0 > 0 { us0 } else { default_us };
+                    let t0_f = t0 as f64;
+                    let sec0 = (t0_f / ppqn_f) * (default_us as f64 / 1_000_000.0);
+                    if sec_val < sec0 {
+                        (sec_val * 1_000_000.0 / default_us as f64) * ppqn_f
+                    } else {
+                        t0_f + ((sec_val - sec0) * 1_000_000.0 / eff_us as f64) * ppqn_f
+                    }
+                }
+            };
+        }
         let segments = self.build_tempo_segments();
         let idx = segments
             .partition_point(|s| s.start_sec <= sec_val)
             .saturating_sub(1);
         let seg = segments[idx];
         seg.start_tick as f64
-            + ((sec_val - seg.start_sec) * 1_000_000.0 / seg.us_per_qn as f64)
-                * (self.ppqn as f64)
+            + ((sec_val - seg.start_sec) * 1_000_000.0 / seg.us_per_qn as f64) * ppqn_f
     }
 
     /// Returns total project duration in seconds.
@@ -337,35 +544,13 @@ impl GMSUProject {
 
     /// Computes the lossless MIDI note number for a `(note_id, row_y)` cell using project settings.
     pub fn compute_raw_midi_for_cell(&self, note_id: u8, row_y: usize) -> u8 {
-        let max_row = (self.rows as usize).min(STAFF_ROWS).saturating_sub(1);
-        let r = row_y.min(max_row);
-        let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
-        if ikey == "drum" || note_id == 7 {
-            let drum_rows = if self.legacy_drums {
-                &DRUM_ROWS_LEGACY_BUGGY
-            } else {
-                &DRUM_ROWS_FIXED
-            };
-            let d_idx = drum_rows
-                .iter()
-                .position(|&dr| dr == r)
-                .unwrap_or(r % DRUM_MIDI_NOTES.len());
-            return DRUM_MIDI_NOTES[d_idx];
-        }
-        let pitches = GT_REGISTRY
-            .notes
-            .get(note_id as usize)
-            .and_then(|n| n.pitches)
-            .unwrap_or(NATURAL_PITCHES);
-        let semi = pitches.get(r).copied().unwrap_or(0) as i32;
-        let lookup_key = if ikey == "other" { "piano" } else { ikey };
-        let base_m = self
-            .base_midi_by_key
-            .get(ikey)
-            .or_else(|| self.base_midi_by_key.get(lookup_key))
-            .copied()
-            .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
-        base_m.saturating_add(semi).clamp(0, 127) as u8
+        compute_raw_midi_for_cell(
+            self.rows as usize,
+            self.legacy_drums,
+            &self.base_midi_by_key,
+            note_id,
+            row_y,
+        )
     }
 
     /// Re-evaluates `(note_id, row_y, vol_pct)` for all plain note events from their
@@ -394,7 +579,7 @@ impl GMSUProject {
         let lookup = instrument_pitch_lookup();
 
         if base_midi_mode == "auto" {
-            let mut by_key: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+            let mut by_key: BTreeMap<Cow<'static, str>, Vec<i32>> = BTreeMap::new();
             for ev in &self.events {
                 if ev.cell_type == 0 && ev.key != "drum" && is_musical_note_id(ev.note_id) {
                     by_key
@@ -409,10 +594,8 @@ impl GMSUProject {
                 }
                 if let Some(evs_for_k) = by_key.get(k) {
                     let inst_default = default_base_midi_for_key(k);
-                    self.base_midi_by_key.insert(
-                        k.to_string(),
-                        auto_solver(k, evs_for_k, pmap, inst_default),
-                    );
+                    self.base_midi_by_key
+                        .insert(k.to_string(), auto_solver(k, evs_for_k, pmap, inst_default));
                 }
             }
             if let Some(other_evs) = by_key.get("other") {
@@ -435,6 +618,8 @@ impl GMSUProject {
             self.base_midi_by_key = default_base_midi_map();
         }
 
+        let base_midi_table = resolve_base_midi_table(&self.base_midi_by_key);
+
         let mut pmap_bounds: BTreeMap<&'static str, (i32, i32)> = BTreeMap::new();
         for (&k, pm) in lookup {
             if let (Some(&min_s), Some(&max_s)) = (pm.keys().next(), pm.keys().next_back()) {
@@ -447,18 +632,12 @@ impl GMSUProject {
         let old_events = std::mem::take(&mut self.events);
 
         for mut ev in old_events {
-            if ev.cell_type == 1
-                || ev.cell_type == 2
-                || ev.note_id == ID_REPEAT_START
-                || ev.note_id == ID_REPEAT_END
-            {
+            if ev.cell_type == 1 || ev.is_repeat() {
                 kept.push(ev);
                 continue;
             }
 
-            let mut vol_pct = ((ev.raw_eff_vel as f64 * 100.0) / 127.0)
-                .round_ties_even()
-                .clamp(1.0, 100.0) as u8;
+            let mut vol_pct = midi_vel_to_vol_pct(ev.raw_eff_vel);
             if vol_pct >= 100u8.saturating_sub(self.vel_tolerance) {
                 vol_pct = 100;
             }
@@ -478,21 +657,21 @@ impl GMSUProject {
                 };
                 kept.push(ev);
             } else {
-                let lookup_key = if ev.key == "other" {
-                    "piano"
-                } else {
-                    ev.key.as_str()
-                };
+                let key_str: &str = ev.key.as_ref();
+                let lookup_key = if key_str == "other" { "piano" } else { key_str };
                 let pmap = lookup
                     .get(lookup_key)
                     .or_else(|| lookup.get("piano"))
                     .expect("piano pitch map always present");
-                let base_m = self
-                    .base_midi_by_key
-                    .get(&ev.key)
-                    .or_else(|| self.base_midi_by_key.get(lookup_key))
-                    .copied()
-                    .unwrap_or_else(|| default_base_midi_for_key(lookup_key));
+                let base_m = if let Some(idx) = instrument_key_to_index(key_str) {
+                    base_midi_table[idx]
+                } else {
+                    self.base_midi_by_key
+                        .get(key_str)
+                        .or_else(|| self.base_midi_by_key.get(lookup_key))
+                        .copied()
+                        .unwrap_or_else(|| default_base_midi_for_key(lookup_key))
+                };
 
                 let mut rel = (ev.raw_midi as i32).saturating_sub(base_m);
                 if self.fold_octave && !pmap.contains_key(&rel) {

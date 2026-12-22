@@ -28,21 +28,10 @@ pub const SAMPLE_PREFIX_BY_KEY: &[(&str, &str)] = &[
 /// Converts a `notes.zip` filename prefix (e.g. `"spanish_guitar"`) to an instrument key
 /// (e.g. `"guitar"`). Mirrors `gms_studio.audio.riff.PREFIX_TO_INST_KEY`.
 pub fn prefix_to_inst_key(prefix: &str) -> Option<&'static str> {
-    match prefix {
-        "piano" => Some("piano"),
-        "bass" => Some("bass"),
-        "drum" => Some("drum"),
-        "sax" => Some("sax"),
-        "flute" => Some("flute"),
-        "spanish_guitar" => Some("guitar"),
-        "violin" => Some("violin"),
-        "lyre" => Some("lyre"),
-        "electric_guitar" => Some("eguitar"),
-        "mexican_trumpet" => Some("trumpet"),
-        "spooky" => Some("spooky"),
-        "festive" => Some("festive"),
-        _ => None,
-    }
+    SAMPLE_PREFIX_BY_KEY
+        .iter()
+        .find(|&&(k, p)| k != "other" && p == prefix)
+        .map(|&(k, _)| k)
 }
 
 /// Converts an instrument key (e.g. `"guitar"`, `"other"`) to its `notes.zip` filename prefix.
@@ -82,15 +71,19 @@ pub fn linear_resample_interp(samples: &[f32], new_len: usize, step: f64) -> Vec
     out
 }
 
-/// Decodes a RIFF WAVE byte buffer into a mono `Vec<f32>` resampled to `target_sr`.
-///
-/// Supports PCM 8/16/24/32-bit, IEEE Float 32-bit, and `0xFFFE` WAVEFORMATEXTENSIBLE,
-/// safely skips non-audio chunks (`fact`, `LIST`, `smpl`, `acid`, etc.) with RIFF even-byte
-/// padding, averages multi-channel audio to mono, and resamples using `np.interp`-exact
-/// linear interpolation.
-pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32>, AudioError> {
+struct ParsedWav<'a> {
+    audio_fmt: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_payload: Option<&'a [u8]>,
+}
+
+fn parse_wav_chunks<'a>(raw_bytes: &'a [u8], target_sr: u32) -> Result<ParsedWav<'a>, AudioError> {
     if raw_bytes.len() < 44 || &raw_bytes[0..4] != b"RIFF" || &raw_bytes[8..12] != b"WAVE" {
-        return Err(AudioError::InvalidRiff("Not a valid RIFF WAVE buffer.".into()));
+        return Err(AudioError::InvalidRiff(
+            "Not a valid RIFF WAVE buffer.".into(),
+        ));
     }
 
     let n_len = raw_bytes.len();
@@ -99,10 +92,10 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
     let mut channels: u16 = 1;
     let mut sample_rate: u32 = target_sr;
     let mut bits_per_sample: u16 = 16;
-    let mut data_payload: Option<&[u8]> = None;
+    let mut data_payload: Option<&'a [u8]> = None;
     let mut fmt_found = false;
 
-    while offset + 8 <= n_len {
+    while n_len.saturating_sub(offset) >= 8 {
         let chunk_id = &raw_bytes[offset..offset + 4];
         let chunk_sz = u32::from_le_bytes([
             raw_bytes[offset + 4],
@@ -114,7 +107,7 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
         let body_end = n_len.min(body_start.saturating_add(chunk_sz));
 
         if chunk_id == b"fmt " {
-            if body_start + 16 > n_len || chunk_sz < 16 {
+            if n_len.saturating_sub(body_start) < 16 || chunk_sz < 16 {
                 return Err(AudioError::TruncatedChunk("Truncated WAV fmt chunk".into()));
             }
             audio_fmt = u16::from_le_bytes([raw_bytes[body_start], raw_bytes[body_start + 1]]);
@@ -129,7 +122,7 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
                 u16::from_le_bytes([raw_bytes[body_start + 14], raw_bytes[body_start + 15]]);
 
             if audio_fmt == 0xFFFE {
-                if chunk_sz < 40 || body_start + 40 > n_len {
+                if chunk_sz < 40 || n_len.saturating_sub(body_start) < 40 {
                     return Err(AudioError::TruncatedChunk(
                         "Truncated extensible WAV fmt chunk".into(),
                     ));
@@ -189,13 +182,21 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
         )));
     }
 
-    let Some(data) = data_payload else {
-        return Ok(vec![0.0]);
-    };
-    if data.is_empty() {
-        return Ok(vec![0.0]);
-    }
+    Ok(ParsedWav {
+        audio_fmt,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        data_payload,
+    })
+}
 
+fn decode_pcm_samples(
+    data: &[u8],
+    audio_fmt: u16,
+    channels: u16,
+    bits_per_sample: u16,
+) -> Result<Vec<f32>, AudioError> {
     let bytes_per_sample: usize = match (audio_fmt, bits_per_sample) {
         (3, 32) | (1, 32) => 4,
         (1, 24) => 3,
@@ -212,7 +213,7 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
         }
     }
 
-    let mut samples: Vec<f32> = if audio_fmt == 3 && bits_per_sample == 32 {
+    let samples: Vec<f32> = if audio_fmt == 3 && bits_per_sample == 32 {
         data.as_chunks::<4>()
             .0
             .iter()
@@ -265,19 +266,55 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
         )));
     };
 
-    if channels > 1 {
-        let ch = channels as usize;
-        let frames = samples.len() / ch;
-        if frames == 0 {
-            return Ok(vec![0.0]);
-        }
-        let ch_f = ch as f32;
-        samples = samples[..frames * ch]
-            .chunks_exact(ch)
-            .map(|frame| frame.iter().copied().sum::<f32>() / ch_f)
-            .collect();
-    }
+    Ok(samples)
+}
 
+fn decode_pcm16_mono(data: &[u8], channels: u16) -> Result<Vec<f32>, AudioError> {
+    const INV_32768: f32 = 1.0 / 32768.0;
+    let ch = channels as usize;
+    let frame_bytes = 2usize.saturating_mul(ch);
+    let frames = data.len().checked_div(frame_bytes).unwrap_or(0);
+    if frames > MAX_SAMPLE_FRAMES {
+        return Err(AudioError::InvalidRiff(format!(
+            "WAV sample exceeds maximum frame count ({MAX_SAMPLE_FRAMES})"
+        )));
+    }
+    if frames == 0 {
+        return Ok(vec![0.0]);
+    }
+    let mut mono = Vec::with_capacity(frames);
+    match ch {
+        1 => {
+            for &b in data.as_chunks::<2>().0 {
+                mono.push((i16::from_le_bytes(b) as f32) * INV_32768);
+            }
+        }
+        2 => {
+            for &[l0, l1, r0, r1] in data.as_chunks::<4>().0 {
+                let l = (i16::from_le_bytes([l0, l1]) as f32) * INV_32768;
+                let r = (i16::from_le_bytes([r0, r1]) as f32) * INV_32768;
+                mono.push((l + r) * 0.5_f32);
+            }
+        }
+        _ => {
+            let ch_f = ch as f32;
+            for frame in data[..frames * frame_bytes].chunks_exact(frame_bytes) {
+                let mut sum = 0.0_f32;
+                for &b in frame.as_chunks::<2>().0 {
+                    sum += (i16::from_le_bytes(b) as f32) * INV_32768;
+                }
+                mono.push(sum / ch_f);
+            }
+        }
+    }
+    Ok(mono)
+}
+
+fn resample_if_needed(
+    mut samples: Vec<f32>,
+    sample_rate: u32,
+    target_sr: u32,
+) -> Result<Vec<f32>, AudioError> {
     if sample_rate != target_sr && target_sr > 0 && samples.len() > 1 {
         let est_len = ((samples.len() as f64) * (target_sr as f64 / sample_rate as f64))
             .round_ties_even()
@@ -296,8 +333,87 @@ pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32
         let step = (sample_rate as f64) / (target_sr as f64);
         samples = linear_resample_interp(&samples, new_len, step);
     }
-
     Ok(samples)
+}
+
+fn downmix_and_resample(
+    mut samples: Vec<f32>,
+    channels: u16,
+    sample_rate: u32,
+    target_sr: u32,
+) -> Result<Vec<f32>, AudioError> {
+    if channels > 1 {
+        let ch = channels as usize;
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return Ok(vec![0.0]);
+        }
+        let ch_f = ch as f32;
+        samples = samples[..frames * ch]
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().copied().sum::<f32>() / ch_f)
+            .collect();
+    }
+
+    resample_if_needed(samples, sample_rate, target_sr)
+}
+
+/// Decodes a RIFF WAVE byte buffer into a mono `Vec<f32>` resampled to `target_sr`.
+///
+/// Supports PCM 8/16/24/32-bit, IEEE Float 32-bit, and `0xFFFE` WAVEFORMATEXTENSIBLE,
+/// safely skips non-audio chunks (`fact`, `LIST`, `smpl`, `acid`, etc.) with RIFF even-byte
+/// padding, averages multi-channel audio to mono, and resamples using `np.interp`-exact
+/// linear interpolation.
+pub fn decode_riff_wav_bytes(raw_bytes: &[u8], target_sr: u32) -> Result<Vec<f32>, AudioError> {
+    let parsed = parse_wav_chunks(raw_bytes, target_sr)?;
+    let Some(data) = parsed.data_payload else {
+        return Ok(vec![0.0]);
+    };
+    if data.is_empty() {
+        return Ok(vec![0.0]);
+    }
+    if parsed.audio_fmt == 1 && parsed.bits_per_sample == 16 {
+        let mono = decode_pcm16_mono(data, parsed.channels)?;
+        return resample_if_needed(mono, parsed.sample_rate, target_sr);
+    }
+    let samples = decode_pcm_samples(
+        data,
+        parsed.audio_fmt,
+        parsed.channels,
+        parsed.bits_per_sample,
+    )?;
+    downmix_and_resample(samples, parsed.channels, parsed.sample_rate, target_sr)
+}
+
+/// Appends a standard 44-byte RIFF WAVE header to `out`.
+pub fn write_wav_header(
+    out: &mut Vec<u8>,
+    audio_format: u16,
+    num_channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_bytes: u32,
+) {
+    let bytes_per_sample = (bits_per_sample / 8) as u32;
+    let byte_rate = sample_rate
+        .saturating_mul(num_channels as u32)
+        .saturating_mul(bytes_per_sample);
+    let block_align = num_channels.saturating_mul(bits_per_sample / 8);
+    let riff_size = 36_u32.saturating_add(data_bytes);
+
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&audio_format.to_le_bytes());
+    out.extend_from_slice(&num_channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
 }
 
 /// Fallible version of [`pcm16_to_wav_bytes`] using `try_reserve_exact`.
@@ -309,31 +425,15 @@ pub fn try_pcm16_to_wav_bytes(
     let data_len = u32::try_from(pcm_bytes.len()).map_err(|_| {
         AudioError::RenderLimitExceeded("WAV payload exceeds 4 GiB RIFF limit".to_string())
     })?;
-    let total_len = 44usize.checked_add(pcm_bytes.len()).ok_or_else(|| {
-        AudioError::RenderLimitExceeded("WAV output size overflow".to_string())
-    })?;
-    let ch_u32 = channels as u32;
-    let byte_rate = sample_rate.saturating_mul(ch_u32).saturating_mul(2);
-    let block_align = channels.saturating_mul(2);
-    let riff_size = 36_u32.saturating_add(data_len);
+    let total_len = 44usize
+        .checked_add(pcm_bytes.len())
+        .ok_or_else(|| AudioError::RenderLimitExceeded("WAV output size overflow".to_string()))?;
 
     let mut out = Vec::new();
     out.try_reserve_exact(total_len).map_err(|e| {
         AudioError::RenderLimitExceeded(format!("Failed to allocate {total_len} WAV bytes: {e}"))
     })?;
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&16_u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
+    write_wav_header(&mut out, 1, channels, sample_rate, 16, data_len);
     out.extend_from_slice(pcm_bytes);
     Ok(out)
 }
@@ -341,25 +441,8 @@ pub fn try_pcm16_to_wav_bytes(
 /// Wraps raw interleaved 16-bit little-endian PCM bytes into a standard 44-byte RIFF WAVE container.
 pub fn pcm16_to_wav_bytes(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = pcm_bytes.len() as u32;
-    let ch_u32 = channels as u32;
-    let byte_rate = sample_rate.saturating_mul(ch_u32).saturating_mul(2);
-    let block_align = channels.saturating_mul(2);
-    let riff_size = 36_u32.saturating_add(data_len);
-
     let mut out = Vec::with_capacity(44 + pcm_bytes.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&16_u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
+    write_wav_header(&mut out, 1, channels, sample_rate, 16, data_len);
     out.extend_from_slice(pcm_bytes);
     out
 }
@@ -377,9 +460,10 @@ pub(crate) fn quantize_f32_to_i16(sample: f32) -> i16 {
 
 /// Fallible version of [`f32_to_pcm16_bytes`] using `try_reserve_exact`.
 pub fn try_f32_to_pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, AudioError> {
-    let byte_len = samples.len().checked_mul(2).ok_or_else(|| {
-        AudioError::RenderLimitExceeded("PCM16 byte length overflow".to_string())
-    })?;
+    let byte_len = samples
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| AudioError::RenderLimitExceeded("PCM16 byte length overflow".to_string()))?;
     let mut pcm = Vec::new();
     pcm.try_reserve_exact(byte_len).map_err(|e| {
         AudioError::RenderLimitExceeded(format!("Failed to allocate {byte_len} PCM16 bytes: {e}"))
@@ -414,31 +498,15 @@ pub fn try_f32_to_wav_bytes(
     let data_len = u32::try_from(data_bytes).map_err(|_| {
         AudioError::RenderLimitExceeded("WAV payload exceeds 4 GiB RIFF limit".to_string())
     })?;
-    let total_len = 44usize.checked_add(data_bytes).ok_or_else(|| {
-        AudioError::RenderLimitExceeded("WAV output size overflow".to_string())
-    })?;
-    let ch_u32 = channels as u32;
-    let byte_rate = sample_rate.saturating_mul(ch_u32).saturating_mul(2);
-    let block_align = channels.saturating_mul(2);
-    let riff_size = 36_u32.saturating_add(data_len);
+    let total_len = 44usize
+        .checked_add(data_bytes)
+        .ok_or_else(|| AudioError::RenderLimitExceeded("WAV output size overflow".to_string()))?;
 
     let mut out = Vec::new();
     out.try_reserve_exact(total_len).map_err(|e| {
         AudioError::RenderLimitExceeded(format!("Failed to allocate {total_len} WAV bytes: {e}"))
     })?;
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&16_u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
+    write_wav_header(&mut out, 1, channels, sample_rate, 16, data_len);
     for &s in samples {
         let q = quantize_f32_to_i16(s);
         out.extend_from_slice(&q.to_le_bytes());
@@ -446,34 +514,51 @@ pub fn try_f32_to_wav_bytes(
     Ok(out)
 }
 
+/// Fallible single-pass stereo 16-bit PCM RIFF WAVE encoder from mono `f32` samples.
+/// Quantizes each mono sample once and writes `[q_lo, q_hi, q_lo, q_hi]`.
+pub fn try_mono_f32_to_stereo_wav_bytes(
+    mono: &[f32],
+    sample_rate: u32,
+) -> Result<Vec<u8>, AudioError> {
+    let data_bytes = mono.len().checked_mul(4).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("WAV sample byte length overflow".to_string())
+    })?;
+    let data_len = u32::try_from(data_bytes).map_err(|_| {
+        AudioError::RenderLimitExceeded("WAV payload exceeds 4 GiB RIFF limit".to_string())
+    })?;
+    let total_len = 44usize
+        .checked_add(data_bytes)
+        .ok_or_else(|| AudioError::RenderLimitExceeded("WAV output size overflow".to_string()))?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!("Failed to allocate {total_len} WAV bytes: {e}"))
+    })?;
+    write_wav_header(&mut out, 1, 2, sample_rate, 16, data_len);
+    for &s in mono {
+        let [lo, hi] = quantize_f32_to_i16(s).to_le_bytes();
+        out.extend_from_slice(&[lo, hi, lo, hi]);
+    }
+    Ok(out)
+}
+
 /// Converts interleaved `f32` audio samples to a standard 16-bit PCM RIFF WAVE byte buffer.
 pub fn f32_to_wav_bytes(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let pcm = f32_to_pcm16_bytes(samples);
-    pcm16_to_wav_bytes(&pcm, sample_rate, channels)
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    write_wav_header(&mut out, 1, channels, sample_rate, 16, data_len);
+    for &s in samples {
+        let q = quantize_f32_to_i16(s);
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
 }
 
 /// Converts interleaved `f32` audio samples to a 32-bit IEEE Float RIFF WAVE byte buffer.
 pub fn f32_ieee_to_wav_bytes(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = (samples.len() * 4) as u32;
-    let ch_u32 = channels as u32;
-    let byte_rate = sample_rate.saturating_mul(ch_u32).saturating_mul(4);
-    let block_align = channels.saturating_mul(4);
-    let riff_size = 36_u32.saturating_add(data_len);
-
     let mut out = Vec::with_capacity(44 + samples.len() * 4);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes());
-    out.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&32_u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
+    write_wav_header(&mut out, 3, channels, sample_rate, 32, data_len);
     for &s in samples {
         let clean = if s.is_nan() { 0.0_f32 } else { s };
         out.extend_from_slice(&clean.to_le_bytes());

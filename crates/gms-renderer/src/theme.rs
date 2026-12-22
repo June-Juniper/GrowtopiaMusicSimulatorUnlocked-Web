@@ -308,8 +308,14 @@ pub fn build_egui_visuals(mode: ThemeMode) -> Visuals {
 
     visuals.widgets.inactive.bg_fill = p.bg_raised;
     visuals.widgets.inactive.weak_bg_fill = p.bg_raised;
-    visuals.widgets.inactive.bg_stroke =
-        Stroke::new(1.0_f32, if mode.is_dark() { p.bevel_light } else { p.bevel_mid });
+    visuals.widgets.inactive.bg_stroke = Stroke::new(
+        1.0_f32,
+        if mode.is_dark() {
+            p.bevel_light
+        } else {
+            p.bevel_mid
+        },
+    );
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.fg);
     visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
 
@@ -367,13 +373,22 @@ mod tests {
     #[test]
     fn all_13_instrument_colors_resolve() {
         assert_eq!(INSTRUMENT_COLORS.len(), 13);
-        assert_eq!(instrument_color("piano"), Color32::from_rgb(0x00, 0x80, 0xff));
-        assert_eq!(instrument_color("eguitar"), Color32::from_rgb(0xcc, 0x00, 0x33));
+        assert_eq!(
+            instrument_color("piano"),
+            Color32::from_rgb(0x00, 0x80, 0xff)
+        );
+        assert_eq!(
+            instrument_color("eguitar"),
+            Color32::from_rgb(0xcc, 0x00, 0x33)
+        );
         assert_eq!(
             instrument_color("electric guitar"),
             Color32::from_rgb(0xcc, 0x00, 0x33)
         );
-        assert_eq!(instrument_color("other"), Color32::from_rgb(0x80, 0x80, 0x80));
+        assert_eq!(
+            instrument_color("other"),
+            Color32::from_rgb(0x80, 0x80, 0x80)
+        );
     }
 
     #[test]

@@ -3,39 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Map, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::error::CodecError;
-use crate::models::gmsu::{GMSUEvent, GMSUProject};
-use crate::registry::{default_base_midi_map, INSTRUMENT_KEYS};
-use crate::truncate_utf8_bytes;
-
-fn decode_utf8_ignore(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match std::str::from_utf8(&bytes[i..]) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if valid_up_to > 0 {
-                    if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to]) {
-                        out.push_str(valid);
-                    }
-                }
-                let step = err.error_len().unwrap_or(1);
-                i += valid_up_to + step;
-            }
-        }
-    }
-    out
-}
+use crate::models::gmsu::{intern_instrument_key, GMSUEvent, GMSUProject};
+use crate::registry::{default_base_midi_map, instrument_key_to_index, INSTRUMENT_KEYS};
+use crate::{bpm_to_us_per_qn, decode_utf8_ignore, truncate_utf8_bytes};
 
 /// Maximum allowed size of an `EXT1` JSON extension chunk in `.GMSU` files (16 MiB).
 pub const MAX_EXT1_BYTES: usize = 16 * 1024 * 1024;
@@ -69,8 +43,8 @@ pub fn serialize_gmsu_bytes(project: &GMSUProject) -> Vec<u8> {
     out.push(1); // version 1
     out.push(project.audio_gear_id.clamp(1, 255));
 
-    let flags: u8 = (if project.fold_octave { 1 } else { 0 })
-        | (if project.legacy_drums { 2 } else { 0 });
+    let flags: u8 =
+        (if project.fold_octave { 1 } else { 0 }) | (if project.legacy_drums { 2 } else { 0 });
 
     let max_tick: u32 = if project.events.is_empty() {
         project.duration_ticks
@@ -81,7 +55,9 @@ pub fn serialize_gmsu_bytes(project: &GMSUProject) -> Vec<u8> {
             .map(|e| e.tick as u64 + e.duration_ticks.max(1) as u64)
             .max()
             .unwrap_or(0);
-        (project.duration_ticks as u64).max(max_ev).min(u32::MAX as u64) as u32
+        (project.duration_ticks as u64)
+            .max(max_ev)
+            .min(u32::MAX as u64) as u32
     };
 
     out.extend_from_slice(&project.ppqn.clamp(1, 65535).to_le_bytes());
@@ -122,20 +98,20 @@ pub fn serialize_gmsu_bytes(project: &GMSUProject) -> Vec<u8> {
     let ev_len = project.events.len().min(u32::MAX as usize);
     out.extend_from_slice(&(ev_len as u32).to_le_bytes());
     let other_idx = INSTRUMENT_KEYS.len() - 1;
-    let mut custom_keys: BTreeMap<String, String> = BTreeMap::new();
-    let mut track_indices: BTreeMap<String, u32> = BTreeMap::new();
+    let mut custom_keys: BTreeMap<usize, &str> = BTreeMap::new();
+    let mut track_indices: BTreeMap<usize, u32> = BTreeMap::new();
     let mut force_gears: Vec<usize> = Vec::new();
 
     for (idx, ev) in project.events.iter().take(ev_len).enumerate() {
-        let k_idx = if let Some(pos) = INSTRUMENT_KEYS.iter().position(|&ik| ik == ev.key) {
+        let k_idx = if let Some(pos) = instrument_key_to_index(ev.key.as_ref()) {
             pos
         } else {
-            custom_keys.insert(idx.to_string(), ev.key.clone());
+            custom_keys.insert(idx, ev.key.as_ref());
             other_idx
         };
 
         if ev.source_track_idx != 0 {
-            track_indices.insert(idx.to_string(), ev.source_track_idx);
+            track_indices.insert(idx, ev.source_track_idx);
         }
         if ev.force_gear {
             force_gears.push(idx);
@@ -164,52 +140,144 @@ pub fn serialize_gmsu_bytes(project: &GMSUProject) -> Vec<u8> {
     out.extend_from_slice(b"USMG");
 
     // Optional backwards-compatible fidelity extension block after USMG trailer
-    let mut ext = Map::new();
-    if let Some(ref imp_params) = project.import_quantize_params {
-        if !imp_params.is_empty() {
-            let m: Map<String, Value> = imp_params
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            ext.insert("import_quantize_params".to_string(), Value::Object(m));
-        }
-    }
-    if !project.mapping_stats.is_empty() {
-        let m: Map<String, Value> = project
-            .mapping_stats
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        ext.insert("mapping_stats".to_string(), Value::Object(m));
-    }
-    if !custom_keys.is_empty() {
-        let m: Map<String, Value> = custom_keys
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        ext.insert("custom_keys".to_string(), Value::Object(m));
-    }
-    if !track_indices.is_empty() {
-        let m: Map<String, Value> = track_indices
-            .into_iter()
-            .map(|(k, v)| (k, Value::from(v)))
-            .collect();
-        ext.insert("track_indices".to_string(), Value::Object(m));
-    }
-    if !force_gears.is_empty() {
-        let arr: Vec<Value> = force_gears.into_iter().map(Value::from).collect();
-        ext.insert("force_gears".to_string(), Value::Array(arr));
-    }
-
-    if !ext.is_empty() {
-        if let Ok(ext_bytes) = serde_json::to_vec(&Value::Object(ext)) {
-            out.extend_from_slice(b"EXT1");
-            out.extend_from_slice(&(ext_bytes.len() as u32).to_le_bytes());
-            out.extend_from_slice(&ext_bytes);
-        }
-    }
+    encode_ext1_trailer(
+        &mut out,
+        project.import_quantize_params.as_ref(),
+        &project.mapping_stats,
+        &custom_keys,
+        &track_indices,
+        &force_gears,
+    );
 
     out
+}
+
+#[derive(Serialize)]
+struct Ext1Payload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_keys: Option<&'a BTreeMap<usize, &'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force_gears: Option<&'a [usize]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import_quantize_params: Option<&'a BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mapping_stats: Option<&'a BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_indices: Option<&'a BTreeMap<usize, u32>>,
+}
+
+/// Encodes the optional `EXT1` JSON fidelity extension trailer onto `out`.
+fn encode_ext1_trailer(
+    out: &mut Vec<u8>,
+    import_quantize_params: Option<&BTreeMap<String, Value>>,
+    mapping_stats: &BTreeMap<String, Value>,
+    custom_keys: &BTreeMap<usize, &str>,
+    track_indices: &BTreeMap<usize, u32>,
+    force_gears: &[usize],
+) {
+    let payload = Ext1Payload {
+        custom_keys: (!custom_keys.is_empty()).then_some(custom_keys),
+        force_gears: (!force_gears.is_empty()).then_some(force_gears),
+        import_quantize_params: import_quantize_params.filter(|m| !m.is_empty()),
+        mapping_stats: (!mapping_stats.is_empty()).then_some(mapping_stats),
+        track_indices: (!track_indices.is_empty()).then_some(track_indices),
+    };
+
+    if payload.custom_keys.is_none()
+        && payload.force_gears.is_none()
+        && payload.import_quantize_params.is_none()
+        && payload.mapping_stats.is_none()
+        && payload.track_indices.is_none()
+    {
+        return;
+    }
+
+    if let Ok(ext_bytes) = serde_json::to_vec(&payload) {
+        out.extend_from_slice(b"EXT1");
+        out.extend_from_slice(&(ext_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ext_bytes);
+    }
+}
+
+/// Decodes the optional `EXT1` JSON fidelity extension trailer at `data[p..]`,
+/// patching per-event metadata fields on `events` and returning `(mapping_stats, import_quantize_params)`.
+#[allow(clippy::type_complexity)]
+fn decode_ext1_trailer(
+    data: &[u8],
+    mut p: usize,
+    events: &mut [GMSUEvent],
+) -> Result<(BTreeMap<String, Value>, Option<BTreeMap<String, Value>>), CodecError> {
+    let data_len = data.len();
+    let mut mapping_stats: BTreeMap<String, Value> = BTreeMap::new();
+    let mut imp_params: Option<BTreeMap<String, Value>> = None;
+
+    if p.checked_add(8).is_some_and(|end| end <= data_len) && &data[p..p + 4] == b"EXT1" {
+        p += 4;
+        let ext_len = read_u32_le(data, p)? as usize;
+        p += 4;
+        if ext_len > MAX_EXT1_BYTES {
+            return Err(CodecError::InvalidData(format!(
+                "EXT1 block length {ext_len} exceeds maximum {MAX_EXT1_BYTES} bytes."
+            )));
+        }
+        let Some(ext_end) = p.checked_add(ext_len) else {
+            return Err(CodecError::Truncated(
+                "Truncated EXT1 block in GMSU stream.".to_string(),
+            ));
+        };
+        if ext_end > data_len {
+            return Err(CodecError::Truncated(
+                "Truncated EXT1 block in GMSU stream.".to_string(),
+            ));
+        }
+        let ext_str = std::str::from_utf8(&data[p..ext_end])
+            .map_err(|e| CodecError::JsonError(format!("Invalid UTF-8 in GMSU EXT1 block: {e}")))?;
+        let ext_val: Value = serde_json::from_str(ext_str)
+            .map_err(|e| CodecError::JsonError(format!("Invalid JSON in GMSU EXT1 block: {e}")))?;
+        if let Value::Object(ext) = ext_val {
+            if let Some(Value::Object(ms)) = ext.get("mapping_stats") {
+                mapping_stats = ms.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            }
+            if let Some(Value::Object(ip)) = ext.get("import_quantize_params") {
+                imp_params = Some(ip.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            }
+            if let Some(Value::Object(ck)) = ext.get("custom_keys") {
+                for (idx_s, c_val) in ck {
+                    if let Ok(idx_i) = idx_s.parse::<usize>() {
+                        if idx_i < events.len() {
+                            if let Some(s) = c_val.as_str() {
+                                events[idx_i].key = intern_instrument_key(s);
+                            } else {
+                                events[idx_i].key = intern_instrument_key(&c_val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Object(ti)) = ext.get("track_indices") {
+                for (idx_s, trk_val) in ti {
+                    if let (Ok(idx_i), Some(trk_i)) = (idx_s.parse::<usize>(), trk_val.as_u64()) {
+                        if idx_i < events.len() {
+                            events[idx_i].source_track_idx = trk_i.min(u32::MAX as u64) as u32;
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Array(fg)) = ext.get("force_gears") {
+                for idx_val in fg {
+                    if let Some(idx_i) = idx_val.as_u64() {
+                        if let Ok(idx_u) = usize::try_from(idx_i) {
+                            if idx_u < events.len() {
+                                events[idx_u].force_gear = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((mapping_stats, imp_params))
 }
 
 /// Reads binary `.GMSU` v1 bytes into a `GMSUProject` instance.
@@ -330,12 +398,12 @@ pub fn parse_gmsu_bytes(data: &[u8]) -> Result<GMSUProject, CodecError> {
     let ev_count = read_u32_le(data, p)? as usize;
     p += 4;
     // Guard against bogus ev_count causing huge allocations on truncated streams
-    let min_ev_bytes = ev_count
-        .checked_mul(15)
-        .ok_or_else(|| CodecError::Truncated("Truncated event table in GMSU stream.".to_string()))?;
-    let min_ev_end = p
-        .checked_add(min_ev_bytes)
-        .ok_or_else(|| CodecError::Truncated("Truncated event table in GMSU stream.".to_string()))?;
+    let min_ev_bytes = ev_count.checked_mul(15).ok_or_else(|| {
+        CodecError::Truncated("Truncated event table in GMSU stream.".to_string())
+    })?;
+    let min_ev_end = p.checked_add(min_ev_bytes).ok_or_else(|| {
+        CodecError::Truncated("Truncated event table in GMSU stream.".to_string())
+    })?;
     if min_ev_end > data_len {
         return Err(CodecError::Truncated(
             "Truncated event table in GMSU stream.".to_string(),
@@ -425,78 +493,9 @@ pub fn parse_gmsu_bytes(data: &[u8]) -> Result<GMSUProject, CodecError> {
         p += 4;
     }
 
-    let mut mapping_stats: BTreeMap<String, Value> = BTreeMap::new();
-    let mut imp_params: Option<BTreeMap<String, Value>> = None;
-    if p.checked_add(8).is_some_and(|end| end <= data_len) && &data[p..p + 4] == b"EXT1" {
-        p += 4;
-        let ext_len = read_u32_le(data, p)? as usize;
-        p += 4;
-        if ext_len > MAX_EXT1_BYTES {
-            return Err(CodecError::InvalidData(format!(
-                "EXT1 block length {ext_len} exceeds maximum {MAX_EXT1_BYTES} bytes."
-            )));
-        }
-        let Some(ext_end) = p.checked_add(ext_len) else {
-            return Err(CodecError::Truncated(
-                "Truncated EXT1 block in GMSU stream.".to_string(),
-            ));
-        };
-        if ext_end > data_len {
-            return Err(CodecError::Truncated(
-                "Truncated EXT1 block in GMSU stream.".to_string(),
-            ));
-        }
-        let ext_str = std::str::from_utf8(&data[p..ext_end]).map_err(|e| {
-            CodecError::JsonError(format!("Invalid UTF-8 in GMSU EXT1 block: {e}"))
-        })?;
-        let ext_val: Value = serde_json::from_str(ext_str)
-            .map_err(|e| CodecError::JsonError(format!("Invalid JSON in GMSU EXT1 block: {e}")))?;
-        if let Value::Object(ext) = ext_val {
-            if let Some(Value::Object(ms)) = ext.get("mapping_stats") {
-                mapping_stats = ms.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            }
-            if let Some(Value::Object(ip)) = ext.get("import_quantize_params") {
-                imp_params = Some(ip.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-            }
-            if let Some(Value::Object(ck)) = ext.get("custom_keys") {
-                for (idx_s, c_val) in ck {
-                    if let Ok(idx_i) = idx_s.parse::<usize>() {
-                        if idx_i < events.len() {
-                            if let Some(s) = c_val.as_str() {
-                                events[idx_i].key = s.to_string();
-                            } else {
-                                events[idx_i].key = c_val.to_string();
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(Value::Object(ti)) = ext.get("track_indices") {
-                for (idx_s, trk_val) in ti {
-                    if let (Ok(idx_i), Some(trk_i)) = (idx_s.parse::<usize>(), trk_val.as_u64()) {
-                        if idx_i < events.len() {
-                            events[idx_i].source_track_idx = trk_i.min(u32::MAX as u64) as u32;
-                        }
-                    }
-                }
-            }
-            if let Some(Value::Array(fg)) = ext.get("force_gears") {
-                for idx_val in fg {
-                    if let Some(idx_i) = idx_val.as_u64() {
-                        if let Ok(idx_u) = usize::try_from(idx_i) {
-                            if idx_u < events.len() {
-                                events[idx_u].force_gear = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (mapping_stats, imp_params) = decode_ext1_trailer(data, p, &mut events)?;
 
-    let us_default = (60_000_000.0 / bpm.max(1) as f64)
-        .round_ties_even()
-        .max(1.0) as u32;
+    let us_default = bpm_to_us_per_qn(bpm.max(1) as f64);
 
     let mut proj = GMSUProject {
         ver: 1,

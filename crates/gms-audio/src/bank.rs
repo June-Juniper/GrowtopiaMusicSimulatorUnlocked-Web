@@ -1,17 +1,17 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::f64::consts::PI;
 use std::io::{Cursor, Read};
 
-use gms_core_public::registry::{note_id_to_instrument_key, GT_REGISTRY, STAFF_ROWS};
+use gms_core_public::registry::{
+    default_base_midi_for_key, note_id_to_instrument_key, GT_REGISTRY, STAFF_ROWS,
+};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
-use crate::dsp::apply_power_fadeout;
 use crate::error::AudioError;
 use crate::riff::{
-    decode_riff_wav_bytes, linear_resample_interp, prefix_to_inst_key, MAX_SAMPLE_FRAMES,
+    decode_riff_wav_bytes, linear_resample_interp, MAX_SAMPLE_FRAMES, SAMPLE_PREFIX_BY_KEY,
 };
+pub use crate::synth::{fallback_base_midi_by_key, synthesize_fallback};
 
 /// Maximum number of entries allowed in a sample bank ZIP archive.
 pub const MAX_ZIP_ENTRIES: usize = 2048;
@@ -19,22 +19,111 @@ pub const MAX_ZIP_ENTRIES: usize = 2048;
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum cumulative decompressed bytes read across a sample bank ZIP archive (128 MiB).
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum raw byte size of an input sample bank ZIP archive (128 MiB).
+pub const MAX_ZIP_RAW_BYTES: usize = MAX_ZIP_TOTAL_BYTES as usize;
+/// Maximum cumulative decoded mono `f32` frames across a loaded sample bank (~128 MiB).
+pub const MAX_BANK_DECODED_FRAMES: usize = 32_000_000;
+/// Maximum valid semitone index accepted in sample bank filenames (`0..=25`).
+pub const MAX_SAMPLE_SEMI_INDEX: i32 = 25;
 
-/// Longest-first prefix list matching `GrowtopiaAudioEngine.SAMPLE_FILE_RE`.
-const SAMPLE_PREFIXES: &[&str] = &[
-    "electric_guitar",
-    "mexican_trumpet",
-    "spanish_guitar",
-    "festive",
-    "spooky",
-    "violin",
-    "piano",
-    "flute",
-    "drum",
-    "bass",
-    "lyre",
-    "sax",
-];
+/// Minimum length of a ZIP End of Central Directory (EOCD) record.
+const ZIP_EOCD_MIN_LEN: usize = 22;
+/// Maximum tail window to search for a ZIP EOCD record (`22 + u16::MAX`).
+const ZIP_EOCD_MAX_SEARCH: usize = ZIP_EOCD_MIN_LEN + u16::MAX as usize;
+
+/// Pre-validates that `zip_bytes` contains a single well-formed trailing EOCD record
+/// (`PK\x05\x06`) within the final 65,557 bytes, preventing `zip` EOCD backtracking DoS.
+fn validate_zip_eocd(zip_bytes: &[u8]) -> Result<(), AudioError> {
+    let len = zip_bytes.len();
+    if len < ZIP_EOCD_MIN_LEN {
+        return Err(AudioError::ZipError(
+            "ZIP archive is too short to contain an EOCD record".to_string(),
+        ));
+    }
+
+    let search_start = len.saturating_sub(ZIP_EOCD_MAX_SEARCH);
+    let last_possible = len - ZIP_EOCD_MIN_LEN;
+
+    let mut eocd_pos: Option<usize> = None;
+    let mut sig_count: usize = 0;
+    for pos in search_start..=last_possible {
+        if &zip_bytes[pos..pos + 4] == b"PK\x05\x06" {
+            sig_count += 1;
+            if sig_count > 1 {
+                return Err(AudioError::ZipError(
+                    "ZIP archive contains multiple EOCD signatures in trailing window".to_string(),
+                ));
+            }
+            eocd_pos = Some(pos);
+        }
+    }
+
+    let Some(pos) = eocd_pos else {
+        return Err(AudioError::ZipError(
+            "ZIP archive missing trailing EOCD record".to_string(),
+        ));
+    };
+
+    let disk_num = u16::from_le_bytes([zip_bytes[pos + 4], zip_bytes[pos + 5]]);
+    let cd_disk = u16::from_le_bytes([zip_bytes[pos + 6], zip_bytes[pos + 7]]);
+    let disk_entries = u16::from_le_bytes([zip_bytes[pos + 8], zip_bytes[pos + 9]]);
+    let total_entries = u16::from_le_bytes([zip_bytes[pos + 10], zip_bytes[pos + 11]]);
+    let cd_size = u32::from_le_bytes([
+        zip_bytes[pos + 12],
+        zip_bytes[pos + 13],
+        zip_bytes[pos + 14],
+        zip_bytes[pos + 15],
+    ]);
+    let cd_offset = u32::from_le_bytes([
+        zip_bytes[pos + 16],
+        zip_bytes[pos + 17],
+        zip_bytes[pos + 18],
+        zip_bytes[pos + 19],
+    ]);
+    let comment_len = u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]) as usize;
+
+    let remaining = len - (pos + ZIP_EOCD_MIN_LEN);
+    if comment_len != remaining {
+        return Err(AudioError::ZipError(format!(
+            "ZIP EOCD comment length {comment_len} does not match trailing bytes {remaining}"
+        )));
+    }
+    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
+        return Err(AudioError::ZipError(
+            "Multi-disk ZIP archives are not supported".to_string(),
+        ));
+    }
+    if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
+        return Err(AudioError::ZipError(
+            "ZIP64 sample bank archives are not supported".to_string(),
+        ));
+    }
+    if (total_entries as usize) > MAX_ZIP_ENTRIES {
+        return Err(AudioError::ZipError(format!(
+            "ZIP archive declares {total_entries} entries, exceeding maximum {MAX_ZIP_ENTRIES}"
+        )));
+    }
+
+    let cd_start = cd_offset as usize;
+    let cd_len = cd_size as usize;
+    let Some(cd_end) = cd_start.checked_add(cd_len) else {
+        return Err(AudioError::ZipError(
+            "ZIP central directory offset + size overflow".to_string(),
+        ));
+    };
+    if cd_end > pos {
+        return Err(AudioError::ZipError(
+            "ZIP central directory extends past EOCD record".to_string(),
+        ));
+    }
+    if total_entries > 0 && (cd_len < 4 || &zip_bytes[cd_start..cd_start + 4] != b"PK\x01\x02") {
+        return Err(AudioError::ZipError(
+            "ZIP central directory does not start with a valid header signature".to_string(),
+        ));
+    }
+
+    Ok(())
+}
 
 /// Computes lowercase hex SHA-256 of arbitrary bytes (e.g. `notes.zip` for IndexedDB cache keying).
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -66,12 +155,14 @@ pub fn parse_sample_filename(member_name: &str) -> Option<(&'static str, i32)> {
         return None;
     }
     let semi_idx: i32 = idx_str.parse().ok()?;
-    for &prefix in SAMPLE_PREFIXES {
-        if lhs == prefix || lhs.ends_with(prefix) {
-            return prefix_to_inst_key(prefix).map(|ikey| (ikey, semi_idx));
-        }
+    if !(0..=MAX_SAMPLE_SEMI_INDEX).contains(&semi_idx) {
+        return None;
     }
-    None
+    SAMPLE_PREFIX_BY_KEY
+        .iter()
+        .filter(|&&(ikey, prefix)| ikey != "other" && (lhs == prefix || lhs.ends_with(prefix)))
+        .max_by_key(|&&(_, prefix)| prefix.len())
+        .map(|&(ikey, _)| (ikey, semi_idx))
 }
 
 /// Normalizes an instrument key to a static `&'static str` (`"other"` or unknown -> `"piano"`).
@@ -95,40 +186,62 @@ pub fn normalize_sample_key(inst_key: &str) -> &'static str {
 
 /// Default BaseMIDI per instrument key matching `gms_studio.common.registry.DEFAULT_BASE_MIDI_BY_KEY`.
 pub fn default_base_midi_by_key(ikey: &str) -> i32 {
-    match ikey {
-        "piano" => 50,
-        "bass" => 28,
-        "drum" => 0,
-        "sax" => 54,
-        "flute" => 66,
-        "guitar" => 50,
-        "violin" => 62,
-        "lyre" => 54,
-        "eguitar" => 50,
-        "trumpet" => 54,
-        "spooky" => 50,
-        "festive" => 50,
-        _ => 50,
+    default_base_midi_for_key(ikey)
+}
+
+const NUM_SAMPLE_INSTRUMENTS: usize = 12;
+const FAST_SEMI_SLOTS: usize = 26;
+
+const SAMPLE_INSTRUMENT_KEYS: [&str; NUM_SAMPLE_INSTRUMENTS] = [
+    "piano", "bass", "drum", "sax", "flute", "guitar", "violin", "lyre", "eguitar", "trumpet",
+    "spooky", "festive",
+];
+
+#[inline]
+fn sample_key_index(inst_key: &str) -> usize {
+    match inst_key {
+        "piano" => 0,
+        "bass" => 1,
+        "drum" => 2,
+        "sax" => 3,
+        "flute" => 4,
+        "guitar" => 5,
+        "violin" => 6,
+        "lyre" => 7,
+        "eguitar" => 8,
+        "trumpet" => 9,
+        "spooky" => 10,
+        "festive" => 11,
+        _ => 0,
     }
 }
 
-/// C-aligned BaseMIDI for procedural fallback synthesis so `semi = 1` (`'c'`)
-/// matches the octave and C-tuning of `assets/notes.zip` across instruments.
-pub fn fallback_base_midi_by_key(ikey: &str) -> i32 {
-    match ikey {
-        "piano" | "other" => 59,
-        "bass" => 23,
-        "drum" => 0,
-        "sax" => 47,
-        "flute" => 71,
-        "guitar" | "spanish_guitar" => 47,
-        "violin" => 59,
-        "lyre" => 59,
-        "eguitar" | "electric_guitar" => 47,
-        "trumpet" | "mexican_trumpet" => 59,
-        "spooky" => 59,
-        "festive" => 59,
-        _ => 59,
+fn insert_indexed_sample(
+    by_inst: &mut [Vec<(i32, Vec<f32>)>; NUM_SAMPLE_INSTRUMENTS],
+    fast_idx: &mut [[Option<u16>; FAST_SEMI_SLOTS]; NUM_SAMPLE_INSTRUMENTS],
+    sample_count: &mut usize,
+    inst_idx: usize,
+    semi: i32,
+    waveform: Vec<f32>,
+) {
+    let bucket = &mut by_inst[inst_idx];
+    if (0..FAST_SEMI_SLOTS as i32).contains(&semi) {
+        let s_idx = semi as usize;
+        if let Some(pos) = fast_idx[inst_idx][s_idx] {
+            bucket[pos as usize].1 = waveform;
+            return;
+        }
+        let pos = bucket.len();
+        bucket.push((semi, waveform));
+        if pos <= u16::MAX as usize {
+            fast_idx[inst_idx][s_idx] = Some(pos as u16);
+        }
+        *sample_count += 1;
+    } else if let Some((_, existing)) = bucket.iter_mut().find(|(s, _)| *s == semi) {
+        *existing = waveform;
+    } else {
+        bucket.push((semi, waveform));
+        *sample_count += 1;
     }
 }
 
@@ -139,7 +252,9 @@ pub fn fallback_base_midi_by_key(ikey: &str) -> i32 {
 #[derive(Debug, Clone)]
 pub struct SampleBank {
     sample_rate: u32,
-    samples: HashMap<(&'static str, i32), Vec<f32>>,
+    by_inst: [Vec<(i32, Vec<f32>)>; NUM_SAMPLE_INSTRUMENTS],
+    fast_idx: [[Option<u16>; FAST_SEMI_SLOTS]; NUM_SAMPLE_INSTRUMENTS],
+    sample_count: usize,
     loaded_source: String,
     zip_sha256: Option<String>,
 }
@@ -149,7 +264,9 @@ impl SampleBank {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
-            samples: HashMap::new(),
+            by_inst: std::array::from_fn(|_| Vec::new()),
+            fast_idx: [[None; FAST_SEMI_SLOTS]; NUM_SAMPLE_INSTRUMENTS],
+            sample_count: 0,
             loaded_source: "Procedural Synth Fallback (No sample bank loaded)".to_string(),
             zip_sha256: None,
         }
@@ -165,10 +282,21 @@ impl SampleBank {
     /// Replaces this bank's samples with decoded WAVs from in-memory `notes.zip` bytes.
     /// Returns the number of decoded samples loaded.
     pub fn load_zip_bytes(&mut self, zip_bytes: &[u8]) -> Result<usize, AudioError> {
+        if zip_bytes.len() > MAX_ZIP_RAW_BYTES {
+            return Err(AudioError::ZipError(format!(
+                "ZIP archive size {} bytes exceeds maximum {MAX_ZIP_RAW_BYTES} bytes",
+                zip_bytes.len()
+            )));
+        }
+        validate_zip_eocd(zip_bytes)?;
+
         let sha = sha256_hex(zip_bytes);
         let reader = Cursor::new(zip_bytes);
-        let mut archive =
-            ZipArchive::new(reader).map_err(|e| AudioError::ZipError(e.to_string()))?;
+        let config = zip::read::Config {
+            archive_offset: zip::read::ArchiveOffset::Known(0),
+        };
+        let mut archive = ZipArchive::with_config(config, reader)
+            .map_err(|e| AudioError::ZipError(e.to_string()))?;
 
         if archive.len() > MAX_ZIP_ENTRIES {
             return Err(AudioError::ZipError(format!(
@@ -177,9 +305,14 @@ impl SampleBank {
             )));
         }
 
-        let mut new_samples: HashMap<(&'static str, i32), Vec<f32>> = HashMap::new();
+        let per_inst_cap = (archive.len() / NUM_SAMPLE_INSTRUMENTS).max(4);
+        let mut new_by_inst: [Vec<(i32, Vec<f32>)>; NUM_SAMPLE_INSTRUMENTS] =
+            std::array::from_fn(|_| Vec::with_capacity(per_inst_cap));
+        let mut new_fast_idx = [[None; FAST_SEMI_SLOTS]; NUM_SAMPLE_INSTRUMENTS];
+        let mut loaded = 0usize;
         let mut raw_buf = Vec::new();
         let mut total_bytes_read: u64 = 0;
+        let mut total_decoded_frames: usize = 0;
 
         for idx in 0..archive.len() {
             let file = archive
@@ -209,40 +342,64 @@ impl SampleBank {
 
             raw_buf.clear();
             let mut limited = file.take(entry_cap.saturating_add(1));
-            if limited.read_to_end(&mut raw_buf).is_err() {
-                continue;
-            }
-            if (raw_buf.len() as u64) > entry_cap {
+            let read_res = limited.read_to_end(&mut raw_buf);
+            total_bytes_read = total_bytes_read.saturating_add(raw_buf.len() as u64);
+            if (raw_buf.len() as u64) > entry_cap || total_bytes_read > MAX_ZIP_TOTAL_BYTES {
                 return Err(AudioError::ZipError(format!(
                     "ZIP decompressed size exceeds per-entry ({MAX_ZIP_ENTRY_BYTES}B) or cumulative ({MAX_ZIP_TOTAL_BYTES}B) limit"
                 )));
             }
-            total_bytes_read = total_bytes_read.saturating_add(raw_buf.len() as u64);
+            if read_res.is_err() {
+                continue;
+            }
 
             if let Ok(decoded) = decode_riff_wav_bytes(&raw_buf, self.sample_rate) {
                 if decoded.len() > 4 {
-                    new_samples.insert((ikey, semi_idx), decoded);
+                    let next_decoded_frames = total_decoded_frames.saturating_add(decoded.len());
+                    if next_decoded_frames > MAX_BANK_DECODED_FRAMES {
+                        return Err(AudioError::ZipError(format!(
+                            "ZIP decoded audio exceeds maximum {MAX_BANK_DECODED_FRAMES} frames"
+                        )));
+                    }
+                    total_decoded_frames = next_decoded_frames;
+                    let inst_idx = sample_key_index(ikey);
+                    insert_indexed_sample(
+                        &mut new_by_inst,
+                        &mut new_fast_idx,
+                        &mut loaded,
+                        inst_idx,
+                        semi_idx,
+                        decoded,
+                    );
                 }
             }
         }
 
-        let loaded = new_samples.len();
         if loaded == 0 {
             return Err(AudioError::ZipError(
                 "No valid WAV samples found in ZIP archive".to_string(),
             ));
         }
         self.zip_sha256 = Some(sha);
-        self.samples = new_samples;
+        self.by_inst = new_by_inst;
+        self.fast_idx = new_fast_idx;
+        self.sample_count = loaded;
         self.loaded_source = format!("ZIP ({loaded} WAVs)");
         Ok(loaded)
     }
 
     /// Inserts or replaces a pre-decoded mono `f32` waveform (e.g. when restoring from IndexedDB).
     pub fn insert_sample(&mut self, inst_key: &str, semi: i32, waveform: Vec<f32>) {
-        let key = normalize_sample_key(inst_key);
-        self.samples.insert((key, semi), waveform);
-        self.loaded_source = format!("Cache ({} WAVs)", self.samples.len());
+        let inst_idx = sample_key_index(inst_key);
+        insert_indexed_sample(
+            &mut self.by_inst,
+            &mut self.fast_idx,
+            &mut self.sample_count,
+            inst_idx,
+            semi,
+            waveform,
+        );
+        self.loaded_source = format!("Cache ({} WAVs)", self.sample_count);
     }
 
     /// Target sample rate of all waveforms in this bank.
@@ -252,7 +409,7 @@ impl SampleBank {
 
     /// Number of decoded WAV samples currently loaded.
     pub fn sample_count(&self) -> usize {
-        self.samples.len()
+        self.sample_count
     }
 
     /// Human-readable description of the active sample source.
@@ -272,17 +429,34 @@ impl SampleBank {
             .map(|sha| format_bank_cache_key(sha, self.sample_rate))
     }
 
+    #[inline]
+    fn get_exact_by_idx(&self, inst_idx: usize, semi: i32) -> Option<&[f32]> {
+        if (0..FAST_SEMI_SLOTS as i32).contains(&semi) {
+            let pos = self.fast_idx[inst_idx][semi as usize]? as usize;
+            return Some(self.by_inst[inst_idx][pos].1.as_slice());
+        }
+        self.by_inst[inst_idx]
+            .iter()
+            .find(|&&(s, _)| s == semi)
+            .map(|(_, v)| v.as_slice())
+    }
+
     /// Direct lookup of an exact loaded sample without pitch-shifting or fallback.
     pub fn get_exact(&self, inst_key: &str, semi: i32) -> Option<&[f32]> {
-        let key = normalize_sample_key(inst_key);
-        self.samples.get(&(key, semi)).map(Vec::as_slice)
+        let inst_idx = sample_key_index(inst_key);
+        self.get_exact_by_idx(inst_idx, semi)
     }
 
     /// Iterates over all loaded `(inst_key, semi, pcm_f32)` entries (useful for cache serialization).
     pub fn samples_iter(&self) -> impl Iterator<Item = (&'static str, i32, &[f32])> {
-        self.samples
+        self.by_inst
             .iter()
-            .map(|(&(k, s), v)| (k, s, v.as_slice()))
+            .enumerate()
+            .flat_map(|(inst_idx, list)| {
+                let key = SAMPLE_INSTRUMENT_KEYS[inst_idx];
+                list.iter()
+                    .map(move |(semi, wav)| (key, *semi, wav.as_slice()))
+            })
     }
 
     /// Resolves a mono `f32` waveform for `(inst_key, semi)`:
@@ -290,28 +464,24 @@ impl SampleBank {
     /// 2. Nearest-semitone linear pitch-shift (`ratio = 2^((semi - nearest)/12)`) for non-drums,
     /// 3. Procedural fallback synthesizer (`synthesize_fallback`).
     pub fn get_waveform_for_key_semi(&self, inst_key: &str, semi: i32) -> Cow<'_, [f32]> {
-        let sample_key = normalize_sample_key(inst_key);
-        if let Some(wav) = self.samples.get(&(sample_key, semi)) {
-            return Cow::Borrowed(wav.as_slice());
+        let inst_idx = sample_key_index(inst_key);
+        if let Some(wav) = self.get_exact_by_idx(inst_idx, semi) {
+            return Cow::Borrowed(wav);
         }
 
+        let sample_key = SAMPLE_INSTRUMENT_KEYS[inst_idx];
         if sample_key != "drum" {
-            let nearest = self
-                .samples
-                .keys()
-                .filter(|&&(k, _)| k == sample_key)
-                .map(|&(_, idx)| idx)
-                .min_by_key(|&idx| ((idx - semi).abs(), idx));
+            let nearest = self.by_inst[inst_idx]
+                .iter()
+                .min_by_key(|&&(idx, _)| ((idx - semi).abs(), idx));
 
-            if let Some(nearest_idx) = nearest {
-                let base_wav = &self.samples[&(sample_key, nearest_idx)];
+            if let Some(&(nearest_idx, ref base_wav)) = nearest {
                 if base_wav.len() <= 1 {
                     return Cow::Borrowed(base_wav.as_slice());
                 }
                 let ratio = 2.0_f64.powf((semi - nearest_idx) as f64 / 12.0);
-                let new_len = (((base_wav.len() as f64) / ratio)
-                    .round_ties_even()
-                    .max(1.0) as usize)
+                let new_len = (((base_wav.len() as f64) / ratio).round_ties_even().max(1.0)
+                    as usize)
                     .min(MAX_SAMPLE_FRAMES);
                 return Cow::Owned(linear_resample_interp(base_wav, new_len, ratio));
             }
@@ -325,146 +495,14 @@ impl SampleBank {
     pub fn get_note_waveform(&self, note_id: u8, row_y: u8) -> Cow<'_, [f32]> {
         let r = (row_y as usize).min(STAFF_ROWS - 1);
         let ikey = note_id_to_instrument_key(note_id).unwrap_or("piano");
-        let Some(pitches) = GT_REGISTRY.notes.get(note_id as usize).and_then(|n| n.pitches) else {
+        let Some(pitches) = GT_REGISTRY
+            .notes
+            .get(note_id as usize)
+            .and_then(|n| n.pitches)
+        else {
             return Cow::Owned(vec![0.0]);
         };
         let semi = pitches[r] as i32;
         self.get_waveform_for_key_semi(ikey, semi)
     }
-}
-
-/// Deterministic SplitMix64 PRNG for procedural drum noise fallback (seeded with `100 + semi`).
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: i64) -> Self {
-        Self(seed as u64)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform `f32` in `[-1.0, 1.0)`.
-    fn next_uniform_bipolar(&mut self) -> f32 {
-        let u = ((self.next_u64() >> 11) as f64) / ((1_u64 << 53) as f64);
-        (u * 2.0 - 1.0) as f32
-    }
-}
-
-fn apply_fallback_end_fade(out: &mut [f32], sr: f64) {
-    if out.len() >= 2 {
-        let fade_len = ((0.012 * sr) as usize).max(2).min(out.len());
-        let start = out.len() - fade_len;
-        apply_power_fadeout(&mut out[start..], 1.5);
-    }
-}
-
-/// Exact port of `GrowtopiaAudioEngine._synthesize_fallback(ikey, semi)`:
-/// - Procedural drums for `ikey == "drum"` (`0..=6`)
-/// - 4-harmonic additive synthesizer with 8ms attack, exponential decay, and clean end fadeout.
-pub fn synthesize_fallback(inst_key: &str, semi: i32, sample_rate: u32) -> Vec<f32> {
-    let sr = sample_rate.max(1) as f64;
-    if inst_key == "drum" {
-        let mut rng = SplitMix64::new(100 + semi as i64);
-        if !(0..=5).contains(&semi) {
-            let dur = 0.75_f64;
-            let n = (sr * dur) as usize;
-            let mut out = Vec::with_capacity(n);
-            let mut prev_n = 0.0_f32;
-            for i in 0..n {
-                let t = ((i as f64) * dur / (n as f64)) as f32;
-                let cur_n = rng.next_uniform_bipolar();
-                let hp = cur_n - prev_n;
-                prev_n = cur_n;
-                out.push(hp * (-t * 3.8_f32).exp() * 0.5_f32);
-            }
-            apply_fallback_end_fade(&mut out, sr);
-            return out;
-        }
-
-        let dur = 0.28_f64;
-        let n = (sr * dur) as usize;
-        let mut out = Vec::with_capacity(n);
-        let mut noise = Vec::with_capacity(n);
-        for _ in 0..n {
-            noise.push(rng.next_uniform_bipolar());
-        }
-
-        match semi {
-            0 => {
-                let mut cum_freq = 0.0_f64;
-                for i in 0..n {
-                    let t = ((i as f64) * dur / (n as f64)) as f32;
-                    let freq = 130.0_f32 * (-t * 18.0_f32).exp() + 42.0_f32;
-                    cum_freq += freq as f64;
-                    let phase = 2.0 * PI * cum_freq / sr;
-                    out.push((phase.sin() as f32) * (-t * 11.0_f32).exp());
-                }
-            }
-            1 => {
-                for (i, &nz) in noise.iter().enumerate() {
-                    let t = ((i as f64) * dur / (n as f64)) as f32;
-                    let body = (2.0_f32 * std::f32::consts::PI * 185.0_f32 * t).sin()
-                        * (-t * 18.0_f32).exp();
-                    out.push((0.45_f32 * body + 0.55_f32 * nz) * (-t * 13.0_f32).exp());
-                }
-            }
-            2 | 3 => {
-                let decay = if semi == 2 { 28.0_f32 } else { 8.0_f32 };
-                let mut prev_n = 0.0_f32;
-                for (i, &nz) in noise.iter().enumerate() {
-                    let t = ((i as f64) * dur / (n as f64)) as f32;
-                    let hp = nz - prev_n;
-                    prev_n = nz;
-                    out.push(hp * (-t * decay).exp() * 0.6_f32);
-                }
-            }
-            4 | 5 => {
-                let f0 = if semi == 4 { 110.0_f32 } else { 165.0_f32 };
-                for i in 0..n {
-                    let t = ((i as f64) * dur / (n as f64)) as f32;
-                    out.push(
-                        (2.0_f32 * std::f32::consts::PI * f0 * t).sin() * (-t * 10.0_f32).exp(),
-                    );
-                }
-            }
-            _ => unreachable!(),
-        }
-        apply_fallback_end_fade(&mut out, sr);
-        return out;
-    }
-
-    let base_midi = fallback_base_midi_by_key(inst_key) + semi;
-    let freq = 440.0_f64 * 2.0_f64.powf(((base_midi - 69) as f64) / 12.0);
-    let dur = 0.65_f64;
-    let n = (sr * dur) as usize;
-    let decay_rate = if matches!(
-        inst_key,
-        "piano" | "lyre" | "guitar" | "spanish_guitar" | "bass"
-    ) {
-        5.5_f32
-    } else {
-        2.8_f32
-    };
-    let freq_f = freq as f32;
-    let tau_f = 2.0_f32 * std::f32::consts::PI * freq_f;
-
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = ((i as f64) * dur / (n as f64)) as f32;
-        let attack = (t / 0.008_f32).min(1.0_f32);
-        let decay = (-t * decay_rate).exp();
-        let w = 0.65_f32 * (tau_f * t).sin()
-            + 0.22_f32 * (2.0_f32 * tau_f * t).sin()
-            + 0.09_f32 * (3.0_f32 * tau_f * t).sin()
-            + 0.04_f32 * (4.0_f32 * tau_f * t).sin();
-        out.push(w * attack * decay * 0.45_f32);
-    }
-    apply_fallback_end_fade(&mut out, sr);
-    out
 }

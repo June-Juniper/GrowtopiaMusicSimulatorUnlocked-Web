@@ -3,9 +3,11 @@
 mod api;
 mod app;
 mod dialogs;
+mod import_presets;
 mod legal;
 mod midi_import;
 mod storage;
+mod ui_widgets;
 mod web_audio;
 
 use app::GmsWebStudioApp;
@@ -90,14 +92,13 @@ fn install_browser_shortcut_guards() {
 
     // Prevent browser defaults on Tab, Space (when canvas focused), Ctrl+S/O/D/N/W
     let doc_for_kd = window.document();
-    let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
-        move |ev: web_sys::KeyboardEvent| {
+    let on_keydown =
+        Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
             let key = ev.key();
             let ctrl = ev.ctrl_key() || ev.meta_key();
             let lower = key.to_ascii_lowercase();
 
-            let is_ctrl_reserved =
-                ctrl && matches!(lower.as_str(), "s" | "o" | "d" | "n" | "w");
+            let is_ctrl_reserved = ctrl && matches!(lower.as_str(), "s" | "o" | "d" | "n" | "w");
             let is_tab = key == "Tab";
             let is_f1 = key == "F1";
             let is_space_on_canvas = key == " "
@@ -113,10 +114,8 @@ fn install_browser_shortcut_guards() {
             if is_tab || is_f1 || is_ctrl_reserved || is_space_on_canvas {
                 ev.prevent_default();
             }
-        },
-    );
-    let _ = window
-        .add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref());
+        });
+    let _ = window.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref());
     on_keydown.forget();
 
     // Prevent browser page zoom on Ctrl+Wheel (requires passive: false)
@@ -143,11 +142,111 @@ fn install_browser_shortcut_guards() {
         "orientationchange",
         on_reset_scroll.as_ref().unchecked_ref(),
     );
-    let _ = window.add_event_listener_with_callback(
-        "focusout",
-        on_reset_scroll.as_ref().unchecked_ref(),
-    );
+    let _ = window
+        .add_event_listener_with_callback("focusout", on_reset_scroll.as_ref().unchecked_ref());
     on_reset_scroll.forget();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn set_status(doc: &web_sys::Document, msg: Option<&str>) {
+    if let Some(status_el) = doc.get_element_by_id("gmsu_status") {
+        match msg {
+            Some(text) => status_el.set_text_content(Some(text)),
+            None => status_el.remove(),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn show_fatal_gpu_error(doc: &web_sys::Document, win: &web_sys::Window, msg: &str) {
+    use wasm_bindgen::JsCast as _;
+
+    let Some(status_el) = doc.get_element_by_id("gmsu_status") else {
+        return;
+    };
+    status_el.set_class_name("gmsu_fatal");
+    let _ = status_el.set_attribute("style", "pointer-events: auto;");
+    status_el.set_text_content(None);
+
+    if let Ok(msg_div) = doc.create_element("div") {
+        msg_div.set_text_content(Some(msg));
+        let _ = status_el.append_child(&msg_div);
+    } else {
+        status_el.set_text_content(Some(msg));
+    }
+
+    if let Ok(btn) = doc.create_element("button") {
+        btn.set_id("gmsu_reset_gpu_btn");
+        btn.set_text_content(Some("Reset GPU Settings & Reload"));
+        let win_c = win.clone();
+        let on_click = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
+            move |_ev: web_sys::Event| {
+                let mut s = storage::load_settings();
+                s.gpu.preferred_gpu = "auto".to_string();
+                let _ = storage::save_settings(&s);
+                let _ = win_c.location().reload();
+            },
+        );
+        let _ = btn.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
+        on_click.forget();
+        let _ = status_el.append_child(&btn);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn start_with_webgl_fallback(
+    document: &web_sys::Document,
+    window: &web_sys::Window,
+    canvas: web_sys::HtmlCanvasElement,
+    mut settings: gms_core_public::settings::AppSettings,
+    norm_pref: &str,
+) {
+    let fallback_pref = if norm_pref.contains("low") {
+        "webgl:low_power"
+    } else {
+        "webgl:high_performance"
+    };
+    set_status(
+        document,
+        Some(&format!(
+            "GPU backend ({}) failed to initialize; retrying with WebGL2 fallback...",
+            settings.gpu.preferred_gpu
+        )),
+    );
+    settings.gpu.preferred_gpu = fallback_pref.to_string();
+    let _ = storage::save_settings(&settings);
+    let fallback_options = eframe::WebOptions {
+        wgpu_options: build_wgpu_options(fallback_pref),
+        ..Default::default()
+    };
+    let fallback_runner = eframe::WebRunner::new();
+    match fallback_runner
+        .start(
+            canvas,
+            fallback_options,
+            Box::new(|cc| {
+                let mut app = GmsWebStudioApp::new(cc);
+                app.set_status("Preferred GPU backend failed; switched to WebGL2 fallback.");
+                Ok(Box::new(app))
+            }),
+        )
+        .await
+    {
+        Ok(()) => {
+            set_status(document, None);
+        }
+        Err(fallback_err) => {
+            web_sys::console::error_2(
+                &"WebGL2 fallback WebRunner::start failed:".into(),
+                &fallback_err,
+            );
+            let msg = format!(
+                "Failed to start GMSU Studio renderer (tried {} and WebGL2 fallback):\n{:?}\n\nCheck browser DevTools console for details.",
+                norm_pref, fallback_err
+            );
+            show_fatal_gpu_error(document, window, &msg);
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -174,52 +273,7 @@ fn main() {
             return;
         };
 
-        let set_status = |doc: &web_sys::Document, msg: Option<&str>| {
-            if let Some(status_el) = doc.get_element_by_id("gmsu_status") {
-                match msg {
-                    Some(text) => status_el.set_text_content(Some(text)),
-                    None => status_el.remove(),
-                }
-            }
-        };
-
-        let show_fatal_gpu_error = |doc: &web_sys::Document, win: &web_sys::Window, msg: &str| {
-            let Some(status_el) = doc.get_element_by_id("gmsu_status") else {
-                return;
-            };
-            status_el.set_class_name("gmsu_fatal");
-            let _ = status_el.set_attribute("style", "pointer-events: auto;");
-            status_el.set_text_content(None);
-
-            if let Ok(msg_div) = doc.create_element("div") {
-                msg_div.set_text_content(Some(msg));
-                let _ = status_el.append_child(&msg_div);
-            } else {
-                status_el.set_text_content(Some(msg));
-            }
-
-            if let Ok(btn) = doc.create_element("button") {
-                btn.set_id("gmsu_reset_gpu_btn");
-                btn.set_text_content(Some("Reset GPU Settings & Reload"));
-                let win_c = win.clone();
-                let on_click = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
-                    move |_ev: web_sys::Event| {
-                        let mut s = storage::load_settings();
-                        s.gpu.preferred_gpu = "auto".to_string();
-                        let _ = storage::save_settings(&s);
-                        let _ = win_c.location().reload();
-                    },
-                );
-                let _ = btn.add_event_listener_with_callback(
-                    "click",
-                    on_click.as_ref().unchecked_ref(),
-                );
-                on_click.forget();
-                let _ = status_el.append_child(&btn);
-            }
-        };
-
-        let mut settings = storage::load_settings();
+        let settings = storage::load_settings();
         let norm_pref = settings.gpu.preferred_gpu.trim().to_ascii_lowercase();
         let web_options = eframe::WebOptions {
             wgpu_options: build_wgpu_options(&settings.gpu.preferred_gpu),
@@ -240,54 +294,9 @@ fn main() {
             Err(err) => {
                 web_sys::console::error_2(&"eframe::WebRunner::start failed:".into(), &err);
                 if !norm_pref.starts_with("webgl") {
-                    let fallback_pref = if norm_pref.contains("low") {
-                        "webgl:low_power"
-                    } else {
-                        "webgl:high_performance"
-                    };
-                    set_status(
-                        &document,
-                        Some(&format!(
-                            "GPU backend ({}) failed to initialize; retrying with WebGL2 fallback...",
-                            settings.gpu.preferred_gpu
-                        )),
-                    );
-                    settings.gpu.preferred_gpu = fallback_pref.to_string();
-                    let _ = storage::save_settings(&settings);
-                    let fallback_options = eframe::WebOptions {
-                        wgpu_options: build_wgpu_options(fallback_pref),
-                        ..Default::default()
-                    };
-                    let fallback_runner = eframe::WebRunner::new();
-                    match fallback_runner
-                        .start(
-                            canvas,
-                            fallback_options,
-                            Box::new(|cc| {
-                                let mut app = GmsWebStudioApp::new(cc);
-                                app.status_text = "Preferred GPU backend failed; switched to WebGL2 fallback.".to_string();
-                                Ok(Box::new(app))
-                            }),
-                        )
-                        .await
-                    {
-                        Ok(()) => {
-                            set_status(&document, None);
-                            return;
-                        }
-                        Err(fallback_err) => {
-                            web_sys::console::error_2(
-                                &"WebGL2 fallback WebRunner::start failed:".into(),
-                                &fallback_err,
-                            );
-                            let msg = format!(
-                                "Failed to start GMSU Studio renderer (tried {} and WebGL2 fallback):\n{:?}\n\nCheck browser DevTools console for details.",
-                                norm_pref, fallback_err
-                            );
-                            show_fatal_gpu_error(&document, &window, &msg);
-                            return;
-                        }
-                    }
+                    start_with_webgl_fallback(&document, &window, canvas, settings, &norm_pref)
+                        .await;
+                    return;
                 }
                 let msg = format!(
                     "Failed to start GMSU Studio renderer (WebGPU/WebGL2):\n{:?}\n\nCheck browser DevTools console for details.",

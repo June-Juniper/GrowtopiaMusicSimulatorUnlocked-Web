@@ -39,6 +39,15 @@ fn finalize_color(gamma_rgba: vec4<f32>) -> vec4<f32> {
     return gamma_rgba;
 }
 
+// Pre-linearized constants for fixed bevel/handle sRGB colors in `fs_quad`:
+// #ffff99 -> (1.0, 1.0, 0.6)       => linear (1.0, 1.0, 0.3185468)
+// #e0e0e0 -> (0.8784314, ..., ...) => linear (0.7454042, 0.7454042, 0.7454042)
+// #ffffff, #00ff00, #00ffff are identical in sRGB and linear space.
+const BEVEL_GOLD_SRGB: vec4<f32> = vec4<f32>(1.0, 1.0, 0.6, 1.0);
+const BEVEL_GOLD_LINEAR: vec4<f32> = vec4<f32>(1.0, 1.0, 0.3185468, 1.0);
+const HANDLE_GRAY_SRGB: vec4<f32> = vec4<f32>(0.8784314, 0.8784314, 0.8784314, 1.0);
+const HANDLE_GRAY_LINEAR: vec4<f32> = vec4<f32>(0.7454042, 0.7454042, 0.7454042, 1.0);
+
 // ============================================================================
 // 1. Instanced Note/Cell Quad Pipeline
 // ============================================================================
@@ -68,8 +77,8 @@ fn vs_quad(
     out.clip_pos = to_ndc(pos_pt);
     out.local_pt = unit_pos * size;
     out.box_size = size;
-    out.fill_color = fill_color;
-    out.outline_color = outline_color;
+    out.fill_color = finalize_color(fill_color);
+    out.outline_color = finalize_color(outline_color);
     out.params = params;
     out.flags = flags;
     return out;
@@ -83,51 +92,46 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     let h = in.box_size.y;
     let lx = in.local_pt.x;
     let ly = in.local_pt.y;
+    let is_srgb = u_view.viewport_info.w > 0.5;
 
     // Water-tight non-overlapping border test
     if (bw > 0.0 && (lx < bw || lx >= w - bw || ly < bw || ly >= h - bw)) {
         if (in.outline_color.a <= 0.001) {
             discard;
         }
-        return finalize_color(in.outline_color);
+        return in.outline_color;
     }
-
-    var col = in.fill_color;
 
     // LOD bit 0 (1u): top 1px highlight bevel (#ffffff for notes/repeats, #ffff99 for AudioGear)
     if ((in.flags & 1u) != 0u && ly >= bw && ly < bw + 1.0 && lx >= bw && lx < w - bw) {
         if ((in.flags & 8u) != 0u) {
-            col = vec4<f32>(1.0, 1.0, 0.6, 1.0); // #ffff99
-        } else {
-            col = vec4<f32>(1.0, 1.0, 1.0, 1.0); // #ffffff
+            return select(BEVEL_GOLD_SRGB, BEVEL_GOLD_LINEAR, is_srgb);
         }
-        return finalize_color(col);
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0); // #ffffff
     }
 
     // LOD bit 1 (2u): bottom 2px green velocity bar (#00ff00)
     if ((in.flags & 2u) != 0u && ly >= h - bw - 2.0 && ly < h - bw) {
         let vel_w = max(2.0, w * clamp(vel_frac, 0.0, 1.0));
         if (lx >= bw && lx < min(w - bw, bw + vel_w)) {
-            return finalize_color(vec4<f32>(0.0, 1.0, 0.0, 1.0));
+            return vec4<f32>(0.0, 1.0, 0.0, 1.0);
         }
     }
 
     // LOD bit 2 (4u): right-edge resize handle (1px wide)
     if ((in.flags & 4u) != 0u && lx >= w - bw - 2.0 && lx < w - bw - 1.0 && ly >= bw + 2.0 && ly < h - bw - 2.0) {
         if ((in.flags & 16u) != 0u) {
-            col = vec4<f32>(1.0, 1.0, 0.6, 1.0); // #ffff99 primary selected
+            return select(BEVEL_GOLD_SRGB, BEVEL_GOLD_LINEAR, is_srgb); // #ffff99 primary selected
         } else if ((in.flags & 32u) != 0u) {
-            col = vec4<f32>(0.0, 1.0, 1.0, 1.0); // #00ffff multi selected
-        } else {
-            col = vec4<f32>(0.8784314, 0.8784314, 0.8784314, 1.0); // #e0e0e0
+            return vec4<f32>(0.0, 1.0, 1.0, 1.0); // #00ffff multi selected
         }
-        return finalize_color(col);
+        return select(HANDLE_GRAY_SRGB, HANDLE_GRAY_LINEAR, is_srgb); // #e0e0e0
     }
 
-    if (col.a <= 0.001) {
+    if (in.fill_color.a <= 0.001) {
         discard;
     }
-    return finalize_color(col);
+    return in.fill_color;
 }
 
 // ============================================================================
@@ -151,7 +155,7 @@ fn vs_stipple(
     let size = max(rect.zw - rect.xy, vec2<f32>(0.0, 0.0));
     let pos_pt = rect.xy + unit_pos * size;
     out.clip_pos = to_ndc(pos_pt);
-    out.color = color;
+    out.color = finalize_color(color);
     out.stipple_mode = stipple_mode;
     return out;
 }
@@ -174,7 +178,7 @@ fn fs_stipple(in: StippleOut) -> @location(0) vec4<f32> {
     }
 
     let alpha = select(bg_alpha, 0.75, is_dot) * in.color.a;
-    return finalize_color(vec4<f32>(in.color.rgb, alpha));
+    return vec4<f32>(in.color.rgb, alpha);
 }
 
 // ============================================================================
@@ -209,7 +213,7 @@ fn vs_line(
     let pos_pt = p0 + tangent * (unit_pos.x * seg_len) + normal * offset_n;
 
     out.clip_pos = to_ndc(pos_pt);
-    out.color = color;
+    out.color = finalize_color(color);
     out.dist_along = unit_pos.x * seg_len;
     out.dash_on = params.y;
     out.dash_off = params.z;
@@ -225,7 +229,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    return finalize_color(in.color);
+    return in.color;
 }
 
 // ============================================================================
@@ -255,7 +259,7 @@ fn vs_text(
     let pos_pt = rect.xy + unit_pos * size;
     out.clip_pos = to_ndc(pos_pt);
     out.uv = mix(uv_rect.xy, uv_rect.zw, unit_pos);
-    out.color = color;
+    out.color = finalize_color(color);
     return out;
 }
 
@@ -265,7 +269,7 @@ fn fs_text(in: TextOut) -> @location(0) vec4<f32> {
     if (cov <= 0.004) {
         discard;
     }
-    return finalize_color(vec4<f32>(in.color.rgb, in.color.a * cov));
+    return vec4<f32>(in.color.rgb, in.color.a * cov);
 }
 
 // ============================================================================
@@ -284,11 +288,11 @@ fn vs_poly(
 ) -> PolyOut {
     var out: PolyOut;
     out.clip_pos = to_ndc(pos_pt);
-    out.color = color;
+    out.color = finalize_color(color);
     return out;
 }
 
 @fragment
 fn fs_poly(in: PolyOut) -> @location(0) vec4<f32> {
-    return finalize_color(in.color);
+    return in.color;
 }

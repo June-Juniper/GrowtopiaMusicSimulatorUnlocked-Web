@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{
+    Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
 
-use crate::theme::{hex, instrument_color};
+use crate::theme::{design_tokens, hex, instrument_color, DARK_PALETTE};
 
 /// Canonical 12 pitch-class names (`C`..`B`).
 pub const PITCH_CLASS_NAMES: [&str; 12] = [
@@ -22,6 +24,51 @@ pub const HEATMAP_HEIGHT: f32 = 36.0;
 pub const IMPORT_HEADER_WIDTH: f32 = 92.0;
 /// Default column width in `canvas_heatmap` matching the 14-row sheet preview.
 pub const IMPORT_COL_WIDTH: f32 = 28.0;
+
+const LANE_DISABLED_BG: Color32 = hex("#05070a");
+const LANE_EVEN_BG: Color32 = hex("#0b0f14");
+const LANE_ODD_BG: Color32 = hex("#10161d");
+const LANE_BORDER: Color32 = hex("#16202a");
+const MATRIX_CORNER_BG: Color32 = hex("#1c242c");
+const HEADER_BORDER: Color32 = hex("#2c3a46");
+const INST_HEADER_BG: Color32 = hex("#222830");
+const INST_HEADER_BORDER: Color32 = hex("#343e4a");
+const ROW_HEADER_BG: Color32 = hex("#182028");
+const HEATMAP_GREEN: Color32 = hex("#00cc66");
+const HEATMAP_RED: Color32 = hex("#ff3333");
+
+enum CanvasOverlayStatus<'a> {
+    Loading(&'a str),
+    Error(&'a str),
+    Empty(&'a str),
+}
+
+fn draw_dark_canvas_frame(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, Response, Painter) {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, design_tokens::BG_CANVAS);
+    (rect, response, painter)
+}
+
+fn draw_canvas_status_text(
+    painter: &Painter,
+    rect: Rect,
+    status: CanvasOverlayStatus<'_>,
+    font_size: f32,
+) {
+    let (msg, color) = match status {
+        CanvasOverlayStatus::Loading(m) => (m, DARK_PALETTE.accent_fg),
+        CanvasOverlayStatus::Error(m) => (m, DARK_PALETTE.danger_fg),
+        CanvasOverlayStatus::Empty(m) => (m, design_tokens::TEXT_MUTED),
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        msg,
+        FontId::monospace(font_size),
+        color,
+    );
+}
 
 /// Metadata for a single MIDI track lane in `canvas_mini`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,15 +111,12 @@ pub struct MiniRollResponse {
 /// and the interactive `#00ffff` viewport lens.
 pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse {
     let desired_w = ui.available_width().max(240.0);
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, response, painter) = draw_dark_canvas_frame(
+        ui,
         Vec2::new(desired_w, MINI_ROLL_HEIGHT),
         Sense::click_and_drag(),
     );
-
-    let painter = ui.painter_at(rect);
     let w = rect.width();
-    let bg_canvas = hex("#080b0e");
-    painter.rect_filled(rect, 0.0, bg_canvas);
 
     let num_lanes = data.lanes.len().max(1);
     let inner_top = rect.top() + 4.0;
@@ -80,14 +124,7 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
     let inner_h = inner_bottom - inner_top;
     let lane_h = inner_h / num_lanes as f32;
 
-    let mut trk_to_lane = HashMap::with_capacity(data.lanes.len());
-    let mut inst_to_lane = HashMap::with_capacity(data.lanes.len());
     for (idx, lane) in data.lanes.iter().enumerate() {
-        trk_to_lane.insert(lane.track_idx, idx);
-        inst_to_lane
-            .entry(lane.instrument_key.as_str())
-            .or_insert(idx);
-
         let y0 = inner_top + idx as f32 * lane_h;
         let y1 = (inner_top + (idx + 1) as f32 * lane_h).min(inner_bottom);
         if y1 <= y0 {
@@ -95,65 +132,101 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
         }
         let lane_rect = Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1));
         let bg_lane = if !lane.enabled {
-            hex("#05070a")
+            LANE_DISABLED_BG
         } else if idx % 2 == 0 {
-            hex("#0b0f14")
+            LANE_EVEN_BG
         } else {
-            hex("#10161d")
+            LANE_ODD_BG
         };
         painter.rect_filled(lane_rect, 0.0, bg_lane);
         if lane_h >= 2.5 {
             painter.rect_stroke(
                 lane_rect,
                 0.0,
-                Stroke::new(1.0_f32, hex("#16202a")),
+                Stroke::new(1.0_f32, LANE_BORDER),
                 StrokeKind::Inside,
             );
         }
     }
 
     if data.is_staging && data.notes.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "[ LOADING SONG OVERVIEW... ]",
-            FontId::monospace(10.0),
-            hex("#80b0e0"),
+        draw_canvas_status_text(
+            &painter,
+            rect,
+            CanvasOverlayStatus::Loading("[ LOADING SONG OVERVIEW... ]"),
+            10.0,
         );
         return MiniRollResponse::default();
     }
 
     if let Some(err) = data.staging_error {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            format!("[ PREVIEW ERROR: {err} ]"),
-            FontId::monospace(10.0),
-            hex("#d47070"),
-        );
+        let msg = format!("[ PREVIEW ERROR: {err} ]");
+        draw_canvas_status_text(&painter, rect, CanvasOverlayStatus::Error(&msg), 10.0);
         return MiniRollResponse::default();
     }
 
     if data.notes.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "[ NO ACTIVE NOTES SELECTED ]",
-            FontId::monospace(10.0),
-            hex("#888888"),
+        draw_canvas_status_text(
+            &painter,
+            rect,
+            CanvasOverlayStatus::Empty("[ NO ACTIVE NOTES SELECTED ]"),
+            10.0,
         );
         return MiniRollResponse::default();
     }
 
+    // R6: Replace HashMap lookups with linear scan (+ 1-entry track cache) and bucket/merge
+    // horizontal note spans per (lane_idx, x_bucket) so 50k notes never emit 50k quads/frame.
     let max_tick = data.duration_ticks.max(1) as f32;
     let span_x = (w - 12.0).max(1.0);
+    let raw_cols = (span_x.ceil() as usize).max(1);
+    const MAX_BUCKET_CELLS: usize = 262_144;
+    let bucket_px: usize = ((num_lanes.saturating_mul(raw_cols))
+        .saturating_add(MAX_BUCKET_CELLS - 1)
+        / MAX_BUCKET_CELLS)
+        .max(1);
+    let cols = raw_cols.div_ceil(bucket_px).max(1);
+    let mut grid = vec![Color32::TRANSPARENT; num_lanes * cols];
+
+    let mut last_trk: Option<(usize, usize)> = None;
+    let mut last_inst: Option<(&str, usize)> = None;
+    let inv_max_tick = span_x / max_tick;
+    let inv_bucket = 1.0 / bucket_px as f32;
+
     for note in data.notes {
-        let x = rect.left() + 6.0 + (note.tick as f32 / max_tick) * span_x;
-        let lane_idx = note
-            .source_track_idx
-            .and_then(|t| trk_to_lane.get(&t).copied())
-            .or_else(|| inst_to_lane.get(note.instrument_key.as_str()).copied())
-            .unwrap_or(0);
+        let lane_idx = if let Some(trk) = note.source_track_idx {
+            if let Some((cached_t, cached_l)) = last_trk {
+                if cached_t == trk {
+                    cached_l
+                } else if let Some(idx) = data.lanes.iter().position(|l| l.track_idx == trk) {
+                    last_trk = Some((trk, idx));
+                    idx
+                } else {
+                    resolve_inst_lane(data.lanes, &note.instrument_key, &mut last_inst)
+                }
+            } else if let Some(idx) = data.lanes.iter().position(|l| l.track_idx == trk) {
+                last_trk = Some((trk, idx));
+                idx
+            } else {
+                resolve_inst_lane(data.lanes, &note.instrument_key, &mut last_inst)
+            }
+        } else {
+            resolve_inst_lane(data.lanes, &note.instrument_key, &mut last_inst)
+        };
+
+        if lane_idx >= num_lanes {
+            continue;
+        }
+        let x_bucket = (((note.tick as f32 * inv_max_tick) * inv_bucket).floor() as isize)
+            .clamp(0, cols as isize - 1) as usize;
+        grid[lane_idx * cols + x_bucket] = instrument_color(&note.instrument_key);
+    }
+
+    let base_x = rect.left() + 6.0;
+    let bucket_w = bucket_px as f32;
+    let note_extra_w = 2.0f32.max(bucket_w);
+
+    for lane_idx in 0..num_lanes {
         let ny = inner_top + lane_idx as f32 * lane_h;
         let note_y0 = if lane_h >= 2.5 { ny + 1.0 } else { ny }.min(inner_bottom - 1.0);
         let note_y1 = (if lane_h >= 2.5 {
@@ -163,12 +236,29 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
         })
         .max(note_y0 + 1.0)
         .min(inner_bottom);
-        let col = instrument_color(&note.instrument_key);
-        let note_rect = Rect::from_min_max(
-            Pos2::new(x, note_y0),
-            Pos2::new(x + 2.0, note_y1),
-        );
-        painter.rect_filled(note_rect, 0.0, col);
+
+        let row = &grid[lane_idx * cols..(lane_idx + 1) * cols];
+        let mut x = 0usize;
+        while x < cols {
+            let col = row[x];
+            if col == Color32::TRANSPARENT {
+                x += 1;
+                continue;
+            }
+            let run_start = x;
+            x += 1;
+            while x < cols && row[x] == col {
+                x += 1;
+            }
+            let run_end = x - 1;
+            let x0 = base_x + run_start as f32 * bucket_w;
+            let x1 = (base_x + run_end as f32 * bucket_w + note_extra_w).min(rect.right() - 2.0);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, note_y0), Pos2::new(x1, note_y1)),
+                0.0,
+                col,
+            );
+        }
     }
 
     // Draggable #00ffff viewport lens
@@ -185,8 +275,13 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
         Pos2::new(lens_x0, rect.top() + 2.0),
         Pos2::new(lens_x1, rect.bottom() - 2.0),
     );
-    let cyan = hex("#00ffff");
-    painter.rect_stroke(lens_rect, 0.0, Stroke::new(2.0_f32, cyan), StrokeKind::Inside);
+    let cyan = design_tokens::CRT_CYAN;
+    painter.rect_stroke(
+        lens_rect,
+        0.0,
+        Stroke::new(2.0_f32, cyan),
+        StrokeKind::Inside,
+    );
     painter.rect_filled(
         Rect::from_min_max(
             Pos2::new(lens_x0, rect.top() + 2.0),
@@ -220,6 +315,29 @@ pub fn show_mini_roll(ui: &mut Ui, data: &MiniRollData<'_>) -> MiniRollResponse 
         }
     }
     out
+}
+
+#[inline]
+fn resolve_inst_lane<'a>(
+    lanes: &'a [MiniRollLane],
+    instrument_key: &str,
+    last_inst: &mut Option<(&'a str, usize)>,
+) -> usize {
+    if let Some((cached_k, cached_l)) = *last_inst {
+        if cached_k == instrument_key {
+            return cached_l;
+        }
+    }
+    if let Some((idx, lane)) = lanes
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.instrument_key == instrument_key)
+    {
+        *last_inst = Some((lane.instrument_key.as_str(), idx));
+        idx
+    } else {
+        0
+    }
 }
 
 /// Data snapshot for [`show_pitch_matrix`].
@@ -257,23 +375,48 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
     let col_w = ((min_w - header_w) / insts.len().max(1) as f32).max(65.0);
     let w = (header_w + insts.len().max(1) as f32 * col_w).max(min_w);
     let h = avail.y.max(160.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let painter = ui.painter_at(rect);
-
-    painter.rect_filled(rect, 0.0, hex("#080b0e"));
+    let (rect, response, painter) = draw_dark_canvas_frame(ui, Vec2::new(w, h), Sense::click());
 
     let row_h = ((h - 24.0) / 12.0).max(11.0);
 
+    // Pre-index counts by `(col_idx, pitch_class)` using a stack array for <= 16 instruments
+    // to avoid per-frame heap allocation inside the 12xN loop.
+    let mut stack_counts = [[0u32; 12]; 16];
+    let mut heap_counts: Vec<[u32; 12]> = Vec::new();
+    let counts_grid: &mut [[u32; 12]] = if insts.len() <= stack_counts.len() {
+        &mut stack_counts[..insts.len()]
+    } else {
+        heap_counts.resize(insts.len(), [0u32; 12]);
+        &mut heap_counts
+    };
+    for ((p_idx, inst_key), &cnt) in data.pitch_counts {
+        if (*p_idx as usize) < 12 {
+            for (i_idx, inst) in insts.iter().enumerate() {
+                if inst == inst_key {
+                    counts_grid[i_idx][*p_idx as usize] = cnt;
+                }
+            }
+        }
+    }
+
     // Top-left header
-    let tl_rect = Rect::from_min_max(rect.min, Pos2::new(rect.left() + header_w, rect.top() + header_h));
-    painter.rect_filled(tl_rect, 0.0, hex("#1c242c"));
-    painter.rect_stroke(tl_rect, 0.0, Stroke::new(1.0_f32, hex("#2c3a46")), StrokeKind::Inside);
+    let tl_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.left() + header_w, rect.top() + header_h),
+    );
+    painter.rect_filled(tl_rect, 0.0, MATRIX_CORNER_BG);
+    painter.rect_stroke(
+        tl_rect,
+        0.0,
+        Stroke::new(1.0_f32, HEADER_BORDER),
+        StrokeKind::Inside,
+    );
     painter.text(
         tl_rect.center(),
         Align2::CENTER_CENTER,
         "NOTE",
         FontId::monospace(9.5),
-        hex("#80b0e0"),
+        DARK_PALETTE.accent_fg,
     );
 
     // Instrument column headers
@@ -283,11 +426,11 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
             Pos2::new(x0, rect.top()),
             Pos2::new(x0 + col_w, rect.top() + header_h),
         );
-        painter.rect_filled(hdr_rect, 0.0, hex("#222830"));
+        painter.rect_filled(hdr_rect, 0.0, INST_HEADER_BG);
         painter.rect_stroke(
             hdr_rect,
             0.0,
-            Stroke::new(1.0_f32, hex("#343e4a")),
+            Stroke::new(1.0_f32, INST_HEADER_BORDER),
             StrokeKind::Inside,
         );
         let disp = format_instrument_header(inst, col_w);
@@ -308,11 +451,11 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
             Pos2::new(rect.left(), y0),
             Pos2::new(rect.left() + header_w - 2.0, y1),
         );
-        painter.rect_filled(lbl_rect, 0.0, hex("#182028"));
+        painter.rect_filled(lbl_rect, 0.0, ROW_HEADER_BG);
         painter.rect_stroke(
             lbl_rect,
             0.0,
-            Stroke::new(1.0_f32, hex("#2c3a46")),
+            Stroke::new(1.0_f32, HEADER_BORDER),
             StrokeKind::Inside,
         );
         painter.text(
@@ -321,30 +464,26 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
             *p_name,
             FontId::monospace(10.0),
             if p_name.contains('#') {
-                hex("#a6caf0")
+                DARK_PALETTE.sidebar_hover_text
             } else {
                 Color32::WHITE
             },
         );
 
-        for (i_idx, inst) in insts.iter().enumerate() {
+        for (i_idx, col_counts) in counts_grid.iter().enumerate() {
             let x0 = rect.left() + header_w + i_idx as f32 * col_w;
             let cell_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + col_w, y1));
-            let cnt = data
-                .pitch_counts
-                .get(&(p_idx as u8, inst.clone()))
-                .copied()
-                .unwrap_or(0);
+            let cnt = col_counts[p_idx];
             let bg = if cnt == 0 {
-                hex("#080b0e")
+                design_tokens::BG_CANVAS
             } else {
-                hex("#003366")
+                design_tokens::WIN_NAVY
             };
             painter.rect_filled(cell_rect, 0.0, bg);
             painter.rect_stroke(
                 cell_rect,
                 0.0,
-                Stroke::new(1.0_f32, hex("#1a242d")),
+                Stroke::new(1.0_f32, DARK_PALETTE.grid_cell),
                 StrokeKind::Inside,
             );
             if cnt > 0 {
@@ -353,19 +492,18 @@ pub fn show_pitch_matrix(ui: &mut Ui, data: &PitchMatrixData<'_>) -> Option<Pitc
                     Align2::CENTER_CENTER,
                     cnt.to_string(),
                     FontId::monospace(9.5),
-                    hex("#a6caf0"),
+                    DARK_PALETTE.sidebar_hover_text,
                 );
             }
         }
     }
 
     if data.is_staging && !data.has_project {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "[ BUILDING NOTE & INSTRUMENT MAP... ]",
-            FontId::monospace(11.0),
-            hex("#80b0e0"),
+        draw_canvas_status_text(
+            &painter,
+            rect,
+            CanvasOverlayStatus::Loading("[ BUILDING NOTE & INSTRUMENT MAP... ]"),
+            11.0,
         );
     }
 
@@ -425,35 +563,32 @@ pub struct HeatmapResponse {
 #[inline]
 pub fn heatmap_density_color(density: u32) -> Color32 {
     if density <= 14 {
-        hex("#00cc66")
+        HEATMAP_GREEN
     } else if density <= 30 {
-        hex("#ffcc00")
+        design_tokens::CRT_AMBER
     } else {
-        hex("#ff3333")
+        HEATMAP_RED
     }
 }
 
 /// Renders the 36px Crowded Notes Map (`canvas_heatmap`) green/yellow/red collision strip.
 pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapResponse {
     let desired_w = ui.available_width().max(240.0);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(desired_w, HEATMAP_HEIGHT), Sense::click());
-    let painter = ui.painter_at(rect);
+    let (rect, response, painter) =
+        draw_dark_canvas_frame(ui, Vec2::new(desired_w, HEATMAP_HEIGHT), Sense::click());
 
     let w = rect.width();
     let h = rect.height();
     let header_w = IMPORT_HEADER_WIDTH;
     let col_w = IMPORT_COL_WIDTH;
 
-    painter.rect_filled(rect, 0.0, hex("#080b0e"));
-
     // Left header box
     let hdr_rect = Rect::from_min_max(rect.min, Pos2::new(rect.left() + header_w, rect.bottom()));
-    painter.rect_filled(hdr_rect, 0.0, hex("#182028"));
+    painter.rect_filled(hdr_rect, 0.0, ROW_HEADER_BG);
     painter.rect_stroke(
         hdr_rect,
         0.0,
-        Stroke::new(1.0_f32, hex("#2c3a46")),
+        Stroke::new(1.0_f32, HEADER_BORDER),
         StrokeKind::Inside,
     );
     painter.text(
@@ -461,36 +596,33 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
         Align2::CENTER_CENTER,
         "NOTES / COL",
         FontId::monospace(9.5),
-        hex("#80b0e0"),
+        DARK_PALETTE.accent_fg,
     );
 
     if data.is_staging && data.collision_heatmap.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "[ BUILDING CROWDED NOTES MAP... ]",
-            FontId::monospace(10.0),
-            hex("#80b0e0"),
+        draw_canvas_status_text(
+            &painter,
+            rect,
+            CanvasOverlayStatus::Loading("[ BUILDING CROWDED NOTES MAP... ]"),
+            10.0,
         );
         return HeatmapResponse::default();
     }
     if data.staging_error.is_some() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "[ CROWDED NOTES MAP UNAVAILABLE ]",
-            FontId::monospace(10.0),
-            hex("#d47070"),
+        draw_canvas_status_text(
+            &painter,
+            rect,
+            CanvasOverlayStatus::Error("[ CROWDED NOTES MAP UNAVAILABLE ]"),
+            10.0,
         );
         return HeatmapResponse::default();
     }
     if data.collision_heatmap.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "[ NO NOTE DENSITY DATA ]",
-            FontId::monospace(10.0),
-            hex("#888888"),
+        draw_canvas_status_text(
+            &painter,
+            rect,
+            CanvasOverlayStatus::Empty("[ NO NOTE DENSITY DATA ]"),
+            10.0,
         );
         return HeatmapResponse::default();
     }
@@ -504,11 +636,11 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
         let x0 = rect.left() + header_w + (col_idx - col_start) as f32 * col_w;
         let x1 = x0 + col_w;
         let cell_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
-        painter.rect_filled(cell_rect, 0.0, hex("#080b0e"));
+        painter.rect_filled(cell_rect, 0.0, design_tokens::BG_CANVAS);
         painter.rect_stroke(
             cell_rect,
             0.0,
-            Stroke::new(1.0_f32, hex("#1a242d")),
+            Stroke::new(1.0_f32, DARK_PALETTE.grid_cell),
             StrokeKind::Inside,
         );
 

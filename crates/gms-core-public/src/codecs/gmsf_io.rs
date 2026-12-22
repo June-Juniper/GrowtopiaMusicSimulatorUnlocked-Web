@@ -8,7 +8,7 @@ use crate::codecs::unroll::{resolve_project_step_ticks, unroll_gmsu_events};
 use crate::error::CodecError;
 use crate::models::cells::{AudioGearCell, Cell};
 use crate::registry::{ID_AUDIO_GEAR, STAFF_ROWS};
-use crate::truncate_utf8_bytes;
+use crate::{decode_utf8_ignore, truncate_utf8_bytes};
 
 #[derive(Deserialize)]
 struct GMSFProjectRaw {
@@ -71,7 +71,8 @@ impl GMSFProject {
                 .clamp(1, 65_535);
         }
         if self.grid.len() < self.rows {
-            self.grid.resize(self.rows, vec![Cell::Note(0); self.columns]);
+            self.grid
+                .resize(self.rows, vec![Cell::Note(0); self.columns]);
         } else if self.grid.len() > STAFF_ROWS {
             self.grid.truncate(STAFF_ROWS);
         }
@@ -104,33 +105,6 @@ pub struct ProbeInfo {
     pub racks_count: usize,
     pub has_racks: bool,
     pub metadata: String,
-}
-
-fn decode_utf8_ignore(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match std::str::from_utf8(&bytes[i..]) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if valid_up_to > 0 {
-                    if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to]) {
-                        out.push_str(valid);
-                    }
-                }
-                let step = err.error_len().unwrap_or(1);
-                i += valid_up_to + step;
-            }
-        }
-    }
-    out
 }
 
 /// Parses binary `.GMSF` v1 bytes into a `GMSFProject`.
@@ -201,11 +175,7 @@ pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
                 let volume = data[offset];
                 offset += 1;
                 if let Some(row) = grid.get_mut(r) {
-                    row[c] = Cell::AudioGear(AudioGearCell::new(
-                        cell_id,
-                        gear_data,
-                        volume as i32,
-                    ));
+                    row[c] = Cell::AudioGear(AudioGearCell::new(cell_id, gear_data, volume as i32));
                 }
             } else if let Some(row) = grid.get_mut(r) {
                 row[c] = Cell::Note(cell_id);

@@ -54,3 +54,56 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &[u8] {
     }
     &bytes[..end]
 }
+
+/// Decodes UTF-8 bytes lossily by dropping invalid byte sequences (matching Python `errors="ignore"`).
+pub fn decode_utf8_ignore(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                let step = err.error_len().unwrap_or(1);
+                i += valid_up_to + step;
+            }
+        }
+    }
+    out
+}
+
+/// Converts Growtopia volume percentage (`1..=100`) to MIDI velocity (`1..=127`)
+/// using banker's rounding (`round_ties_even`).
+#[inline]
+pub fn vol_pct_to_midi_vel(vol_pct: u8) -> u8 {
+    ((vol_pct as f64 * 127.0) / 100.0)
+        .round_ties_even()
+        .clamp(1.0, 127.0) as u8
+}
+
+/// Converts MIDI velocity (`0..=127`) to Growtopia volume percentage (`1..=100`)
+/// using banker's rounding (`round_ties_even`).
+#[inline]
+pub fn midi_vel_to_vol_pct(vel: u8) -> u8 {
+    ((vel as f64 * 100.0) / 127.0)
+        .round_ties_even()
+        .clamp(1.0, 100.0) as u8
+}
+
+/// Converts BPM to MIDI microseconds per quarter note (`us_per_qn`), clamped to `>= 1`,
+/// using banker's rounding (`round_ties_even`).
+#[inline]
+pub fn bpm_to_us_per_qn(bpm: f64) -> u32 {
+    (60_000_000.0 / bpm.max(1.0)).round_ties_even().max(1.0) as u32
+}

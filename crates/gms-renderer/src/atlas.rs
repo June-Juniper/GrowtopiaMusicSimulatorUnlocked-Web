@@ -112,9 +112,16 @@ pub struct GlyphAtlas {
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
+    /// Flat printable-ASCII (`0x20..=0x7F`) fast-path lookup tables keyed by `TextStyle`.
+    ascii_glyphs: Vec<(TextStyle, Box<[Option<CachedGlyph>; 96]>)>,
     glyphs: HashMap<GlyphKey, CachedGlyph>,
     line_metrics: HashMap<(AtlasFontFamily, u8), LineMetricsPt>,
+    coverage_lut_normal: [u8; 256],
+    coverage_lut_bold: [u8; 256],
     dirty: bool,
+    dirty_y_min: u32,
+    dirty_y_max: u32,
+    generation: u64,
     needs_reset: bool,
     gpu: Option<GpuAtlasResources>,
 }
@@ -194,11 +201,58 @@ impl GlyphAtlas {
             cursor_x: 1,
             cursor_y: 1,
             row_height: 0,
+            ascii_glyphs: Vec::new(),
             glyphs: HashMap::new(),
             line_metrics: HashMap::new(),
+            coverage_lut_normal: Self::build_coverage_lut(false),
+            coverage_lut_bold: Self::build_coverage_lut(true),
             dirty: true,
+            dirty_y_min: 0,
+            dirty_y_max: sz,
+            generation: 0,
             needs_reset: false,
             gpu: None,
+        }
+    }
+
+    fn build_coverage_lut(bold: bool) -> [u8; 256] {
+        let mut lut = [0u8; 256];
+        let (gamma, gain) = if bold { (0.76, 1.14) } else { (0.84, 1.06) };
+        let mut i = 1usize;
+        while i < 256 {
+            let norm = i as f32 / 255.0;
+            lut[i] = ((norm.powf(gamma) * gain * 255.0).round()).clamp(0.0, 255.0) as u8;
+            i += 1;
+        }
+        lut
+    }
+
+    #[inline]
+    fn mark_dirty_rows(&mut self, y_min: u32, y_max: u32) {
+        if y_max > y_min {
+            self.dirty = true;
+            self.dirty_y_min = self.dirty_y_min.min(y_min);
+            self.dirty_y_max = self.dirty_y_max.max(y_max);
+        }
+    }
+
+    /// Monotonic generation counter incremented whenever cached glyph UVs are invalidated
+    /// (atlas reset or texture growth).
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the pending dirty row band `[y_min, y_max)` if the atlas has un-uploaded rows.
+    #[inline]
+    pub fn dirty_row_band(&self) -> Option<(u32, u32)> {
+        if self.dirty && self.dirty_y_max > self.dirty_y_min {
+            Some((
+                self.dirty_y_min.min(self.atlas_size),
+                self.dirty_y_max.min(self.atlas_size),
+            ))
+        } else {
+            None
         }
     }
 
@@ -211,7 +265,12 @@ impl GlyphAtlas {
     /// Number of glyphs currently cached in the atlas.
     #[inline]
     pub fn cached_glyph_count(&self) -> usize {
-        self.glyphs.len()
+        let ascii_count: usize = self
+            .ascii_glyphs
+            .iter()
+            .map(|(_, table)| table.iter().filter(|g| g.is_some()).count())
+            .sum();
+        self.glyphs.len() + ascii_count
     }
 
     /// Returns `true` if the CPU pixel buffer has un-uploaded changes.
@@ -254,9 +313,13 @@ impl GlyphAtlas {
         self.cursor_x = 1;
         self.cursor_y = 1;
         self.row_height = 0;
+        self.ascii_glyphs.clear();
         self.glyphs.clear();
         self.line_metrics.clear();
         self.dirty = true;
+        self.dirty_y_min = 0;
+        self.dirty_y_max = self.atlas_size;
+        self.generation = self.generation.wrapping_add(1);
         self.needs_reset = false;
     }
 
@@ -302,6 +365,25 @@ impl GlyphAtlas {
     }
 
     fn get_or_rasterize(&mut self, ch: char, style: TextStyle) -> CachedGlyph {
+        let code = ch as u32;
+        if (32..128).contains(&code) {
+            let idx = (code - 32) as usize;
+            if let Some((_, table)) = self.ascii_glyphs.iter().find(|(s, _)| *s == style) {
+                if let Some(g) = table[idx] {
+                    return g;
+                }
+            }
+            let cached = self.rasterize_and_pack(ch, style);
+            if let Some((_, table)) = self.ascii_glyphs.iter_mut().find(|(s, _)| *s == style) {
+                table[idx] = Some(cached);
+            } else {
+                let mut table = Box::new([None; 96]);
+                table[idx] = Some(cached);
+                self.ascii_glyphs.push((style, table));
+            }
+            return cached;
+        }
+
         let key = GlyphKey {
             ch,
             family: style.family,
@@ -312,6 +394,12 @@ impl GlyphAtlas {
             return g;
         }
 
+        let cached = self.rasterize_and_pack(ch, style);
+        self.glyphs.insert(key, cached);
+        cached
+    }
+
+    fn rasterize_and_pack(&mut self, ch: char, style: TextStyle) -> CachedGlyph {
         let px = self.px_size(style.size_pt);
         let lm = self.line_metrics_pt(style.family, style.size_pt);
         let (metrics, bitmap) = self.font_for(style.family).rasterize(ch, px);
@@ -319,16 +407,17 @@ impl GlyphAtlas {
         let raw_w = metrics.width as u32;
         let raw_h = metrics.height as u32;
 
-        // Apply bold horizontal dilation (+1px) and CRT gamma contrast transfer curve
+        // Apply bold horizontal dilation (+1px) and CRT gamma contrast transfer curve via LUT
         let (gw, gh, processed): (u32, u32, Vec<u8>) = if raw_w == 0 || raw_h == 0 {
             (0, 0, Vec::new())
         } else if style.bold {
+            let lut = &self.coverage_lut_bold;
             let bw = raw_w + 1;
             let mut buf = vec![0u8; (bw * raw_h) as usize];
             for y in 0..raw_h {
                 for x in 0..raw_w {
                     let v = bitmap[(y * raw_w + x) as usize];
-                    let boosted = Self::boost_coverage(v, true);
+                    let boosted = lut[v as usize];
                     let i0 = (y * bw + x) as usize;
                     let i1 = (y * bw + x + 1) as usize;
                     if boosted > buf[i0] {
@@ -343,10 +432,8 @@ impl GlyphAtlas {
             }
             (bw, raw_h, buf)
         } else {
-            let buf = bitmap
-                .iter()
-                .map(|&v| Self::boost_coverage(v, false))
-                .collect();
+            let lut = &self.coverage_lut_normal;
+            let buf = bitmap.iter().map(|&v| lut[v as usize]).collect();
             (raw_w, raw_h, buf)
         };
 
@@ -363,12 +450,10 @@ impl GlyphAtlas {
         };
 
         if gw == 0 || gh == 0 {
-            self.glyphs.insert(key, empty_glyph);
             empty_glyph
         } else if let Some(cached) =
             self.pack_glyph_bitmap(gw, gh, &processed, &metrics, lm, style.bold)
         {
-            self.glyphs.insert(key, cached);
             cached
         } else {
             empty_glyph
@@ -376,13 +461,13 @@ impl GlyphAtlas {
     }
 
     #[inline]
-    fn boost_coverage(v: u8, bold: bool) -> u8 {
-        if v == 0 {
-            return 0;
+    #[cfg(test)]
+    fn boost_coverage(&self, v: u8, bold: bool) -> u8 {
+        if bold {
+            self.coverage_lut_bold[v as usize]
+        } else {
+            self.coverage_lut_normal[v as usize]
         }
-        let norm = v as f32 / 255.0;
-        let (gamma, gain) = if bold { (0.76, 1.14) } else { (0.84, 1.06) };
-        ((norm.powf(gamma) * gain * 255.0).round()).clamp(0.0, 255.0) as u8
     }
 
     fn pack_glyph_bitmap(
@@ -451,7 +536,7 @@ impl GlyphAtlas {
         if need_h > self.row_height {
             self.row_height = need_h;
         }
-        self.dirty = true;
+        self.mark_dirty_rows(gy, gy + gh);
 
         let inv = 1.0 / atlas_w as f32;
         let u0 = gx as f32 * inv;
@@ -498,9 +583,20 @@ impl GlyphAtlas {
             g.u1 *= scale;
             g.v1 *= scale;
         }
+        for (_, table) in &mut self.ascii_glyphs {
+            for slot in table.iter_mut().flatten() {
+                slot.u0 *= scale;
+                slot.v0 *= scale;
+                slot.u1 *= scale;
+                slot.v1 *= scale;
+            }
+        }
         self.pixels = new_pixels;
         self.atlas_size = new_size;
         self.dirty = true;
+        self.dirty_y_min = 0;
+        self.dirty_y_max = new_size;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Measures `(width_pt, line_height_pt)` of a single-line string in logical points.
@@ -527,16 +623,56 @@ impl GlyphAtlas {
         color: [f32; 4],
         out: &mut Vec<TextInstance>,
     ) {
+        self.layout_text_with_width(x, y, text, style, anchor, color, None, out);
+    }
+
+    /// Lays out a string at `(x, y)` using an optional premeasured `width_pt` (skipping the
+    /// measurement pass for left-aligned anchors `W`/`NW`/`SW` or when `premeasured_width` is `Some`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_text_with_width(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        style: TextStyle,
+        anchor: TextAnchor,
+        color: [f32; 4],
+        premeasured_width: Option<f32>,
+        out: &mut Vec<TextInstance>,
+    ) {
         if text.is_empty() {
             return;
         }
-        let (tot_w, line_h) = self.measure_text(text, style);
 
-        let raw_x = match anchor {
-            TextAnchor::W | TextAnchor::NW | TextAnchor::SW => x,
-            TextAnchor::E | TextAnchor::NE | TextAnchor::SE => x - tot_w,
-            TextAnchor::Center | TextAnchor::N | TextAnchor::S => x - tot_w * 0.5,
+        let (raw_x, line_h) = match anchor {
+            TextAnchor::W | TextAnchor::NW | TextAnchor::SW => {
+                let lm = self.line_metrics_pt(style.family, style.size_pt);
+                (x, lm.line_height_pt)
+            }
+            TextAnchor::E | TextAnchor::NE | TextAnchor::SE => {
+                let (tot_w, line_h) = match premeasured_width {
+                    Some(w) => (
+                        w,
+                        self.line_metrics_pt(style.family, style.size_pt)
+                            .line_height_pt,
+                    ),
+                    None => self.measure_text(text, style),
+                };
+                (x - tot_w, line_h)
+            }
+            TextAnchor::Center | TextAnchor::N | TextAnchor::S => {
+                let (tot_w, line_h) = match premeasured_width {
+                    Some(w) => (
+                        w,
+                        self.line_metrics_pt(style.family, style.size_pt)
+                            .line_height_pt,
+                    ),
+                    None => self.measure_text(text, style),
+                };
+                (x - tot_w * 0.5, line_h)
+            }
         };
+
         let raw_y = match anchor {
             TextAnchor::N | TextAnchor::NW | TextAnchor::NE => y,
             TextAnchor::S | TextAnchor::SW | TextAnchor::SE => y - line_h,
@@ -628,31 +764,43 @@ impl GlyphAtlas {
                 bind_group,
             });
             self.dirty = true;
+            self.dirty_y_min = 0;
+            self.dirty_y_max = size;
         }
 
         if self.dirty {
             if let Some(gpu) = &self.gpu {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &gpu._texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &self.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(self.atlas_size),
-                        rows_per_image: Some(self.atlas_size),
-                    },
-                    wgpu::Extent3d {
-                        width: self.atlas_size,
-                        height: self.atlas_size,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                let y0 = self.dirty_y_min.min(self.atlas_size);
+                let y1 = self.dirty_y_max.min(self.atlas_size);
+                if y1 > y0 {
+                    let row_bytes = self.atlas_size as usize;
+                    let byte_start = y0 as usize * row_bytes;
+                    let byte_end = y1 as usize * row_bytes;
+                    let band_h = y1 - y0;
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &gpu._texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &self.pixels[byte_start..byte_end],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(self.atlas_size),
+                            rows_per_image: Some(band_h),
+                        },
+                        wgpu::Extent3d {
+                            width: self.atlas_size,
+                            height: band_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
             }
             self.dirty = false;
+            self.dirty_y_min = u32::MAX;
+            self.dirty_y_max = 0;
         }
 
         &self.gpu.as_ref().expect("gpu atlas initialized").bind_group
@@ -770,5 +918,97 @@ mod tests {
         atlas.begin_frame();
         assert!(!atlas.needs_reset);
         assert_eq!(atlas.cached_glyph_count(), 0);
+    }
+
+    #[test]
+    fn dirty_band_tracks_incremental_rows_and_resets_on_grow() {
+        let mut atlas = GlyphAtlas::new();
+        // Fresh atlas starts with full band dirty [0, 512)
+        assert_eq!(atlas.dirty_row_band(), Some((0, 512)));
+        let gen0 = atlas.generation();
+
+        // Simulate a completed upload clearing the dirty band
+        atlas.dirty = false;
+        atlas.dirty_y_min = u32::MAX;
+        atlas.dirty_y_max = 0;
+        assert_eq!(atlas.dirty_row_band(), None);
+
+        // Rasterizing a small ASCII string should only dirty the top band (well below 512)
+        let mut insts = Vec::new();
+        atlas.layout_text(
+            0.0,
+            0.0,
+            "C1#",
+            TextStyle::mono_bold(8),
+            TextAnchor::W,
+            [1.0; 4],
+            &mut insts,
+        );
+        let (y0, y1) = atlas.dirty_row_band().expect("dirty band must be set");
+        assert!(
+            y0 >= 1 && y1 > y0 && y1 < 64,
+            "unexpected band ({y0}, {y1})"
+        );
+        assert_eq!(atlas.generation(), gen0);
+
+        // Growing the atlas must bump generation and mark the entire new atlas dirty
+        atlas.grow_atlas();
+        assert_eq!(atlas.atlas_size(), 1024);
+        assert_eq!(atlas.generation(), gen0 + 1);
+        assert_eq!(atlas.dirty_row_band(), Some((0, 1024)));
+    }
+
+    #[test]
+    fn ascii_fast_path_lut_and_premeasured_width_match_reference() {
+        let mut atlas = GlyphAtlas::new();
+
+        // Verify precomputed coverage LUTs match the exact powf formula for all 256 values
+        for v in 0u8..=255 {
+            for bold in [false, true] {
+                let expected = if v == 0 {
+                    0
+                } else {
+                    let norm = v as f32 / 255.0;
+                    let (gamma, gain) = if bold { (0.76, 1.14) } else { (0.84, 1.06) };
+                    ((norm.powf(gamma) * gain * 255.0).round()).clamp(0.0, 255.0) as u8
+                };
+                assert_eq!(atlas.boost_coverage(v, bold), expected);
+            }
+        }
+
+        // Verify ASCII fast-path caches into ascii_glyphs (not HashMap) while non-ASCII uses HashMap
+        let style = TextStyle::mono_bold(8);
+        let (w_ascii, _) = atlas.measure_text("A#123", style);
+        assert!(w_ascii > 0.0);
+        assert_eq!(atlas.glyphs.len(), 0);
+        assert_eq!(atlas.cached_glyph_count(), 5);
+
+        // Non-ASCII character goes to HashMap fallback
+        let _ = atlas.measure_text("—", style);
+        assert_eq!(atlas.glyphs.len(), 1);
+        assert_eq!(atlas.cached_glyph_count(), 6);
+
+        // Verify layout_text_with_width produces identical TextInstances to layout_text
+        for anchor in [TextAnchor::W, TextAnchor::Center, TextAnchor::E] {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            atlas.layout_text(50.0, 20.0, "A#123", style, anchor, [1.0; 4], &mut a);
+            atlas.layout_text_with_width(
+                50.0,
+                20.0,
+                "A#123",
+                style,
+                anchor,
+                [1.0; 4],
+                Some(w_ascii),
+                &mut b,
+            );
+            assert_eq!(a.len(), b.len());
+            for (ga, gb) in a.iter().zip(b.iter()) {
+                assert_eq!(ga.rect, gb.rect);
+                assert_eq!(ga.uv_rect, gb.uv_rect);
+                assert_eq!(ga.color, gb.color);
+            }
+        }
     }
 }
