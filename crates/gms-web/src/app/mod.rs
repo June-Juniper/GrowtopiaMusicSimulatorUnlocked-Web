@@ -603,7 +603,7 @@ impl GmsWebStudioApp {
                 transpose_key: "ALL".to_string(),
                 transpose_in_range: false,
                 manual_base_midi: 50,
-                swap_inst_mode: SwapInstrumentMode::ByNoteId,
+                swap_inst_mode: SwapInstrumentMode::ByInstrument,
                 rep_from_id: 1,
                 rep_to_id: 20,
                 rep_from_key: "piano".to_string(),

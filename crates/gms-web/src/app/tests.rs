@@ -1378,3 +1378,48 @@ fn viewport_hit_test_and_marquee_survive_extreme_scroll_without_panic() {
     app.handle_primary_drag(m1, m1, 600.0, 2.0);
     assert!(app.sel.multi_indices.is_empty());
 }
+
+#[test]
+fn toggle_view_mode_persists_default_view_mode_and_initial_state_respects_setting() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    assert_eq!(app.settings.ui.default_view_mode, "gmsu");
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsu);
+
+    app.toggle_view_mode();
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsf);
+    assert_eq!(app.settings.ui.default_view_mode, "gmsf");
+    assert_eq!(
+        app.ui.status_text,
+        "Switched to 14-Row Quantized Sheet (.GMSF)"
+    );
+
+    app.toggle_view_mode();
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsu);
+    assert_eq!(app.settings.ui.default_view_mode, "gmsu");
+    assert_eq!(
+        app.ui.status_text,
+        "Switched to Unquantized Piano Roll (.GMSU)"
+    );
+
+    let mut gmsf_settings = gms_core_public::settings::AppSettings::default();
+    gmsf_settings.ui.default_view_mode = "gmsf".to_string();
+    gmsf_settings.validate();
+    let app_gmsf = GmsWebStudioApp::build_initial_state(
+        gmsf_settings.clone(),
+        crate::api::ApiClient::default(),
+        crate::web_audio::WebAudioEngine::new(gmsf_settings.audio.sample_rate),
+        std::sync::Arc::from("Test"),
+        egui::Context::default(),
+    );
+    assert_eq!(app_gmsf.tools.vp.view_mode, SequencerViewMode::Gmsf);
+    assert_eq!(app_gmsf.settings.ui.default_view_mode, "gmsf");
+}
+
+#[test]
+fn swap_instrument_mode_defaults_to_by_instrument() {
+    let app = GmsWebStudioApp::new_for_test();
+    assert_eq!(
+        app.transpose_panel.swap_inst_mode,
+        super::SwapInstrumentMode::ByInstrument
+    );
+}

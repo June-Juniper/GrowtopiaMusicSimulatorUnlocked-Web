@@ -29,9 +29,17 @@ impl GmsWebStudioApp {
             }
         };
         self.tools.render_cache = None;
+        self.settings.ui.default_view_mode = match self.tools.vp.view_mode {
+            SequencerViewMode::Gmsu => "gmsu",
+            SequencerViewMode::Gmsf => "gmsf",
+        }
+        .to_string();
         self.ui.status_text = match self.tools.vp.view_mode {
             SequencerViewMode::Gmsu => "Switched to Unquantized Piano Roll (.GMSU)".to_string(),
             SequencerViewMode::Gmsf => "Switched to 14-Row Quantized Sheet (.GMSF)".to_string(),
         };
+        if let Err(e) = crate::storage::save_settings(&self.settings) {
+            self.ui.status_text = e;
+        }
     }
 }

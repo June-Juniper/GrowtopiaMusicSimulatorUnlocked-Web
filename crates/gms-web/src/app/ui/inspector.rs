@@ -412,13 +412,13 @@ impl GmsWebStudioApp {
                 ui.label(RichText::new("Swap Instrument").strong());
                 ui.selectable_value(
                     &mut self.transpose_panel.swap_inst_mode,
-                    SwapInstrumentMode::ByNoteId,
-                    "By Note ID",
+                    SwapInstrumentMode::ByInstrument,
+                    "By Instrument",
                 );
                 ui.selectable_value(
                     &mut self.transpose_panel.swap_inst_mode,
-                    SwapInstrumentMode::ByInstrument,
-                    "By Instrument",
+                    SwapInstrumentMode::ByNoteId,
+                    "By Note ID",
                 );
             });
             match self.transpose_panel.swap_inst_mode {
