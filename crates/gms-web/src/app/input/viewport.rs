@@ -5,10 +5,13 @@ use gms_core_public::models::gmsu::GMSUEvent;
 use gms_core_public::registry::{
     note_id_to_instrument_key, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS,
 };
+use gms_core_public::round_half_up_clamped;
 use gms_renderer::sequencer::{SequencerViewMode, SequencerViewportState};
 
+use super::super::projection::GmsfColumnMap;
 use super::super::state::{
-    ensure_spatial_index_for, mark_project_mutated_fields, SPATIAL_INDEX_THRESHOLD,
+    ensure_gmsf_cache_for, ensure_spatial_index_for, mark_project_mutated_fields,
+    SPATIAL_INDEX_THRESHOLD,
 };
 use super::super::transforms::{compute_gear_raw_midi, shift_gear_data_rows};
 use super::super::{
@@ -17,14 +20,49 @@ use super::super::{
 };
 
 #[inline]
-fn eval_event_hit(
-    ev: &GMSUEvent,
-    vp: &SequencerViewportState,
+fn event_gmsf_source_col(tick: u32, st: u32, use_floor: bool) -> usize {
+    let st = st.max(1);
+    if use_floor {
+        tick as usize / st as usize
+    } else {
+        round_half_up_clamped(tick as f64 / st as f64).max(0) as usize
+    }
+}
+
+#[inline]
+fn event_gmsf_rendered_col(
+    tick: u32,
+    st: u32,
+    use_floor: bool,
+    col_map: Option<&GmsfColumnMap>,
+) -> usize {
+    let src_col = event_gmsf_source_col(tick, st, use_floor);
+    match col_map {
+        Some(map) => {
+            let clamped = if map.source_to_compressed_col.is_empty() {
+                src_col
+            } else {
+                src_col.min(map.source_to_compressed_col.len() - 1)
+            };
+            map.source_to_compressed(clamped)
+        }
+        None => src_col,
+    }
+}
+
+struct HitTestCtx<'a> {
+    vp: &'a SequencerViewportState,
     local_pos: Pos2,
     x_pad: f32,
     touch_slop: f32,
     st: u32,
-) -> Option<bool> {
+    use_floor: bool,
+    col_map: Option<&'a GmsfColumnMap>,
+}
+
+#[inline]
+fn eval_event_hit(ev: &GMSUEvent, ctx: &HitTestCtx<'_>) -> Option<bool> {
+    let vp = ctx.vp;
     let (x0, x1) = match vp.view_mode {
         SequencerViewMode::Gmsu => {
             let x0 = vp.tick_to_x(ev.tick as f32);
@@ -34,19 +72,19 @@ fn eval_event_hit(
             (x0, x1)
         }
         SequencerViewMode::Gmsf => {
-            let c = (ev.tick as f64 / st as f64).round() as f32;
+            let c = event_gmsf_rendered_col(ev.tick, ctx.st, ctx.use_floor, ctx.col_map) as f32;
             let x0 = vp.col_to_x(c);
             (x0, x0 + vp.pixels_per_col)
         }
     };
-    if local_pos.x >= x0 - x_pad && local_pos.x <= x1 + x_pad + 2.0 {
+    if ctx.local_pos.x >= x0 - ctx.x_pad && ctx.local_pos.x <= x1 + ctx.x_pad + 2.0 {
         let is_plain_note = ev.cell_type == 0
             && ev.note_id != ID_REPEAT_START
             && ev.note_id != ID_REPEAT_END
             && ev.note_id != ID_AUDIO_GEAR;
-        let resize_zone = 6.0 + touch_slop * 0.5;
+        let resize_zone = 6.0 + ctx.touch_slop * 0.5;
         let near_right_edge =
-            is_plain_note && (x1 - local_pos.x).abs() <= resize_zone && (x1 - x0) >= 14.0;
+            is_plain_note && (x1 - ctx.local_pos.x).abs() <= resize_zone && (x1 - x0) >= 14.0;
         Some(near_right_edge)
     } else {
         None
@@ -54,11 +92,39 @@ fn eval_event_hit(
 }
 
 impl GmsWebStudioApp {
+    fn ensure_gmsf_col_map_fresh(&mut self) {
+        if self.tools.vp.view_mode == SequencerViewMode::Gmsf
+            && (self.doc.gmsf_dirty || self.doc.gmsf_cache.is_none())
+        {
+            let _ = ensure_gmsf_cache_for(&mut self.doc, &self.timing_panel);
+        }
+    }
+
+    #[inline]
+    fn gmsf_use_floor(&self) -> bool {
+        self.timing_panel
+            .q_mode
+            .trim()
+            .eq_ignore_ascii_case("floor")
+    }
+
+    /// Maps a viewport-local X coordinate in `SequencerViewMode::Gmsf` to its canonical
+    /// uncompressed source column index, or `None` if it lands on a synthetic repeat column.
+    #[inline]
+    pub(in super::super) fn gmsf_x_to_source_col(&self, local_x: f32) -> Option<u32> {
+        let rendered_col = self.tools.vp.x_to_col(local_x) as usize;
+        match self.doc.gmsf_col_map.as_ref() {
+            Some(map) => map.compressed_to_source(rendered_col).map(|c| c as u32),
+            None => Some(rendered_col as u32),
+        }
+    }
+
     pub(in super::super) fn hit_test_event(
         &mut self,
         local_pos: Pos2,
         touch_slop: f32,
     ) -> Option<(usize, bool)> {
+        self.ensure_gmsf_col_map_fresh();
         let lw = self.tools.vp.sidebar_width;
         let hh = self.tools.vp.header_height;
         if local_pos.x < lw || local_pos.y < hh || local_pos.y > self.tools.vp.grid_bottom() {
@@ -67,10 +133,12 @@ impl GmsWebStudioApp {
         let target_row = self.tools.vp.y_to_row(local_pos.y);
         let st = self.tools.vp.step_ticks.max(1);
         let x_pad = 2.0 + touch_slop;
+        let use_floor = self.gmsf_use_floor();
 
         if self.doc.project.events.len() > SPATIAL_INDEX_THRESHOLD {
             let _ = ensure_spatial_index_for(&mut self.doc);
             let events = &self.doc.project.events;
+            let col_map = self.doc.gmsf_col_map.as_ref();
             if let Some(ref index) = self.doc.spatial_index {
                 let r = target_row as usize;
                 let row_entries = &index.rows[r];
@@ -101,20 +169,37 @@ impl GmsWebStudioApp {
                             + 1.0)
                             .ceil()
                             .max(0.0) as u32;
+                        let (src_min, src_max) = match col_map {
+                            Some(map) => {
+                                let (a, b) = map.compressed_range_to_source_bounds(
+                                    c_min as usize,
+                                    c_max as usize,
+                                );
+                                (a as u32, b as u32)
+                            }
+                            None => (c_min, c_max),
+                        };
                         (
-                            c_min.saturating_mul(st).saturating_sub(st),
-                            c_max.saturating_add(1).saturating_mul(st),
+                            src_min.saturating_mul(st).saturating_sub(st),
+                            src_max.saturating_add(1).saturating_mul(st),
                         )
                     }
                 };
                 let lo = row_entries.partition_point(|&i| events[i].tick < search_start_t);
                 let hi = row_entries.partition_point(|&i| events[i].tick <= search_end_t);
+                let hit_ctx = HitTestCtx {
+                    vp,
+                    local_pos,
+                    x_pad,
+                    touch_slop,
+                    st,
+                    use_floor,
+                    col_map,
+                };
                 let mut best: Option<(usize, bool)> = None;
                 if lo < hi {
                     for &idx in &row_entries[lo..hi] {
-                        if let Some(near_right) =
-                            eval_event_hit(&events[idx], vp, local_pos, x_pad, touch_slop, st)
-                        {
+                        if let Some(near_right) = eval_event_hit(&events[idx], &hit_ctx) {
                             if best.is_none_or(|(b_idx, _)| idx > b_idx) {
                                 best = Some((idx, near_right));
                             }
@@ -125,14 +210,21 @@ impl GmsWebStudioApp {
             }
         }
 
+        let hit_ctx = HitTestCtx {
+            vp: &self.tools.vp,
+            local_pos,
+            x_pad,
+            touch_slop,
+            st,
+            use_floor,
+            col_map: self.doc.gmsf_col_map.as_ref(),
+        };
         // Search in reverse so topmost drawn item matches first
         for (idx, ev) in self.doc.project.events.iter().enumerate().rev() {
             if ev.row_y != target_row {
                 continue;
             }
-            if let Some(near_right) =
-                eval_event_hit(ev, &self.tools.vp, local_pos, x_pad, touch_slop, st)
-            {
+            if let Some(near_right) = eval_event_hit(ev, &hit_ctx) {
                 return Some((idx, near_right));
             }
         }
@@ -217,6 +309,7 @@ impl GmsWebStudioApp {
         let st = self.tools.vp.step_ticks.max(1);
         let col = tick / st;
         let nid = self.tools.active_note_id;
+        let use_floor = self.gmsf_use_floor();
         let already_exists = if self.doc.project.events.len() > SPATIAL_INDEX_THRESHOLD
             && (row as usize) < STAFF_ROWS
         {
@@ -231,7 +324,8 @@ impl GmsWebStudioApp {
                 lo < hi
                     && row_entries[lo..hi].iter().any(|&i| {
                         let ev = &events[i];
-                        ((ev.tick as f64 / st as f64).round() as u32) == col && ev.note_id == nid
+                        event_gmsf_source_col(ev.tick, st, use_floor) as u32 == col
+                            && ev.note_id == nid
                     })
             } else {
                 false
@@ -239,7 +333,7 @@ impl GmsWebStudioApp {
         } else {
             self.doc.project.events.iter().any(|ev| {
                 ev.row_y == row
-                    && ((ev.tick as f64 / st as f64).round() as u32) == col
+                    && event_gmsf_source_col(ev.tick, st, use_floor) as u32 == col
                     && ev.note_id == nid
             })
         };
@@ -330,6 +424,7 @@ impl GmsWebStudioApp {
         response: &egui::Response,
         ui: &egui::Ui,
     ) {
+        self.ensure_gmsf_col_map_fresh();
         let lw = self.tools.vp.sidebar_width;
         let hh = self.tools.vp.header_height;
         let grid_bottom = self.tools.vp.grid_bottom();
@@ -396,7 +491,9 @@ impl GmsWebStudioApp {
                         SequencerViewMode::Gmsf => {
                             let col = self.tools.vp.x_to_col(local.x);
                             self.tools.vp.hover_col = Some(col);
-                            self.tools.vp.hover_tick = Some(col.saturating_mul(st));
+                            self.tools.vp.hover_tick = self
+                                .gmsf_x_to_source_col(local.x)
+                                .map(|src_col| src_col.saturating_mul(st));
                         }
                     }
                 } else {
@@ -521,19 +618,23 @@ impl GmsWebStudioApp {
                     // Ruler click -> set range start cursor
                     let st = self.tools.vp.step_ticks.max(1);
                     let tick = match self.tools.vp.view_mode {
-                        SequencerViewMode::Gmsu => self.snap_tick(self.tools.vp.x_to_tick(local.x)),
-                        SequencerViewMode::Gmsf => {
-                            self.tools.vp.x_to_col(local.x).saturating_mul(st)
+                        SequencerViewMode::Gmsu => {
+                            Some(self.snap_tick(self.tools.vp.x_to_tick(local.x)))
                         }
+                        SequencerViewMode::Gmsf => self
+                            .gmsf_x_to_source_col(local.x)
+                            .map(|src_col| src_col.saturating_mul(st)),
                     };
-                    let span = self
-                        .sel
-                        .range_end_tick
-                        .saturating_sub(self.sel.range_start_tick)
-                        .max(st);
-                    self.sel.range_start_tick = tick;
-                    self.sel.range_end_tick = tick.saturating_add(span);
-                    self.tools.render_cache = None;
+                    if let Some(tick) = tick {
+                        let span = self
+                            .sel
+                            .range_end_tick
+                            .saturating_sub(self.sel.range_start_tick)
+                            .max(st);
+                        self.sel.range_start_tick = tick;
+                        self.sel.range_end_tick = tick.saturating_add(span);
+                        self.tools.render_cache = None;
+                    }
                     return;
                 }
 
@@ -542,9 +643,10 @@ impl GmsWebStudioApp {
                     let st = self.tools.vp.step_ticks.max(1);
                     let tick = match self.tools.vp.view_mode {
                         SequencerViewMode::Gmsu => self.snap_tick(self.tools.vp.x_to_tick(local.x)),
-                        SequencerViewMode::Gmsf => {
-                            self.tools.vp.x_to_col(local.x).saturating_mul(st)
-                        }
+                        SequencerViewMode::Gmsf => self
+                            .gmsf_x_to_source_col(local.x)
+                            .unwrap_or(0)
+                            .saturating_mul(st),
                     };
 
                     if response.drag_started_by(PointerButton::Primary) {
@@ -619,6 +721,7 @@ impl GmsWebStudioApp {
         modifiers: Modifiers,
         touch_slop: f32,
     ) {
+        self.ensure_gmsf_col_map_fresh();
         let st = self.tools.vp.step_ticks.max(1);
         match self.tools.tool {
             StudioTool::Pan => {
@@ -653,14 +756,19 @@ impl GmsWebStudioApp {
                     return;
                 }
                 if self.tools.vp.view_mode == SequencerViewMode::Gmsf {
-                    let col = tick / st;
                     let start_idx = self.doc.project.events.len();
                     let prev_duration_ticks = self.doc.project.duration_ticks;
                     let prev_selected_idx = self.sel.selected_idx;
                     let prev_multi_indices = self.sel.multi_indices.clone();
-                    let _ = self.place_gmsf_cell_if_absent(tick, row, true);
+                    let last_cell = if let Some(src_col) = self.gmsf_x_to_source_col(local.x) {
+                        let _ =
+                            self.place_gmsf_cell_if_absent(src_col.saturating_mul(st), row, true);
+                        Some((row, src_col))
+                    } else {
+                        None
+                    };
                     self.sel.drag_op = DragOperation::DrawGmsfPaint {
-                        last_cell: Some((row, col)),
+                        last_cell,
                         start_idx,
                         prev_duration_ticks,
                         prev_selected_idx,
@@ -756,7 +864,16 @@ impl GmsWebStudioApp {
                     let cur_tick = match self.tools.vp.view_mode {
                         SequencerViewMode::Gmsu => self.tools.vp.x_to_tick(local.x),
                         SequencerViewMode::Gmsf => {
-                            (self.tools.vp.x_to_col(local.x).saturating_mul(st)) as i64
+                            let use_floor = self.gmsf_use_floor();
+                            let src_col = self.gmsf_x_to_source_col(local.x).unwrap_or_else(|| {
+                                self.doc
+                                    .project
+                                    .events
+                                    .get(idx)
+                                    .map(|e| event_gmsf_source_col(e.tick, st, use_floor) as u32)
+                                    .unwrap_or_else(|| self.tools.vp.x_to_col(local.x))
+                            });
+                            src_col.saturating_mul(st) as i64
                         }
                     };
                     self.sel.pending_drag_undo = None;
@@ -807,7 +924,12 @@ impl GmsWebStudioApp {
                         self.sel.selected_idx = None;
                         self.sel.multi_indices.clear();
                     }
-                    self.sel.selected_gmsf_cell = Some((row, tick / st));
+                    self.sel.selected_gmsf_cell = match self.tools.vp.view_mode {
+                        SequencerViewMode::Gmsu => Some((row, tick / st)),
+                        SequencerViewMode::Gmsf => {
+                            self.gmsf_x_to_source_col(local.x).map(|c| (row, c))
+                        }
+                    };
                     self.tools.render_cache = None;
                     self.sel.drag_op = DragOperation::Marquee {
                         origin_local: local,
@@ -817,10 +939,18 @@ impl GmsWebStudioApp {
                 }
             }
             StudioTool::Range => {
-                self.sel.range_start_tick = tick;
-                self.sel.range_end_tick = tick.saturating_add(st);
-                self.tools.render_cache = None;
-                self.sel.drag_op = DragOperation::RangeSelect { anchor_tick: tick };
+                let range_tick = match self.tools.vp.view_mode {
+                    SequencerViewMode::Gmsu => Some(tick),
+                    SequencerViewMode::Gmsf => self
+                        .gmsf_x_to_source_col(local.x)
+                        .map(|src_col| src_col.saturating_mul(st)),
+                };
+                if let Some(t) = range_tick {
+                    self.sel.range_start_tick = t;
+                    self.sel.range_end_tick = t.saturating_add(st);
+                    self.tools.render_cache = None;
+                    self.sel.drag_op = DragOperation::RangeSelect { anchor_tick: t };
+                }
             }
         }
     }
@@ -832,18 +962,22 @@ impl GmsWebStudioApp {
         vp_height_pt: f32,
         touch_slop: f32,
     ) {
+        self.ensure_gmsf_col_map_fresh();
         let st = self.tools.vp.step_ticks.max(1);
-        let cur_raw_tick = match self.tools.vp.view_mode {
-            SequencerViewMode::Gmsu => self.tools.vp.x_to_tick(local.x),
-            SequencerViewMode::Gmsf => (self.tools.vp.x_to_col(local.x).saturating_mul(st)) as i64,
+        let cur_raw_tick: Option<i64> = match self.tools.vp.view_mode {
+            SequencerViewMode::Gmsu => Some(self.tools.vp.x_to_tick(local.x)),
+            SequencerViewMode::Gmsf => self
+                .gmsf_x_to_source_col(local.x)
+                .map(|src_col| src_col.saturating_mul(st) as i64),
         };
-        let cur_snapped_tick = self.snap_tick(cur_raw_tick);
+        let cur_snapped_tick = cur_raw_tick.map(|t| self.snap_tick(t));
         let snap_div = if self.tools.snap_to_grid {
             self.tools.vp.snap_step_ticks.max(1) as i64
         } else {
             1
         };
         let cur_row = self.tools.vp.y_to_row(local.y) as i32;
+        let use_floor = self.gmsf_use_floor();
 
         if matches!(self.sel.drag_op, DragOperation::EraseNotes { .. }) {
             if let Some(item) = self.erase_event_at(local, touch_slop, true) {
@@ -860,14 +994,16 @@ impl GmsWebStudioApp {
         if let DragOperation::DrawGmsfPaint { last_cell, .. } = self.sel.drag_op {
             if local.x >= self.tools.vp.sidebar_width && local.y >= self.tools.vp.header_height {
                 let row = self.tools.vp.y_to_row(local.y);
-                let col = self.tools.vp.x_to_col(local.x);
-                if last_cell != Some((row, col)) {
-                    if let DragOperation::DrawGmsfPaint { last_cell: lc, .. } =
-                        &mut self.sel.drag_op
-                    {
-                        *lc = Some((row, col));
+                if let Some(src_col) = self.gmsf_x_to_source_col(local.x) {
+                    if last_cell != Some((row, src_col)) {
+                        if let DragOperation::DrawGmsfPaint { last_cell: lc, .. } =
+                            &mut self.sel.drag_op
+                        {
+                            *lc = Some((row, src_col));
+                        }
+                        let _ =
+                            self.place_gmsf_cell_if_absent(src_col.saturating_mul(st), row, true);
                     }
-                    let _ = self.place_gmsf_cell_if_absent(col.saturating_mul(st), row, true);
                 }
             }
             return;
@@ -895,6 +1031,9 @@ impl GmsWebStudioApp {
                 anchor_tick,
                 last_dur,
             } => {
+                let Some(cur_snapped_tick) = cur_snapped_tick else {
+                    return;
+                };
                 let end_t = if snap_div > 1 {
                     let step = snap_div as u32;
                     cur_snapped_tick
@@ -927,9 +1066,13 @@ impl GmsWebStudioApp {
                 last_applied_dr,
                 moved,
             } => {
-                let dt = cur_raw_tick - *start_tick;
                 let dr = cur_row - *start_row;
-                let snapped_dt = ((dt as f64 / snap_div as f64).round() as i64) * snap_div;
+                let snapped_dt = if let Some(raw_t) = cur_raw_tick {
+                    let dt = raw_t - *start_tick;
+                    ((dt as f64 / snap_div as f64).round() as i64) * snap_div
+                } else {
+                    *last_applied_dt
+                };
                 if snapped_dt == *last_applied_dt && dr == *last_applied_dr {
                     return;
                 }
@@ -1001,7 +1144,10 @@ impl GmsWebStudioApp {
                 last_applied_dt,
                 resized,
             } => {
-                let dt = cur_raw_tick - *start_tick;
+                let Some(raw_t) = cur_raw_tick else {
+                    return;
+                };
+                let dt = raw_t - *start_tick;
                 if dt == *last_applied_dt {
                     return;
                 }
@@ -1059,6 +1205,7 @@ impl GmsWebStudioApp {
                 if self.doc.project.events.len() > SPATIAL_INDEX_THRESHOLD {
                     let _ = ensure_spatial_index_for(&mut self.doc);
                     let events = &self.doc.project.events;
+                    let col_map = self.doc.gmsf_col_map.as_ref();
                     if let Some(ref index) = self.doc.spatial_index {
                         let vp = &self.tools.vp;
                         let top_y = vp.row_to_y(0);
@@ -1102,9 +1249,19 @@ impl GmsWebStudioApp {
                                             .ceil()
                                             .max(0.0)
                                             as u32;
+                                        let (src_min, src_max) = match col_map {
+                                            Some(map) => {
+                                                let (a, b) = map.compressed_range_to_source_bounds(
+                                                    c_min as usize,
+                                                    c_max as usize,
+                                                );
+                                                (a as u32, b as u32)
+                                            }
+                                            None => (c_min, c_max),
+                                        };
                                         (
-                                            c_min.saturating_mul(st).saturating_sub(st),
-                                            c_max.saturating_add(1).saturating_mul(st),
+                                            src_min.saturating_mul(st).saturating_sub(st),
+                                            src_max.saturating_add(1).saturating_mul(st),
                                         )
                                     }
                                 };
@@ -1124,7 +1281,10 @@ impl GmsWebStudioApp {
                                                 ),
                                             ),
                                             SequencerViewMode::Gmsf => {
-                                                let c = (ev.tick as f64 / st as f64).round() as f32;
+                                                let c = event_gmsf_rendered_col(
+                                                    ev.tick, st, use_floor, col_map,
+                                                )
+                                                    as f32;
                                                 let cx = vp.col_to_x(c);
                                                 (cx, cx + vp.pixels_per_col)
                                             }
@@ -1140,6 +1300,7 @@ impl GmsWebStudioApp {
                         hits.dedup();
                     }
                 } else {
+                    let col_map = self.doc.gmsf_col_map.as_ref();
                     for (idx, ev) in self.doc.project.events.iter().enumerate() {
                         let ey0 = self.tools.vp.row_to_y(ev.row_y);
                         let ey1 = ey0 + self.tools.vp.row_height;
@@ -1151,7 +1312,8 @@ impl GmsWebStudioApp {
                                     .tick_to_x(ev.tick.saturating_add(ev.duration_ticks) as f32),
                             ),
                             SequencerViewMode::Gmsf => {
-                                let c = (ev.tick as f64 / st as f64).round() as f32;
+                                let c =
+                                    event_gmsf_rendered_col(ev.tick, st, use_floor, col_map) as f32;
                                 let cx = self.tools.vp.col_to_x(c);
                                 (cx, cx + self.tools.vp.pixels_per_col)
                             }
@@ -1168,7 +1330,9 @@ impl GmsWebStudioApp {
                 }
             }
             DragOperation::RangeSelect { anchor_tick } => {
-                let t = cur_snapped_tick;
+                let Some(t) = cur_snapped_tick else {
+                    return;
+                };
                 let (a, b) = if t >= *anchor_tick {
                     (*anchor_tick, t.max(anchor_tick.saturating_add(st)))
                 } else {

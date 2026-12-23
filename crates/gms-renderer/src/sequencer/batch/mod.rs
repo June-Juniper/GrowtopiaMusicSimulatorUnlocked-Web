@@ -59,7 +59,28 @@ pub fn build_sequencer_batches(
 
 /// Populates all 4 Z-order layers **excluding** the dynamic playhead line and triangle,
 /// reusing `scratch` buffers. Pair with [`build_playhead_primitives`] for R1 static-layer caching.
+///
+/// If rasterizing glyphs during batch construction grows `atlas` (bumping
+/// [`GlyphAtlas::generation`]), this rebuilds once more against the post-growth atlas so every
+/// emitted [`TextInstance::uv_rect`](crate::atlas::TextInstance::uv_rect) matches the final atlas
+/// coordinates.
 pub(crate) fn build_static_sequencer_batches(
+    width_pt: f32,
+    height_pt: f32,
+    vp: &SequencerViewportState,
+    data: &SequencerRenderData,
+    atlas: &mut GlyphAtlas,
+    scratch: &mut SequencerBatchScratch,
+    out: &mut SequencerBatch,
+) {
+    let gen_before = atlas.generation();
+    build_static_sequencer_batches_once(width_pt, height_pt, vp, data, atlas, scratch, out);
+    if atlas.generation() != gen_before {
+        build_static_sequencer_batches_once(width_pt, height_pt, vp, data, atlas, scratch, out);
+    }
+}
+
+fn build_static_sequencer_batches_once(
     width_pt: f32,
     height_pt: f32,
     vp: &SequencerViewportState,

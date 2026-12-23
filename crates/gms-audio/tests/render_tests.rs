@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
 use gms_audio::{
-    audition_single_cell, decode_riff_wav_bytes, encode_flac_stereo_f32, encode_wav_stereo_f32,
-    render_gmsf_grid, render_gmsu_events, render_gmsu_slice_pcm, render_gmsu_slice_wav,
-    synthesize_fallback, try_render_gmsf_grid, try_render_gmsu_events,
+    audition_single_cell, decode_riff_wav_bytes, encode_flac_mono_as_stereo_f32,
+    encode_flac_stereo_f32, encode_wav_stereo_f32, render_gmsf_grid, render_gmsu_events,
+    render_gmsu_slice_pcm, render_gmsu_slice_wav, synthesize_fallback,
+    try_mono_f32_to_stereo_wav_bytes, try_render_gmsf_grid, try_render_gmsf_grid_mono,
+    try_render_gmsu_events, try_render_gmsu_events_mono, try_render_gmsu_events_mono_with_timeline,
     try_render_gmsu_events_with_timeline, try_render_gmsu_slice_pcm, AudioError, SampleBank,
     SliceRenderOptions,
 };
@@ -564,4 +566,126 @@ fn a3_slice_mono_stereo_f32_and_gmsu_with_timeline_parity() {
     let plain = try_render_gmsu_events(&proj, &bank, 0, None, Some(120)).unwrap();
     assert_eq!(with_tl, plain);
     assert!(timeline.is_empty()); // no repeats in create_sample_project
+}
+
+#[test]
+fn gms11_mono_render_parity_and_streaming_flac_validity() {
+    let sr = 44100_u32;
+    let bank = SampleBank::new(sr);
+    let proj = create_sample_project(120.0, 480);
+
+    // 1. GMSU mono render matches stereo render L/R sample-for-sample
+    let (mono_res, mono_tl) =
+        try_render_gmsu_events_mono_with_timeline(&proj, &bank, 0, None, Some(120)).unwrap();
+    let (stereo_res, stereo_tl) =
+        try_render_gmsu_events_with_timeline(&proj, &bank, 0, None, Some(120)).unwrap();
+    assert_eq!(mono_tl, stereo_tl);
+    assert_eq!(mono_res.sample_rate, stereo_res.sample_rate);
+    assert_eq!(mono_res.duration_seconds, stereo_res.duration_seconds);
+    assert_eq!(mono_res.mono.len() * 2, stereo_res.stereo_interleaved.len());
+    for (i, &m) in mono_res.mono.iter().enumerate() {
+        assert_eq!(stereo_res.stereo_interleaved[i * 2], m);
+        assert_eq!(stereo_res.stereo_interleaved[i * 2 + 1], m);
+    }
+    let mono_plain = try_render_gmsu_events_mono(&proj, &bank, 0, None, Some(120)).unwrap();
+    assert_eq!(mono_plain, mono_res);
+
+    // Empty project mono render parity
+    let empty_proj = GMSUProject::new(480, 120.0);
+    let empty_mono = try_render_gmsu_events_mono(&empty_proj, &bank, 0, None, None).unwrap();
+    let empty_stereo = try_render_gmsu_events(&empty_proj, &bank, 0, None, None).unwrap();
+    assert_eq!(
+        empty_mono.mono.len() * 2,
+        empty_stereo.stereo_interleaved.len()
+    );
+    assert!(empty_mono.mono.iter().all(|&s| s == 0.0));
+
+    // 2. GMSF mono render matches stereo render L/R sample-for-sample
+    let mut grid = vec![vec![Cell::Note(0); 4]; STAFF_ROWS];
+    grid[6][0] = Cell::Note(1);
+    grid[13][1] = Cell::Note(ID_REPEAT_START);
+    grid[7][1] = Cell::AudioGear(AudioGearCell::new(
+        ID_AUDIO_GEAR,
+        &[1, 6, 4, 5, 0, 0, 0, 0, 0, 0],
+        85,
+    ));
+    grid[13][2] = Cell::Note(ID_REPEAT_END);
+    grid[8][3] = Cell::Note(7);
+    let gmsf = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: 4,
+        rows: STAFF_ROWS,
+        grid,
+        metadata: String::new(),
+    };
+    let gmsf_mono = try_render_gmsf_grid_mono(&gmsf, &bank, 0).unwrap();
+    let gmsf_stereo = try_render_gmsf_grid(&gmsf, &bank, 0).unwrap();
+    assert_eq!(gmsf_mono.col_timeline, gmsf_stereo.col_timeline);
+    assert_eq!(gmsf_mono.sample_rate, gmsf_stereo.sample_rate);
+    assert_eq!(gmsf_mono.duration_seconds, gmsf_stereo.duration_seconds);
+    assert_eq!(
+        gmsf_mono.mono.len() * 2,
+        gmsf_stereo.stereo_interleaved.len()
+    );
+    for (i, &m) in gmsf_mono.mono.iter().enumerate() {
+        assert_eq!(gmsf_stereo.stereo_interleaved[i * 2], m);
+        assert_eq!(gmsf_stereo.stereo_interleaved[i * 2 + 1], m);
+    }
+
+    // 3. Mono WAV export matches stereo WAV export byte-for-byte
+    let wav_mono = try_mono_f32_to_stereo_wav_bytes(&gmsf_mono.mono, sr).unwrap();
+    let wav_stereo = encode_wav_stereo_f32(&gmsf_stereo.stereo_interleaved, sr).unwrap();
+    assert_eq!(wav_mono, wav_stereo);
+
+    // 4. Streaming FLAC encoder: mono-as-stereo matches stereo byte-for-byte and writes valid STREAMINFO
+    // Use > 4096 frames (multi-block + partial final block)
+    let multi_block_len = 10_000usize;
+    let mono_signal: Vec<f32> = (0..multi_block_len)
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.7)
+        .collect();
+    let mut stereo_signal = Vec::with_capacity(multi_block_len * 2);
+    for &m in &mono_signal {
+        stereo_signal.push(m);
+        stereo_signal.push(m);
+    }
+    let flac_from_mono = encode_flac_mono_as_stereo_f32(&mono_signal, sr).unwrap();
+    let flac_from_stereo = encode_flac_stereo_f32(&stereo_signal, sr).unwrap();
+    assert_eq!(flac_from_mono, flac_from_stereo);
+
+    // Verify FLAC magic + STREAMINFO header (4 bytes "fLaC" + 4-byte metadata header + 34-byte STREAMINFO)
+    assert!(flac_from_mono.len() > 42);
+    assert_eq!(&flac_from_mono[0..4], b"fLaC");
+    let block_type = flac_from_mono[4] & 0x7F;
+    assert_eq!(block_type, 0, "first metadata block must be STREAMINFO");
+    let block_len =
+        u32::from_be_bytes([0, flac_from_mono[5], flac_from_mono[6], flac_from_mono[7]]);
+    assert_eq!(block_len, 34);
+    // STREAMINFO bytes 10..18 (offset 18..26 in file):
+    // 20-bit sample_rate | 3-bit (channels - 1) | 5-bit (bits_per_sample - 1) | 36-bit total_samples
+    let packed = u64::from_be_bytes(flac_from_mono[18..26].try_into().unwrap());
+    let flac_sr = ((packed >> 44) & 0xF_FFFF) as u32;
+    let flac_ch = (((packed >> 41) & 0x7) + 1) as u32;
+    let flac_bps = (((packed >> 36) & 0x1F) + 1) as u32;
+    let flac_total_samples = (packed & 0xF_FFFF_FFFF) as usize;
+    assert_eq!(flac_sr, sr);
+    assert_eq!(flac_ch, 2);
+    assert_eq!(flac_bps, 16);
+    assert_eq!(flac_total_samples, multi_block_len);
+
+    // Error handling checks
+    assert!(matches!(
+        encode_flac_mono_as_stereo_f32(&[], sr),
+        Err(AudioError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        encode_flac_mono_as_stereo_f32(&[0.0], 0),
+        Err(AudioError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        encode_flac_stereo_f32(&[0.0, 0.0, 0.0], sr),
+        Err(AudioError::InvalidInput(_))
+    ));
 }

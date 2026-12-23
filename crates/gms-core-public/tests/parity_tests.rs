@@ -1292,3 +1292,50 @@ fn test_c7_note_id_lut_and_key_index_parity() {
         }
     }
 }
+
+#[test]
+fn test_gms04_remap_all_pitches_remaps_non_canonical_gm_drums_and_counts_oob_pitched() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.fold_octave = false;
+    proj.legacy_drums = false;
+    proj.events = vec![
+        // Non-canonical GM drums:
+        // 35 (Acoustic Bass Drum) -> 36 (Kick, idx 0)
+        GMSUEvent::new(0, 120, 0, 7, 0, 100, 35, 127, Some("drum"), None),
+        // 40 (Electric Snare) -> 38 (Snare, idx 1)
+        GMSUEvent::new(120, 120, 0, 7, 0, 100, 40, 127, Some("drum"), None),
+        // 44 (Pedal Hi-Hat) -> 42 (CHat, idx 2)
+        GMSUEvent::new(240, 120, 0, 7, 0, 100, 44, 127, Some("drum"), None),
+        // 51 (Ride Cymbal 1) -> 46 (OHat, idx 3)
+        GMSUEvent::new(360, 120, 0, 7, 0, 100, 51, 127, Some("drum"), None),
+        // In-range pitched piano note (default base 50, MIDI 63 -> rel 13, valid)
+        GMSUEvent::new(480, 120, 0, 1, 6, 100, 63, 127, Some("piano"), None),
+        // Out-of-range pitched piano notes (default base 50, fold_octave=false)
+        GMSUEvent::new(600, 120, 0, 1, 0, 100, 20, 127, Some("piano"), None),
+        GMSUEvent::new(720, 120, 0, 1, 0, 100, 110, 127, Some("piano"), None),
+    ];
+
+    let dropped = proj.remap_all_pitches("keep");
+    assert_eq!(
+        dropped, 2,
+        "only the two out-of-range pitched notes should be dropped"
+    );
+    assert_eq!(proj.events.len(), 5);
+    assert_eq!(proj.events[0].note_id, 7);
+    assert_eq!(proj.events[0].row_y as usize, DRUM_ROWS_FIXED[0]);
+    assert_eq!(proj.events[1].row_y as usize, DRUM_ROWS_FIXED[1]);
+    assert_eq!(proj.events[2].row_y as usize, DRUM_ROWS_FIXED[2]);
+    assert_eq!(proj.events[3].row_y as usize, DRUM_ROWS_FIXED[3]);
+    assert_eq!(proj.events[4].key, "piano");
+    assert_eq!(proj.events[4].raw_midi, 63);
+
+    // Toggling legacy_drums must remap those same non-canonical GM drums to legacy rows without dropping.
+    proj.legacy_drums = true;
+    let dropped_legacy = proj.remap_all_pitches("keep");
+    assert_eq!(dropped_legacy, 0);
+    assert_eq!(proj.events.len(), 5);
+    assert_eq!(proj.events[0].row_y as usize, DRUM_ROWS_LEGACY_BUGGY[0]);
+    assert_eq!(proj.events[1].row_y as usize, DRUM_ROWS_LEGACY_BUGGY[1]);
+    assert_eq!(proj.events[2].row_y as usize, DRUM_ROWS_LEGACY_BUGGY[2]);
+    assert_eq!(proj.events[3].row_y as usize, DRUM_ROWS_LEGACY_BUGGY[3]);
+}

@@ -6,8 +6,11 @@ mod slice;
 mod timing;
 
 pub use audition::audition_single_cell;
-pub use gmsf::{render_gmsf_grid, try_render_gmsf_grid};
-pub use gmsu::{render_gmsu_events, try_render_gmsu_events, try_render_gmsu_events_with_timeline};
+pub use gmsf::{render_gmsf_grid, try_render_gmsf_grid, try_render_gmsf_grid_mono};
+pub use gmsu::{
+    render_gmsu_events, try_render_gmsu_events, try_render_gmsu_events_mono,
+    try_render_gmsu_events_mono_with_timeline, try_render_gmsu_events_with_timeline,
+};
 pub use slice::{
     render_gmsu_slice_pcm, render_gmsu_slice_wav, try_render_gmsu_slice_pcm,
     try_render_gmsu_slice_wav,
@@ -35,10 +38,28 @@ pub struct RenderedAudio {
     pub sample_rate: u32,
 }
 
+/// Rendered mono audio buffer produced by `try_render_gmsu_events_mono` /
+/// `try_render_gmsu_events_mono_with_timeline`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedMonoAudio {
+    pub mono: Vec<f32>,
+    pub duration_seconds: f64,
+    pub sample_rate: u32,
+}
+
 /// Rendered stereo audio buffer + unrolled step-column timeline produced by `render_gmsf_grid`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedGmsfAudio {
     pub stereo_interleaved: Vec<f32>,
+    pub duration_seconds: f64,
+    pub sample_rate: u32,
+    pub col_timeline: Vec<usize>,
+}
+
+/// Rendered mono audio buffer + unrolled step-column timeline produced by `try_render_gmsf_grid_mono`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedMonoGmsfAudio {
+    pub mono: Vec<f32>,
     pub duration_seconds: f64,
     pub sample_rate: u32,
     pub col_timeline: Vec<usize>,

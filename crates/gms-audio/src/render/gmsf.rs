@@ -4,22 +4,23 @@ use gms_core_public::models::cells::{is_musical_note_id, Cell};
 use gms_core_public::registry::{ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS};
 
 use crate::bank::SampleBank;
-use crate::dsp::{mix_add_waveform, try_tanh_stereo_interleaved};
+use crate::dsp::mix_add_waveform;
 use crate::error::AudioError;
 
 use super::mixer::{
-    alloc_zeroed_f32, apply_render_boundary_fade, checked_render_frames, prefetch_waveforms,
-    waveform_slot, WAVEFORM_SLOTS,
+    alloc_zeroed_f32, apply_render_boundary_fade_mono, checked_render_frames, prefetch_waveforms,
+    try_mono_to_stereo_interleaved, waveform_slot, WAVEFORM_SLOTS,
 };
-use super::RenderedGmsfAudio;
+use super::{RenderedGmsfAudio, RenderedMonoGmsfAudio};
 
-/// Renders a quantized 14xW `.GMSF` grid (unrolling repeat markers) to stereo `f32`.
+/// Renders a quantized 14xW `.GMSF` grid (unrolling repeat markers) to mono `f32`
+/// (in-place `tanh` soft-clipping + boundary fade, avoiding stereo buffer doubling).
 /// Returns `AudioError::RenderLimitExceeded` if the timeline exceeds `MAX_RENDER_SECONDS` or `MAX_RENDER_SAMPLES`.
-pub fn try_render_gmsf_grid(
+pub fn try_render_gmsf_grid_mono(
     gmsf: &GMSFProject,
     bank: &SampleBank,
     start_col: usize,
-) -> Result<RenderedGmsfAudio, AudioError> {
+) -> Result<RenderedMonoGmsfAudio, AudioError> {
     let sr = bank.sample_rate().max(1);
     let sr_f = sr as f64;
     let bpm = gmsf.bpm.clamp(1, 1000);
@@ -119,15 +120,33 @@ pub fn try_render_gmsf_grid(
     }
 
     drop(wav_cache);
-    let mut stereo_interleaved = try_tanh_stereo_interleaved(&mix_buffer)?;
-    drop(mix_buffer);
-    apply_render_boundary_fade(&mut stereo_interleaved, total_frames, sr_f, false);
+    for s in &mut mix_buffer {
+        *s = s.tanh();
+    }
+    apply_render_boundary_fade_mono(&mut mix_buffer, sr_f, false);
 
-    Ok(RenderedGmsfAudio {
-        stereo_interleaved,
+    Ok(RenderedMonoGmsfAudio {
+        mono: mix_buffer,
         duration_seconds: (total_frames as f64) / sr_f,
         sample_rate: sr,
         col_timeline,
+    })
+}
+
+/// Renders a quantized 14xW `.GMSF` grid (unrolling repeat markers) to stereo `f32`.
+/// Returns `AudioError::RenderLimitExceeded` if the timeline exceeds `MAX_RENDER_SECONDS` or `MAX_RENDER_SAMPLES`.
+pub fn try_render_gmsf_grid(
+    gmsf: &GMSFProject,
+    bank: &SampleBank,
+    start_col: usize,
+) -> Result<RenderedGmsfAudio, AudioError> {
+    let mono_audio = try_render_gmsf_grid_mono(gmsf, bank, start_col)?;
+    let stereo_interleaved = try_mono_to_stereo_interleaved(&mono_audio.mono)?;
+    Ok(RenderedGmsfAudio {
+        stereo_interleaved,
+        duration_seconds: mono_audio.duration_seconds,
+        sample_rate: mono_audio.sample_rate,
+        col_timeline: mono_audio.col_timeline,
     })
 }
 

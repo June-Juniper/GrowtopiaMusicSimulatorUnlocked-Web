@@ -20,13 +20,14 @@ pub use dsp::{
     try_tanh_stereo_interleaved,
 };
 pub use error::AudioError;
-pub use export::{encode_flac_stereo_f32, encode_wav_stereo_f32};
+pub use export::{encode_flac_mono_as_stereo_f32, encode_flac_stereo_f32, encode_wav_stereo_f32};
 pub use render::{
     audition_single_cell, render_gmsf_grid, render_gmsu_events, render_gmsu_slice_pcm,
-    render_gmsu_slice_wav, try_render_gmsf_grid, try_render_gmsu_events,
+    render_gmsu_slice_wav, try_render_gmsf_grid, try_render_gmsf_grid_mono, try_render_gmsu_events,
+    try_render_gmsu_events_mono, try_render_gmsu_events_mono_with_timeline,
     try_render_gmsu_events_with_timeline, try_render_gmsu_slice_pcm, try_render_gmsu_slice_wav,
-    AudioSliceBuffer, RenderedAudio, RenderedGmsfAudio, SliceRenderOptions, MAX_RENDER_SAMPLES,
-    MAX_RENDER_SECONDS,
+    AudioSliceBuffer, RenderedAudio, RenderedGmsfAudio, RenderedMonoAudio, RenderedMonoGmsfAudio,
+    SliceRenderOptions, MAX_RENDER_SAMPLES, MAX_RENDER_SECONDS,
 };
 pub use riff::{
     decode_riff_wav_bytes, f32_ieee_to_wav_bytes, f32_to_pcm16_bytes, f32_to_wav_bytes,

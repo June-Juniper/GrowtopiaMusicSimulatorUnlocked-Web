@@ -168,11 +168,17 @@ impl GmsWebStudioApp {
                     let st = self.active_step_ticks();
                     self.doc.project.duration_ticks =
                         self.note_panel.ui_total_cols.max(1).saturating_mul(st);
-                    self.doc.project.remap_all_pitches("keep");
+                    let dropped = self.doc.project.remap_all_pitches("keep");
                     self.mark_project_mutated();
                     self.sync_snap_division();
                     self.sync_draw_duration_preset();
-                    self.ui.status_text = "Updated song settings & remapped notes.".to_string();
+                    self.ui.status_text = if dropped > 0 {
+                        format!(
+                            "Updated song settings & remapped notes ({dropped} out-of-range note(s) dropped)."
+                        )
+                    } else {
+                        "Updated song settings & remapped notes.".to_string()
+                    };
                 }
                 if ui.button("Song Health Check...").clicked() {
                     self.dialogs.health_check_open = true;
@@ -397,9 +403,13 @@ impl GmsWebStudioApp {
                 if ui.button("Reset Default Tuning").clicked() {
                     self.push_undo();
                     self.doc.project.base_midi_by_key = default_base_midi_map();
-                    let moved = self.doc.project.remap_all_pitches("default");
+                    let dropped = self.doc.project.remap_all_pitches("default");
                     self.mark_project_mutated();
-                    self.ui.status_text = format!("Reset default tuning ({moved} notes updated).");
+                    self.ui.status_text = if dropped > 0 {
+                        format!("Reset default tuning ({dropped} out-of-range note(s) dropped).")
+                    } else {
+                        "Reset default tuning.".to_string()
+                    };
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -420,10 +430,15 @@ impl GmsWebStudioApp {
                                 .insert((*k).to_string(), target);
                         }
                     }
-                    let moved = self.doc.project.remap_all_pitches("keep");
+                    let dropped = self.doc.project.remap_all_pitches("keep");
                     self.mark_project_mutated();
-                    self.ui.status_text =
-                        format!("Set root MIDI to {target} ({moved} notes updated).");
+                    self.ui.status_text = if dropped > 0 {
+                        format!(
+                            "Set root MIDI to {target} ({dropped} out-of-range note(s) dropped)."
+                        )
+                    } else {
+                        format!("Set root MIDI to {target}.")
+                    };
                 }
             });
         });

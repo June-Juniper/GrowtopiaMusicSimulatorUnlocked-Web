@@ -8,10 +8,7 @@ use gms_core_public::registry::{
 };
 
 use crate::bank::SampleBank;
-use crate::dsp::{
-    apply_power_fadeout, apply_stereo_boundary_fadeout, mix_add_waveform,
-    shape_waveform_for_duration_cow,
-};
+use crate::dsp::{apply_power_fadeout, mix_add_waveform, shape_waveform_for_duration_cow};
 use crate::error::AudioError;
 
 use super::timing::TickTiming;
@@ -65,22 +62,21 @@ pub(super) fn alloc_zeroed_f32(len: usize) -> Result<Vec<f32>, AudioError> {
     Ok(buf)
 }
 
-pub(super) fn apply_render_boundary_fade(
-    stereo: &mut [f32],
-    total_frames: usize,
-    sr_f: f64,
-    is_hard_slice: bool,
-) {
-    if total_frames < 8 {
-        return;
+pub(super) fn try_mono_to_stereo_interleaved(mono: &[f32]) -> Result<Vec<f32>, AudioError> {
+    let stereo_len = mono.len().checked_mul(2).ok_or_else(|| {
+        AudioError::RenderLimitExceeded("Stereo sample count overflow".to_string())
+    })?;
+    let mut stereo = Vec::new();
+    stereo.try_reserve_exact(stereo_len).map_err(|e| {
+        AudioError::RenderLimitExceeded(format!(
+            "Failed to allocate {stereo_len} stereo samples: {e}"
+        ))
+    })?;
+    for &s in mono {
+        stereo.push(s);
+        stereo.push(s);
     }
-    let target = if is_hard_slice {
-        32
-    } else {
-        ((0.015 * sr_f) as usize).max(32)
-    };
-    let fade_len = target.min(total_frames / 4).max(2);
-    apply_stereo_boundary_fadeout(stereo, fade_len, 1.5);
+    Ok(stereo)
 }
 
 pub(super) fn apply_render_boundary_fade_mono(mono: &mut [f32], sr_f: f64, is_hard_slice: bool) {

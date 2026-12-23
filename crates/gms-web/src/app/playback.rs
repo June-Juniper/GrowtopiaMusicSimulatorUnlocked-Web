@@ -1,6 +1,6 @@
 //! Web Audio playback orchestration, playhead tracking, and click auditioning.
 
-use gms_audio::render::{try_render_gmsf_grid, try_render_gmsu_events_with_timeline};
+use gms_audio::render::{try_render_gmsf_grid_mono, try_render_gmsu_events_mono_with_timeline};
 use gms_core_public::codecs::unroll::{
     build_unrolled_tempo_project, compute_unrolled_gmsu_span_sec,
 };
@@ -29,7 +29,7 @@ impl GmsWebStudioApp {
                 } else {
                     None
                 };
-                let (rendered, col_timeline) = match try_render_gmsu_events_with_timeline(
+                let (rendered, col_timeline) = match try_render_gmsu_events_mono_with_timeline(
                     &self.doc.project,
                     &eng.bank,
                     start_tick,
@@ -65,8 +65,8 @@ impl GmsWebStudioApp {
                 self.playback.playback_timeline_cols = col_timeline;
                 self.playback.playback_unrolled_tempo_proj = unrolled_tempo_proj;
                 self.playback.playback_step_ticks = st;
-                match eng.play_stereo_f32(
-                    &rendered.stereo_interleaved,
+                match eng.play_mono_f32(
+                    &rendered.mono,
                     rendered.sample_rate,
                     origin_sec,
                     self.playback.loop_playback,
@@ -110,7 +110,7 @@ impl GmsWebStudioApp {
                     }
                 }
                 let mut eng = self.audio.borrow_mut();
-                let rendered = match try_render_gmsf_grid(&gmsf, &eng.bank, start_col) {
+                let rendered = match try_render_gmsf_grid_mono(&gmsf, &eng.bank, start_col) {
                     Ok(r) => r,
                     Err(e) => {
                         self.ui.status_text = format!("Playback error: {e}");
@@ -123,8 +123,8 @@ impl GmsWebStudioApp {
                 self.doc.gmsf_playback_bpm = gmsf.bpm.clamp(1, 1000);
                 self.playback.playback_timeline_cols = rendered.col_timeline;
                 self.playback.playback_unrolled_tempo_proj = None;
-                match eng.play_stereo_f32(
-                    &rendered.stereo_interleaved,
+                match eng.play_mono_f32(
+                    &rendered.mono,
                     rendered.sample_rate,
                     0.0,
                     self.playback.loop_playback,

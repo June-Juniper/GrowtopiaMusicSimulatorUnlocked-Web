@@ -1482,3 +1482,225 @@ fn action_save_gear_slots_saves_musical_slots_strips_invalid_updates_raw_midi_an
     assert_eq!(app.note_panel.gear_slots[4], (0, 0));
     assert_eq!(app.ui.status_text, "Saved 5-slot AudioGear rack.");
 }
+
+#[test]
+fn gmsf_compressed_empty_repeats_maps_hit_test_draw_marquee_and_erase_coordinates() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    let st = 120u32;
+    app.timing_panel.q_step_ticks = st;
+    app.timing_panel.q_empty_repeats = true;
+    // Notes at source col 0 (tick 0) and source col 10 (tick 1200) on row 6.
+    // Source cols 1..10 are 9 empty columns -> 8 collapsed into 2 synthetic repeat cols (1, 2),
+    // 1 leftover empty col (rendered col 3 -> source col 9), then note 2 at rendered col 4 -> source col 10.
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        st as i64,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        (10 * st) as i64,
+        st as i64,
+        0,
+        1,
+        6,
+        100,
+        62,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.duration_ticks = 11 * st;
+    app.mark_project_mutated();
+    app.sync_ui_from_project();
+
+    app.tools.vp.view_mode = SequencerViewMode::Gmsf;
+    app.tools.vp.sidebar_width = 50.0;
+    app.tools.vp.header_height = 24.0;
+    app.tools.vp.row_height = 28.0;
+    app.tools.vp.pixels_per_col = 28.0;
+    app.tools.vp.scroll_x_units = 0.0;
+    app.tools.vp.scroll_y_px = 0.0;
+
+    let render_data = app.build_render_data();
+    let piano_cells: Vec<u32> = render_data
+        .gmsf_cells
+        .iter()
+        .filter(|c| {
+            c.row_y == 6
+                && matches!(
+                    c.kind,
+                    gms_renderer::sequencer::RenderEventKind::Note { note_id: 1, .. }
+                )
+        })
+        .map(|c| c.col)
+        .collect();
+    assert_eq!(
+        piano_cells,
+        vec![0, 4],
+        "col 10 should render at compressed col 4"
+    );
+
+    let col_map = app
+        .doc
+        .gmsf_col_map
+        .as_ref()
+        .expect("compressed column map should be populated");
+    assert_eq!(
+        col_map.compressed_to_source_col,
+        vec![Some(0), None, None, Some(9), Some(10)]
+    );
+    assert_eq!(col_map.source_to_compressed(0), 0);
+    assert_eq!(col_map.source_to_compressed(10), 4);
+    assert_eq!(col_map.compressed_to_source(5), Some(11));
+    assert_eq!(col_map.compressed_range_to_source_bounds(4, 4), (10, 10));
+
+    let vp_snap = app.tools.vp.clone();
+    let y_row6 = vp_snap.row_to_y(6) + vp_snap.row_height * 0.5;
+    let x_for_col = |c: u32| vp_snap.col_to_x(c as f32) + vp_snap.pixels_per_col * 0.5;
+
+    // 1. Hit-testing at rendered col 0 and rendered col 4 lands on exact events 0 and 1.
+    assert_eq!(
+        app.hit_test_event(Pos2::new(x_for_col(0), y_row6), 2.0),
+        Some((0, false))
+    );
+    assert_eq!(
+        app.hit_test_event(Pos2::new(x_for_col(4), y_row6), 2.0),
+        Some((1, false))
+    );
+    // Uncompressed col 10 and synthetic repeat cols 1..=2 do not hit any event.
+    assert_eq!(
+        app.hit_test_event(Pos2::new(x_for_col(10), y_row6), 2.0),
+        None
+    );
+    assert_eq!(
+        app.hit_test_event(Pos2::new(x_for_col(1), y_row6), 2.0),
+        None
+    );
+    assert_eq!(
+        app.hit_test_event(Pos2::new(x_for_col(2), y_row6), 2.0),
+        None
+    );
+
+    // 2. Marquee over rendered col 4 selects event 1.
+    let m0 = Pos2::new(
+        app.tools.vp.col_to_x(4.0) + 2.0,
+        app.tools.vp.row_to_y(6) + 2.0,
+    );
+    let m1 = Pos2::new(
+        app.tools.vp.col_to_x(4.0) + app.tools.vp.pixels_per_col - 2.0,
+        app.tools.vp.row_to_y(6) + app.tools.vp.row_height - 2.0,
+    );
+    app.sel.drag_op = super::DragOperation::Marquee {
+        origin_local: m0,
+        current_local: m0,
+    };
+    app.handle_primary_drag(m1, m1, 600.0, 2.0);
+    assert_eq!(app.sel.multi_indices, vec![1]);
+    app.finish_drag_op();
+
+    // 3. Drawing on synthetic repeat cols 1 and 2 is safely ignored.
+    app.tools.tool = StudioTool::Draw;
+    app.tools.active_note_id = 1;
+    let before_count = app.doc.project.events.len();
+    for synth_col in [1u32, 2u32] {
+        let p = Pos2::new(x_for_col(synth_col), y_row6);
+        app.handle_primary_press(p, p, 0, 6, Modifiers::NONE, 2.0);
+        app.finish_drag_op();
+    }
+    assert_eq!(
+        app.doc.project.events.len(),
+        before_count,
+        "synthetic repeat columns must ignore draw clicks"
+    );
+
+    // 4. Drawing on real compressed col 3 (maps to source col 9) places a note at tick 9 * st.
+    let p_col3 = Pos2::new(x_for_col(3), y_row6);
+    app.handle_primary_press(p_col3, p_col3, 0, 6, Modifiers::NONE, 2.0);
+    app.finish_drag_op();
+    assert_eq!(app.doc.project.events.len(), before_count + 1);
+    assert_eq!(app.doc.project.events.last().unwrap().tick, 9 * st);
+
+    // 5. Erasing at rendered col 4 (source col 10) removes the tick 1200 event.
+    // (Note: placing at source col 9 still leaves cols 1..9 = 8 empty cols -> 2 synthetic cols,
+    // so source col 9 is rendered at col 3 and source col 10 is still rendered at col 4.)
+    let erased = app.erase_event_at(Pos2::new(x_for_col(4), y_row6), 2.0, false);
+    assert!(erased.is_some());
+    assert_eq!(erased.unwrap().1.tick, 10 * st);
+}
+
+#[test]
+fn gmsf_compressed_empty_repeats_spatial_index_hits_events_after_rest() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    let st = 120u32;
+    app.timing_panel.q_step_ticks = st;
+    app.timing_panel.q_empty_repeats = true;
+
+    // Populate > SPATIAL_INDEX_THRESHOLD (256) events in cols 0..30, leave cols 30..40 empty,
+    // then place a target event at source col 40 on row 6.
+    for i in 0..270usize {
+        app.doc.project.events.push(GMSUEvent::new(
+            ((i % 30) as u32 * st) as i64,
+            st as i64,
+            0,
+            1,
+            (i % STAFF_ROWS) as i32,
+            100,
+            60,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    let target_idx = app.doc.project.events.len();
+    app.doc.project.events.push(GMSUEvent::new(
+        (40 * st) as i64,
+        st as i64,
+        0,
+        1,
+        6,
+        100,
+        64,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.duration_ticks = 41 * st;
+    app.mark_project_mutated();
+    app.sync_ui_from_project();
+
+    app.tools.vp.view_mode = SequencerViewMode::Gmsf;
+    app.tools.vp.sidebar_width = 50.0;
+    app.tools.vp.header_height = 24.0;
+    app.tools.vp.row_height = 28.0;
+    app.tools.vp.pixels_per_col = 28.0;
+    app.tools.vp.scroll_x_units = 0.0;
+    app.tools.vp.scroll_y_px = 0.0;
+
+    let _ = app.build_render_data();
+    let rendered_col = app
+        .doc
+        .gmsf_col_map
+        .as_ref()
+        .unwrap()
+        .source_to_compressed(40) as u32;
+    assert!(
+        rendered_col < 40,
+        "10 empty cols should compress col 40 to < 40 (got {rendered_col})"
+    );
+
+    let y_row6 = app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5;
+    let x_target = app.tools.vp.col_to_x(rendered_col as f32) + app.tools.vp.pixels_per_col * 0.5;
+    assert_eq!(
+        app.hit_test_event(Pos2::new(x_target, y_row6), 2.0),
+        Some((target_idx, false))
+    );
+}

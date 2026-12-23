@@ -10,7 +10,7 @@ use crate::models::cells::is_musical_note_id;
 pub use crate::registry::intern_instrument_key;
 use crate::registry::{
     choose_pitch_candidate, compute_raw_midi_for_cell, default_base_midi_for_key,
-    default_base_midi_map, instrument_key_to_index, instrument_pitch_lookup,
+    default_base_midi_map, instrument_key_to_index, instrument_pitch_lookup, remap_gm_drum_to_gt,
     resolve_base_midi_table, static_instrument_key, PitchCandidate, DRUM_MIDI_NOTES,
     DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START,
     STAFF_ROWS,
@@ -559,7 +559,7 @@ impl GMSUProject {
     pub fn remap_all_pitches(&mut self, base_midi_mode: &str) -> usize {
         self.remap_all_pitches_with(
             base_midi_mode,
-            |raw_midi| raw_midi,
+            |raw_midi| remap_gm_drum_to_gt(raw_midi as i32),
             |_key, _midis, _pmap, default_base| default_base,
         )
     }

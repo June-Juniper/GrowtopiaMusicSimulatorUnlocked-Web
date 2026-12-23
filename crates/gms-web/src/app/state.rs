@@ -7,7 +7,7 @@ use gms_core_public::models::gmsu::GMSUProject;
 use gms_core_public::registry::{MAX_GEAR_SLOTS, STAFF_ROWS};
 use gms_renderer::sequencer::{SequencerRenderData, SequencerViewMode};
 
-use super::projection::build_gmsf_grid_from_project_with_opts;
+use super::projection::build_gmsf_grid_with_col_map_opts;
 use super::{
     ArcRenderCache, DocumentSpatialIndex, DocumentState, DragOperation, EditorToolState,
     GmsWebStudioApp, NoteSongPanelState, TimingGridPanelState, UndoEntry, UndoSnapshot,
@@ -51,7 +51,7 @@ pub(super) fn ensure_gmsf_cache_for<'a>(
     if doc.gmsf_dirty || doc.gmsf_cache.is_none() {
         let st = active_step_ticks_from(&doc.project, timing.q_step_ticks);
         let cols = total_project_cols_cached(doc, st);
-        let gmsf = build_gmsf_grid_from_project_with_opts(
+        let (gmsf, col_map) = build_gmsf_grid_with_col_map_opts(
             &doc.project,
             st,
             cols,
@@ -60,6 +60,7 @@ pub(super) fn ensure_gmsf_cache_for<'a>(
             timing.q_empty_repeats,
         )?;
         doc.gmsf_cache = Some(gmsf);
+        doc.gmsf_col_map = col_map;
         doc.gmsf_dirty = false;
     }
     Ok(doc.gmsf_cache.as_ref().unwrap())
@@ -113,6 +114,7 @@ pub(super) fn mark_project_mutated_fields(
     *busy_api = false;
     doc.is_dirty = true;
     doc.gmsf_dirty = true;
+    doc.gmsf_col_map = None;
     doc.cols_cache_valid = false;
     doc.spatial_index = None;
     tools.render_cache = None;
@@ -187,6 +189,9 @@ impl GmsWebStudioApp {
     pub(super) fn sync_ui_from_project(&mut self) {
         self.doc.cols_cache_valid = false;
         self.doc.spatial_index = None;
+        if self.doc.gmsf_dirty {
+            self.doc.gmsf_col_map = None;
+        }
         self.note_panel.ui_bpm = self.doc.project.bpm;
         self.note_panel.ui_ppqn = self.doc.project.ppqn;
         self.note_panel.ui_vel_tol = self.doc.project.vel_tolerance;
@@ -230,6 +235,7 @@ impl GmsWebStudioApp {
 
     pub(super) fn bump_project_epoch(&mut self) {
         self.doc.project_epoch = self.doc.project_epoch.wrapping_add(1);
+        self.doc.gmsf_col_map = None;
         self.ui.busy_api = false;
     }
 
@@ -451,8 +457,8 @@ impl GmsWebStudioApp {
         }
         let st = self.active_step_ticks().max(1);
         let total_cols = self.total_project_cols();
-        let range_start_col = self.sel.range_start_tick / st;
-        let range_end_col = self
+        let mut range_start_col = self.sel.range_start_tick / st;
+        let mut range_end_col = self
             .sel
             .range_end_tick
             .div_ceil(st)
@@ -465,12 +471,33 @@ impl GmsWebStudioApp {
                 ..Default::default()
             };
             match ensure_gmsf_cache_for(&mut self.doc, &self.timing_panel) {
-                Ok(gmsf) => {
-                    d.populate_from_gmsf(
-                        gmsf,
-                        self.sel.selected_gmsf_cell,
-                        &self.sel.multi_gmsf_cells,
-                    );
+                Ok(_) => {
+                    let gmsf = self.doc.gmsf_cache.as_ref().unwrap();
+                    let col_map = self.doc.gmsf_col_map.as_ref();
+                    let mapped_sel = self.sel.selected_gmsf_cell.map(|(r, c)| {
+                        let mapped_c = col_map
+                            .map(|m| m.source_to_compressed(c as usize) as u32)
+                            .unwrap_or(c);
+                        (r, mapped_c)
+                    });
+                    let mapped_multi: Vec<(u8, u32)> = if let Some(m) = col_map {
+                        self.sel
+                            .multi_gmsf_cells
+                            .iter()
+                            .map(|&(r, c)| (r, m.source_to_compressed(c as usize) as u32))
+                            .collect()
+                    } else {
+                        self.sel.multi_gmsf_cells.clone()
+                    };
+                    if let Some(m) = col_map {
+                        let mapped_start = m.source_to_compressed(range_start_col as usize) as u32;
+                        let mapped_end =
+                            m.source_to_compressed(range_end_col.saturating_sub(1) as usize) as u32
+                                + 1;
+                        range_start_col = mapped_start;
+                        range_end_col = mapped_end.max(mapped_start + 1);
+                    }
+                    d.populate_from_gmsf(gmsf, mapped_sel, &mapped_multi);
                     d
                 }
                 Err(msg) => {

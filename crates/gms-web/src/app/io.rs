@@ -1,7 +1,8 @@
 //! File open/save/export, drag-and-drop file handling, and AppSettings application.
 
-use gms_audio::export::{encode_flac_stereo_f32, encode_wav_stereo_f32};
-use gms_audio::render::{try_render_gmsf_grid, try_render_gmsu_events};
+use gms_audio::export::encode_flac_mono_as_stereo_f32;
+use gms_audio::render::{try_render_gmsf_grid_mono, try_render_gmsu_events_mono};
+use gms_audio::riff::try_mono_f32_to_stereo_wav_bytes;
 use gms_core_public::codecs::gmsf_io::{parse_gmsf_bytes, serialize_gmsf_project};
 use gms_core_public::codecs::gmsu_io::{parse_gmsu_bytes, serialize_gmsu_bytes};
 use gms_core_public::codecs::smf::{gmsf_to_midi_bytes, gmsu_to_midi_bytes};
@@ -267,18 +268,23 @@ impl GmsWebStudioApp {
 
     pub(super) fn action_export_audio(&mut self, is_flac: bool) {
         let st = self.active_step_ticks();
-        let (stereo, sr) = match self.tools.vp.view_mode {
+        let (mono, sr) = match self.tools.vp.view_mode {
             SequencerViewMode::Gmsu => {
                 let eng = self.audio.borrow();
-                let r =
-                    match try_render_gmsu_events(&self.doc.project, &eng.bank, 0, None, Some(st)) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            self.ui.status_text = format!("Audio export failed: {e}");
-                            return;
-                        }
-                    };
-                (r.stereo_interleaved, r.sample_rate)
+                let r = match try_render_gmsu_events_mono(
+                    &self.doc.project,
+                    &eng.bank,
+                    0,
+                    None,
+                    Some(st),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.ui.status_text = format!("Audio export failed: {e}");
+                        return;
+                    }
+                };
+                (r.mono, r.sample_rate)
             }
             SequencerViewMode::Gmsf => {
                 let gmsf = match self.ensure_gmsf_cache() {
@@ -289,21 +295,21 @@ impl GmsWebStudioApp {
                     }
                 };
                 let eng = self.audio.borrow();
-                let r = match try_render_gmsf_grid(&gmsf, &eng.bank, 0) {
+                let r = match try_render_gmsf_grid_mono(&gmsf, &eng.bank, 0) {
                     Ok(r) => r,
                     Err(e) => {
                         self.ui.status_text = format!("Audio export failed: {e}");
                         return;
                     }
                 };
-                (r.stereo_interleaved, r.sample_rate)
+                (r.mono, r.sample_rate)
             }
         };
 
         let encoded = if is_flac {
-            encode_flac_stereo_f32(&stereo, sr)
+            encode_flac_mono_as_stereo_f32(&mono, sr)
         } else {
-            encode_wav_stereo_f32(&stereo, sr)
+            try_mono_f32_to_stereo_wav_bytes(&mono, sr)
         };
         let ext = if is_flac { "flac" } else { "wav" };
         let mime = if is_flac { "audio/flac" } else { "audio/wav" };

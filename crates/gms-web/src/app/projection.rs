@@ -114,10 +114,85 @@ pub(super) fn place_note_into_grid_column(
     }
 }
 
-pub(super) fn compress_grid_empty_repeats(grid: Vec<Vec<Cell>>) -> (Vec<Vec<Cell>>, usize) {
+/// Bidirectional column index mapping between a canonical uncompressed GMSF grid
+/// and a rendered grid whose long empty rests were collapsed by `compress_grid_empty_repeats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GmsfColumnMap {
+    /// For each rendered (compressed) column index:
+    /// - `Some(src_col)` if the column maps 1:1 to source column `src_col`.
+    /// - `None` if the column is a synthetic repeat-marker column (`|:` or `:|`).
+    pub compressed_to_source_col: Vec<Option<usize>>,
+    /// For each canonical source column index: the rendered (compressed) column index.
+    /// Source columns collapsed into a synthetic repeat pair map to its `|:` start column.
+    pub source_to_compressed_col: Vec<usize>,
+}
+
+impl GmsfColumnMap {
+    pub(super) fn identity(cols: usize) -> Self {
+        Self {
+            compressed_to_source_col: (0..cols).map(Some).collect(),
+            source_to_compressed_col: (0..cols).collect(),
+        }
+    }
+
+    /// Maps a rendered (compressed) column index to its canonical source column index.
+    /// Returns `None` if `compressed_col` is a synthetic repeat-marker column (`|:` or `:|`).
+    #[inline]
+    pub(super) fn compressed_to_source(&self, compressed_col: usize) -> Option<usize> {
+        if let Some(&mapped) = self.compressed_to_source_col.get(compressed_col) {
+            mapped
+        } else {
+            let extra = compressed_col - self.compressed_to_source_col.len();
+            Some(self.source_to_compressed_col.len().saturating_add(extra))
+        }
+    }
+
+    /// Maps a canonical source column index to its rendered (compressed) column index.
+    #[inline]
+    pub(super) fn source_to_compressed(&self, source_col: usize) -> usize {
+        if let Some(&mapped) = self.source_to_compressed_col.get(source_col) {
+            mapped
+        } else {
+            let extra = source_col - self.source_to_compressed_col.len();
+            self.compressed_to_source_col.len().saturating_add(extra)
+        }
+    }
+
+    /// Maps an inclusive rendered (compressed) column range `[c_min, c_max]` to an inclusive
+    /// bounding range of canonical source columns `(src_min, src_max)` for spatial-index search.
+    pub(super) fn compressed_range_to_source_bounds(
+        &self,
+        c_min: usize,
+        c_max: usize,
+    ) -> (usize, usize) {
+        let comp_len = self.compressed_to_source_col.len();
+        let src_len = self.source_to_compressed_col.len();
+        if comp_len == 0 || src_len == 0 {
+            return (c_min, c_max);
+        }
+        let src_min = if c_min < comp_len {
+            self.source_to_compressed_col
+                .partition_point(|&c| c < c_min)
+        } else {
+            src_len.saturating_add(c_min - comp_len)
+        };
+        let src_max = if c_max < comp_len {
+            self.source_to_compressed_col
+                .partition_point(|&c| c <= c_max)
+                .saturating_sub(1)
+        } else {
+            src_len.saturating_add(c_max - comp_len)
+        };
+        (src_min.min(src_max), src_max)
+    }
+}
+
+pub(super) fn compress_grid_empty_repeats(
+    grid: Vec<Vec<Cell>>,
+) -> (Vec<Vec<Cell>>, usize, GmsfColumnMap) {
     let width = grid.first().map(|r| r.len()).unwrap_or(0);
     if width == 0 {
-        return (grid, 0);
+        return (grid, 0, GmsfColumnMap::identity(0));
     }
     let mut occupied_repeat_rows = BTreeSet::new();
     for (r, row_cells) in grid.iter().enumerate().take(STAFF_ROWS) {
@@ -135,9 +210,14 @@ pub(super) fn compress_grid_empty_repeats(grid: Vec<Vec<Cell>>) -> (Vec<Vec<Cell
     let is_col_empty = |c: usize| -> bool { (0..STAFF_ROWS).all(|r| grid[r][c].id() == 0) };
 
     let mut out_cols: Vec<Vec<Cell>> = Vec::with_capacity(width);
+    let mut compressed_to_source_col: Vec<Option<usize>> = Vec::with_capacity(width);
+    let mut source_to_compressed_col: Vec<usize> = vec![0; width];
     let mut x = 0usize;
     while x < width {
         if !is_col_empty(x) {
+            let out_c = out_cols.len();
+            source_to_compressed_col[x] = out_c;
+            compressed_to_source_col.push(Some(x));
             out_cols.push((0..STAFF_ROWS).map(|r| grid[r][x]).collect());
             x += 1;
             continue;
@@ -146,6 +226,7 @@ pub(super) fn compress_grid_empty_repeats(grid: Vec<Vec<Cell>>) -> (Vec<Vec<Cell
         while x < width && is_col_empty(x) {
             x += 1;
         }
+        let mut cur_src = run_start;
         let mut rem = x - run_start;
         if x < width && !avail_rows.is_empty() {
             while rem >= 4 {
@@ -166,20 +247,39 @@ pub(super) fn compress_grid_empty_repeats(grid: Vec<Vec<Cell>>) -> (Vec<Vec<Cell
                     col_start[r_idx] = Cell::Note(ID_REPEAT_START);
                     col_end[r_idx] = Cell::Note(ID_REPEAT_END);
                 }
+                let out_c = out_cols.len();
+                for slot in source_to_compressed_col
+                    .iter_mut()
+                    .skip(cur_src)
+                    .take(chunk)
+                {
+                    *slot = out_c;
+                }
+                compressed_to_source_col.push(None);
+                compressed_to_source_col.push(None);
                 out_cols.push(col_start);
                 out_cols.push(col_end);
+                cur_src += chunk;
                 rem -= chunk;
             }
         }
         for _ in 0..rem {
+            let out_c = out_cols.len();
+            source_to_compressed_col[cur_src] = out_c;
+            compressed_to_source_col.push(Some(cur_src));
             out_cols.push(vec![Cell::Note(0); STAFF_ROWS]);
+            cur_src += 1;
         }
     }
     let new_width = out_cols.len().max(1);
     let new_grid = (0..STAFF_ROWS)
         .map(|r| (0..new_width).map(|c| out_cols[c][r]).collect())
         .collect();
-    (new_grid, new_width)
+    let col_map = GmsfColumnMap {
+        compressed_to_source_col,
+        source_to_compressed_col,
+    };
+    (new_grid, new_width, col_map)
 }
 
 #[cfg(test)]
@@ -191,6 +291,7 @@ pub(super) fn build_gmsf_grid_from_project(
     build_gmsf_grid_from_project_with_opts(project, step_ticks, cols_u32, "round", "off", false)
 }
 
+#[cfg(test)]
 pub(super) fn build_gmsf_grid_from_project_with_opts(
     project: &GMSUProject,
     step_ticks: u32,
@@ -199,6 +300,25 @@ pub(super) fn build_gmsf_grid_from_project_with_opts(
     sustain_roll: &str,
     compress_empty_repeats: bool,
 ) -> Result<GMSFProject, String> {
+    build_gmsf_grid_with_col_map_opts(
+        project,
+        step_ticks,
+        cols_u32,
+        quant_mode,
+        sustain_roll,
+        compress_empty_repeats,
+    )
+    .map(|(gmsf, _)| gmsf)
+}
+
+pub(super) fn build_gmsf_grid_with_col_map_opts(
+    project: &GMSUProject,
+    step_ticks: u32,
+    cols_u32: u32,
+    quant_mode: &str,
+    sustain_roll: &str,
+    compress_empty_repeats: bool,
+) -> Result<(GMSFProject, Option<GmsfColumnMap>), String> {
     let st = step_ticks.max(1);
     let cols = cols_u32 as usize;
     if cols > MAX_GMSF_CACHE_COLS {
@@ -395,20 +515,24 @@ pub(super) fn build_gmsf_grid_from_project_with_opts(
         }
     }
 
-    let (final_grid, final_cols) = if compress_empty_repeats {
-        compress_grid_empty_repeats(grid)
+    let (final_grid, final_cols, col_map) = if compress_empty_repeats {
+        let (g, w, map) = compress_grid_empty_repeats(grid);
+        (g, w, Some(map))
     } else {
-        (grid, cols)
+        (grid, cols, None)
     };
 
-    Ok(GMSFProject {
-        ver: 1,
-        magic: 0x0500,
-        audio_gear_id: project.audio_gear_id,
-        bpm: project.bpm,
-        columns: final_cols,
-        rows: STAFF_ROWS,
-        grid: final_grid,
-        metadata: project.metadata.clone(),
-    })
+    Ok((
+        GMSFProject {
+            ver: 1,
+            magic: 0x0500,
+            audio_gear_id: project.audio_gear_id,
+            bpm: project.bpm,
+            columns: final_cols,
+            rows: STAFF_ROWS,
+            grid: final_grid,
+            metadata: project.metadata.clone(),
+        },
+        col_map,
+    ))
 }

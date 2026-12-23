@@ -634,3 +634,144 @@ fn r2_gmsf_column_major_order_and_binary_search_culling_parity() {
     build_sequencer_batches(w, 520.0, &vp, &data, &mut atlas, &mut batch);
     assert_eq!(batch.layers[1].quads.len(), expected_visible_count);
 }
+
+#[test]
+fn mid_batch_atlas_growth_rebuilds_text_uvs_to_post_growth_coordinates() {
+    use super::batch::{build_static_sequencer_batches, SequencerBatchScratch};
+
+    let defs = egui::FontDefinitions::default();
+    let hack_bytes: &[u8] = defs
+        .font_data
+        .get("Hack")
+        .map(|d| d.font.as_ref())
+        .expect("embedded Hack font");
+    let ubuntu_bytes: &[u8] = defs
+        .font_data
+        .get("Ubuntu-Light")
+        .map(|d| d.font.as_ref())
+        .unwrap_or(hack_bytes);
+
+    // Start at the minimum 256x256 atlas with high DPR so distinct ruler/note/sidebar/HUD glyphs
+    // overflow 256x256 and trigger grow_atlas() mid-batch.
+    let mut atlas =
+        GlyphAtlas::from_font_bytes(ubuntu_bytes, hack_bytes, 256).expect("small atlas init");
+    atlas.set_dpr(3.0);
+    assert_eq!(atlas.atlas_size(), 256);
+    let gen_before = atlas.generation();
+
+    let mut vp = SequencerViewportState {
+        page_mode_100: true,
+        playhead_unit: Some(120.0),
+        hover_row: Some(3),
+        hover_col: Some(2),
+        show_gpu_hud: true,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+
+    let data = SequencerRenderData {
+        gmsu_events: vec![
+            SequencerEventItem {
+                tick: 0,
+                duration_ticks: 240,
+                row_y: 1,
+                vol_pct: 100,
+                kind: RenderEventKind::from_note_id(1, 0),
+                is_primary_selected: true,
+                is_multi_selected: false,
+            },
+            SequencerEventItem {
+                tick: 240,
+                duration_ticks: 240,
+                row_y: 5,
+                vol_pct: 80,
+                kind: RenderEventKind::from_note_id(15, 4),
+                is_primary_selected: false,
+                is_multi_selected: false,
+            },
+        ],
+        total_project_cols: 32,
+        target_cols: 295,
+        world_limit_cols: 400,
+        adapter_name: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()"
+            .to_string(),
+        ..Default::default()
+    };
+
+    let mut scratch = SequencerBatchScratch::default();
+    let mut batch_grown = SequencerBatch::default();
+    build_static_sequencer_batches(
+        1280.0,
+        520.0,
+        &vp,
+        &data,
+        &mut atlas,
+        &mut scratch,
+        &mut batch_grown,
+    );
+
+    // Confirm grow_atlas() actually fired mid-batch and text was emitted across multiple layers.
+    assert!(
+        atlas.atlas_size() > 256,
+        "expected atlas to grow beyond 256, got {}",
+        atlas.atlas_size()
+    );
+    let gen_after = atlas.generation();
+    assert!(
+        gen_after > gen_before,
+        "expected atlas generation to advance during batch build"
+    );
+    assert!(
+        !batch_grown.layers[0].texts.is_empty(),
+        "expected Layer 0 ruler text before mid-batch growth"
+    );
+    assert!(
+        !batch_grown.layers[3].texts.is_empty(),
+        "expected Layer 3 sidebar/HUD text"
+    );
+
+    // Build a reference batch on the already-grown atlas (no further growth) and assert every
+    // emitted TextInstance matches post-growth coordinates exactly.
+    let mut batch_ref = SequencerBatch::default();
+    build_static_sequencer_batches(
+        1280.0,
+        520.0,
+        &vp,
+        &data,
+        &mut atlas,
+        &mut scratch,
+        &mut batch_ref,
+    );
+    assert_eq!(
+        atlas.generation(),
+        gen_after,
+        "reference pass must not grow atlas again"
+    );
+
+    for layer in 0..4 {
+        assert_eq!(
+            batch_grown.layers[layer].texts.len(),
+            batch_ref.layers[layer].texts.len(),
+            "layer {layer} text count mismatch"
+        );
+        for (idx, (got, expected)) in batch_grown.layers[layer]
+            .texts
+            .iter()
+            .zip(batch_ref.layers[layer].texts.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                got.uv_rect, expected.uv_rect,
+                "layer {layer} glyph {idx} uv_rect stale after mid-batch grow_atlas"
+            );
+            assert_eq!(
+                got.rect, expected.rect,
+                "layer {layer} glyph {idx} rect mismatch"
+            );
+            assert_eq!(
+                got.color, expected.color,
+                "layer {layer} glyph {idx} color mismatch"
+            );
+        }
+    }
+}

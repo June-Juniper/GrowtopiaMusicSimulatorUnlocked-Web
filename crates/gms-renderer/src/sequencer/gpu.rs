@@ -729,6 +729,8 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
             res.scratch_batch = batch;
 
             // Refresh static_key with post-build atlas_generation in case building grew the atlas.
+            // (`build_static_sequencer_batches` rebuilds once on generation change so all emitted
+            // TextInstance UVs already match this post-growth atlas.)
             let final_static_key = StaticBatchKey::from_inputs(
                 w,
                 h,
