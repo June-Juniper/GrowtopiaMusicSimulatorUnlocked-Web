@@ -1,11 +1,12 @@
 //! Studio modal dialogs: 6-tab Preferences, New Song / Sheet, Song Health Check,
-//! Shortcuts Guide, and Server Connection Settings.
+//! Shortcuts Guide, Server Connection Settings, and Quickstart Tutorial.
 
 mod health_check;
 mod preferences;
 mod simple;
 #[cfg(test)]
 mod tests;
+mod tutorial;
 
 use gms_core_public::models::gmsu::GMSUProject;
 use gms_core_public::settings::AppSettings;
@@ -15,6 +16,7 @@ pub(crate) use preferences::parse_settings_json_bytes;
 use preferences::PreferencesDialogState;
 use simple::ApiConfigDialogState;
 pub use simple::NewSongDialogState;
+pub use tutorial::{TutorialDialogState, TutorialLiveState};
 
 #[derive(Default)]
 pub struct StudioDialogs {
@@ -25,6 +27,7 @@ pub struct StudioDialogs {
     pub shortcuts_open: bool,
     pub api_config: ApiConfigDialogState,
     pub about_open: bool,
+    pub tutorial: TutorialDialogState,
 }
 
 /// Actions emitted by dialogs to `GmsWebStudioApp`.
@@ -37,6 +40,7 @@ pub enum DialogAction {
     TriggerLoadSampleZip,
     RetryLoadDefaultSamples,
     OpenLegalModal,
+    SetTutorialSeen(bool),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -51,6 +55,8 @@ pub fn show_dialogs(
     sample_has_error: bool,
     active_adapter: &str,
     imported_settings_slot: &std::rc::Rc<std::cell::RefCell<Option<Result<AppSettings, String>>>>,
+    tutorial_live: TutorialLiveState,
+    is_compact: bool,
 ) -> Vec<DialogAction> {
     let mut actions = Vec::new();
 
@@ -89,6 +95,13 @@ pub fn show_dialogs(
     simple::show_shortcuts_dialog(ctx, &mut dialogs.shortcuts_open);
     simple::show_api_config_dialog(ctx, &mut dialogs.api_config, &mut actions);
     simple::show_about_dialog(ctx, &mut dialogs.about_open, &mut actions);
+    tutorial::show_tutorial_dialog(
+        ctx,
+        &mut dialogs.tutorial,
+        tutorial_live,
+        is_compact,
+        &mut actions,
+    );
 
     actions
 }

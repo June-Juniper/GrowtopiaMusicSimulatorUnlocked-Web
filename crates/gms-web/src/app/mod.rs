@@ -34,12 +34,14 @@ use gms_renderer::theme::{apply_theme, ThemeMode};
 use crate::api::{
     ApiClient, AutoSweepResponse, BundleResponse, CompactTrackResultDto, GrooveResponse,
 };
-use crate::dialogs::{show_dialogs, DialogAction, NewSongDialogState, StudioDialogs};
+use crate::dialogs::{
+    show_dialogs, DialogAction, NewSongDialogState, StudioDialogs, TutorialLiveState,
+};
 use crate::legal::{show_legal_modal, LegalDialogState, LegalTab};
 use crate::midi_import::{show_midi_import_dialog, MidiImportState};
 use crate::storage::{
-    load_api_base_url, load_autosave, load_settings, save_api_base_url, save_autosave,
-    AutosaveRecord,
+    load_api_base_url, load_autosave, load_settings, load_tutorial_seen, save_api_base_url,
+    save_autosave, save_tutorial_seen, AutosaveRecord,
 };
 use crate::web_audio::{spawn_load_default_sample_bank, SampleBankStatus, WebAudioEngine};
 
@@ -418,8 +420,15 @@ impl GmsWebStudioApp {
         };
         apply_theme(&cc.egui_ctx, theme);
 
-        let app =
+        let mut app =
             Self::build_initial_state(settings, api, audio, adapter_name, cc.egui_ctx.clone());
+        if !load_tutorial_seen() {
+            app.dialogs.tutorial.open_fresh(
+                app.doc.project.events.len(),
+                app.tools.vp.view_mode,
+                false,
+            );
+        }
         let inbox = app.inbox.clone();
 
         #[cfg(target_arch = "wasm32")]
@@ -758,6 +767,17 @@ impl eframe::App for GmsWebStudioApp {
             self.midi_import = None;
         }
 
+        let is_playing = self.audio.borrow().is_playing();
+        let is_compact = Self::is_compact_layout(ctx);
+        let tutorial_live = TutorialLiveState {
+            event_count: self.doc.project.events.len(),
+            is_playing,
+            view_mode: self.tools.vp.view_mode,
+            midi_import_open: self.midi_import.is_some(),
+            compress_tab_visible: self.ui.right_tab == RightTab::CompressSheet
+                && (!is_compact || self.ui.mobile_inspector_open),
+            health_check_open: self.dialogs.health_check_open,
+        };
         let actions = show_dialogs(
             ctx,
             &mut self.dialogs,
@@ -769,6 +789,8 @@ impl eframe::App for GmsWebStudioApp {
             sample_has_error,
             &self.ui.adapter_name,
             &self.imported_settings_slot,
+            tutorial_live,
+            is_compact,
         );
         for act in actions {
             match act {
@@ -846,6 +868,9 @@ impl eframe::App for GmsWebStudioApp {
                 }
                 DialogAction::OpenLegalModal => {
                     self.legal.open_tab(LegalTab::Notice);
+                }
+                DialogAction::SetTutorialSeen(seen) => {
+                    let _ = save_tutorial_seen(seen);
                 }
             }
         }

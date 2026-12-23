@@ -8,10 +8,23 @@ use gms_renderer::sequencer::SequencerViewMode;
 use gms_renderer::theme::{apply_theme, ThemeMode};
 
 use crate::legal::{show_disclaimer_strip_inline, LegalTab};
-use crate::storage::save_settings;
+use crate::storage::{load_tutorial_seen, save_settings};
 use crate::web_audio::spawn_load_default_sample_bank;
 
 use super::{GmsWebStudioApp, StudioTool};
+
+pub(super) fn paint_tutorial_highlight(ui: &egui::Ui, rect: egui::Rect, active: bool) {
+    if !active {
+        return;
+    }
+    let palette = ThemeMode::from_dark(ui.visuals().dark_mode).palette();
+    ui.painter().rect_stroke(
+        rect.expand(2.0),
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(2.0_f32, palette.compact_fg),
+        egui::StrokeKind::Inside,
+    );
+}
 
 impl GmsWebStudioApp {
     pub(super) fn is_compact_layout(ctx: &egui::Context) -> bool {
@@ -38,7 +51,9 @@ impl GmsWebStudioApp {
         ui: &mut egui::Ui,
         is_narrow: bool,
     ) {
-        ui.menu_button("File", |ui| {
+        let is_compact = Self::is_compact_layout(ctx);
+        let tutorial_step = self.dialogs.tutorial.active_step();
+        let file_resp = ui.menu_button("File", |ui| {
             if ui.button("New Song / Sheet... (Ctrl+N)").clicked() {
                 self.dialogs.new_song.open_with(&self.settings);
                 ui.close_menu();
@@ -82,6 +97,13 @@ impl GmsWebStudioApp {
                 ui.close_menu();
             }
         });
+        paint_tutorial_highlight(
+            ui,
+            file_resp.response.rect,
+            is_compact
+                && ((tutorial_step == Some(3) && !self.dialogs.tutorial.step4_open_done)
+                    || (tutorial_step == Some(4) && !self.dialogs.tutorial.step5_export_done)),
+        );
 
         ui.menu_button("Edit", |ui| {
             if ui
@@ -228,7 +250,11 @@ impl GmsWebStudioApp {
             ui.checkbox(&mut self.tools.audition_on_click, "Hear Clicks");
         });
 
-        ui.menu_button("Help", |ui| {
+        let help_resp = ui.menu_button("Help", |ui| {
+            if ui.button("Quick Tutorial...").clicked() {
+                self.open_quickstart_tutorial();
+                ui.close_menu();
+            }
             if ui.button("Song Health Check...").clicked() {
                 self.dialogs.health_check_open = true;
                 ui.close_menu();
@@ -246,22 +272,42 @@ impl GmsWebStudioApp {
                 ui.close_menu();
             }
         });
+        paint_tutorial_highlight(
+            ui,
+            help_resp.response.rect,
+            tutorial_step == Some(4) && !self.dialogs.tutorial.step5_health_done,
+        );
 
         if is_narrow {
             if ui.button("Legal").clicked() {
                 self.legal.open_tab(LegalTab::Notice);
+            }
+            if ui.button("Tutorial").clicked() {
+                self.open_quickstart_tutorial();
             }
         } else {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("About / License").clicked() {
                     self.legal.open_tab(LegalTab::Notice);
                 }
+                if ui.button("Tutorial").clicked() {
+                    self.open_quickstart_tutorial();
+                }
             });
         }
     }
 
+    fn open_quickstart_tutorial(&mut self) {
+        self.dialogs.tutorial.open_fresh(
+            self.doc.project.events.len(),
+            self.tools.vp.view_mode,
+            !load_tutorial_seen(),
+        );
+    }
+
     pub(super) fn show_toolbar(&mut self, ctx: &egui::Context) {
         let is_compact = Self::is_compact_layout(ctx);
+        let tutorial_step = self.dialogs.tutorial.active_step();
         egui::TopBottomPanel::top("main_toolbar").show(ctx, |ui| {
             if is_compact {
                 let is_very_narrow = ctx.screen_rect().width() < 460.0;
@@ -275,10 +321,9 @@ impl GmsWebStudioApp {
                 }
                 ui.horizontal_wrapped(|ui| {
                     let playing = self.audio.borrow().is_playing();
-                    if ui
-                        .button(if playing { "|| Stop" } else { "|> Play" })
-                        .clicked()
-                    {
+                    let play_resp = ui.button(if playing { "|| Stop" } else { "|> Play" });
+                    paint_tutorial_highlight(ui, play_resp.rect, tutorial_step == Some(1));
+                    if play_resp.clicked() {
                         self.toggle_playback();
                     }
                     if ui
@@ -302,21 +347,22 @@ impl GmsWebStudioApp {
                         (StudioTool::Select, "Select"),
                         (StudioTool::Range, "Range"),
                     ] {
-                        if ui
-                            .selectable_label(self.tools.tool == tool, label)
-                            .clicked()
-                        {
+                        let resp = ui.selectable_label(self.tools.tool == tool, label);
+                        if tool == StudioTool::Draw {
+                            paint_tutorial_highlight(ui, resp.rect, tutorial_step == Some(0));
+                        }
+                        if resp.clicked() {
                             self.set_tool(tool);
                         }
                     }
                     ui.separator();
 
                     let is_gmsu = self.tools.vp.view_mode == SequencerViewMode::Gmsu;
-                    if ui
+                    let view_resp = ui
                         .button(if is_gmsu { "GMSU" } else { "GMSF" })
-                        .on_hover_text("Switch between GMSU Piano Roll and GMSF 14-Row Sheet")
-                        .clicked()
-                    {
+                        .on_hover_text("Switch between GMSU Piano Roll and GMSF 14-Row Sheet");
+                    paint_tutorial_highlight(ui, view_resp.rect, tutorial_step == Some(2));
+                    if view_resp.clicked() {
                         self.toggle_view_mode();
                     }
                     if ui.button("-").on_hover_text("Zoom Out").clicked() {
@@ -331,7 +377,13 @@ impl GmsWebStudioApp {
 
                     ui.toggle_value(&mut self.ui.mobile_edit_bar_open, "Quick Edit")
                         .on_hover_text("Toggle quick edit, nudge & duration buttons");
-                    ui.toggle_value(&mut self.ui.mobile_inspector_open, "Inspector");
+                    let insp_resp =
+                        ui.toggle_value(&mut self.ui.mobile_inspector_open, "Inspector");
+                    paint_tutorial_highlight(
+                        ui,
+                        insp_resp.rect,
+                        tutorial_step == Some(3) && !self.dialogs.tutorial.step4_compress_done,
+                    );
                 });
                 return;
             }
@@ -340,13 +392,19 @@ impl GmsWebStudioApp {
                 if ui.button("New").clicked() {
                     self.dialogs.new_song.open_with(&self.settings);
                 }
-                if ui.button("Open").clicked() {
+                let open_resp = ui.button("Open");
+                paint_tutorial_highlight(
+                    ui,
+                    open_resp.rect,
+                    tutorial_step == Some(3) && !self.dialogs.tutorial.step4_open_done,
+                );
+                if open_resp.clicked() {
                     self.trigger_open_file_dialog(ctx);
                 }
                 if ui.button("Save").clicked() {
                     self.action_save_gmsu();
                 }
-                ui.menu_button("Export", |ui| {
+                let export_resp = ui.menu_button("Export", |ui| {
                     if ui.button("Sheet (.GMSF)").clicked() {
                         self.action_export_gmsf();
                         ui.close_menu();
@@ -364,6 +422,11 @@ impl GmsWebStudioApp {
                         ui.close_menu();
                     }
                 });
+                paint_tutorial_highlight(
+                    ui,
+                    export_resp.response.rect,
+                    tutorial_step == Some(4) && !self.dialogs.tutorial.step5_export_done,
+                );
                 ui.separator();
 
                 if ui
@@ -381,10 +444,14 @@ impl GmsWebStudioApp {
                 ui.separator();
 
                 let is_gmsu = self.tools.vp.view_mode == SequencerViewMode::Gmsu;
-                if ui.selectable_label(is_gmsu, "GMSU").clicked() && !is_gmsu {
+                let gmsu_resp = ui.selectable_label(is_gmsu, "GMSU");
+                paint_tutorial_highlight(ui, gmsu_resp.rect, tutorial_step == Some(2));
+                if gmsu_resp.clicked() && !is_gmsu {
                     self.toggle_view_mode();
                 }
-                if ui.selectable_label(!is_gmsu, "GMSF").clicked() && is_gmsu {
+                let gmsf_resp = ui.selectable_label(!is_gmsu, "GMSF");
+                paint_tutorial_highlight(ui, gmsf_resp.rect, tutorial_step == Some(2));
+                if gmsf_resp.clicked() && is_gmsu {
                     self.toggle_view_mode();
                 }
                 ui.separator();
@@ -395,10 +462,10 @@ impl GmsWebStudioApp {
                 {
                     self.set_tool(StudioTool::Select);
                 }
-                if ui
-                    .selectable_label(self.tools.tool == StudioTool::Draw, "Draw [2]")
-                    .clicked()
-                {
+                let draw_resp =
+                    ui.selectable_label(self.tools.tool == StudioTool::Draw, "Draw [2]");
+                paint_tutorial_highlight(ui, draw_resp.rect, tutorial_step == Some(0));
+                if draw_resp.clicked() {
                     self.set_tool(StudioTool::Draw);
                 }
                 if ui
@@ -462,10 +529,9 @@ impl GmsWebStudioApp {
                 ui.separator();
 
                 let playing = self.audio.borrow().is_playing();
-                if ui
-                    .button(if playing { "|| Pause/Stop" } else { "|> Play" })
-                    .clicked()
-                {
+                let play_resp = ui.button(if playing { "|| Pause/Stop" } else { "|> Play" });
+                paint_tutorial_highlight(ui, play_resp.rect, tutorial_step == Some(1));
+                if play_resp.clicked() {
                     self.toggle_playback();
                 }
                 if ui.button("|> Range").clicked() {

@@ -166,7 +166,8 @@ impl GmsWebStudioApp {
         }
     }
 
-    pub(super) fn trigger_open_file_dialog(&self, ctx: &egui::Context) {
+    pub(super) fn trigger_open_file_dialog(&mut self, ctx: &egui::Context) {
+        self.dialogs.tutorial.mark_open_file_used();
         let inbox = self.inbox.clone();
         let ctx_c = ctx.clone();
         open_file_picker(
@@ -194,6 +195,7 @@ impl GmsWebStudioApp {
 
     pub(super) fn action_save_gmsu(&mut self) {
         let bytes = serialize_gmsu_bytes(&self.doc.project);
+        self.dialogs.tutorial.mark_export_or_save_used();
         let fname = replace_ext(&self.doc.current_path, "gmsu");
         match trigger_file_download(&fname, &bytes, "application/octet-stream") {
             Ok(()) => {
@@ -214,6 +216,7 @@ impl GmsWebStudioApp {
         };
         match serialize_gmsf_project(&gmsf) {
             Ok(bytes) => {
+                self.dialogs.tutorial.mark_export_or_save_used();
                 let fname = replace_ext(&self.doc.current_path, "GMSF");
                 match trigger_file_download(&fname, &bytes, "application/octet-stream") {
                     Ok(()) => {
@@ -248,6 +251,7 @@ impl GmsWebStudioApp {
         };
         match res {
             Ok(bytes) => {
+                self.dialogs.tutorial.mark_export_or_save_used();
                 let fname = replace_ext(&self.doc.current_path, "mid");
                 match trigger_file_download(&fname, &bytes, "audio/midi") {
                     Ok(()) => {
@@ -305,6 +309,7 @@ impl GmsWebStudioApp {
         let mime = if is_flac { "audio/flac" } else { "audio/wav" };
         match encoded {
             Ok(bytes) => {
+                self.dialogs.tutorial.mark_export_or_save_used();
                 let fname = replace_ext(&self.doc.current_path, ext);
                 match trigger_file_download(&fname, &bytes, mime) {
                     Ok(()) => {

@@ -29,10 +29,16 @@ impl GmsWebStudioApp {
                 RightTab::TimingAndGrid,
                 "Timing & Sheet Grid",
             );
-            ui.selectable_value(
+            let compress_resp = ui.selectable_value(
                 &mut self.ui.right_tab,
                 RightTab::CompressSheet,
                 "Compress Sheet",
+            );
+            super::paint_tutorial_highlight(
+                ui,
+                compress_resp.rect,
+                self.dialogs.tutorial.active_step() == Some(3)
+                    && !self.dialogs.tutorial.step4_compress_done,
             );
         });
         ui.separator();

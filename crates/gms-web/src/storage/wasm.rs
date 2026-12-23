@@ -11,6 +11,7 @@ use crate::import_presets::CustomImportPresetStore;
 pub const SETTINGS_STORAGE_KEY: &str = "gms_studio.settings.v1";
 pub const API_URL_STORAGE_KEY: &str = "gms_studio.api_url.v1";
 pub const CUSTOM_IMPORT_PRESETS_STORAGE_KEY: &str = "gms_studio.import_presets.v1";
+pub const TUTORIAL_SEEN_STORAGE_KEY: &str = "gms_studio.tutorial_seen.v1";
 pub const IDB_NAME: &str = "gms_studio_db";
 pub const IDB_VERSION: u32 = 1;
 pub const IDB_STORE_SAMPLES: &str = "notes_cache";
@@ -72,6 +73,17 @@ pub fn save_custom_import_presets(store: &CustomImportPresetStore) -> Result<(),
     let json = store.to_json_pretty()?;
     LocalStorage::set(CUSTOM_IMPORT_PRESETS_STORAGE_KEY, json)
         .map_err(|e| format!("Failed to save custom import presets to localStorage: {e}"))
+}
+
+/// Loads whether the Quickstart Tutorial has already been dismissed/completed.
+pub fn load_tutorial_seen() -> bool {
+    LocalStorage::get::<bool>(TUTORIAL_SEEN_STORAGE_KEY).unwrap_or(false)
+}
+
+/// Persists whether the Quickstart Tutorial has been dismissed/completed.
+pub fn save_tutorial_seen(seen: bool) -> Result<(), String> {
+    LocalStorage::set(TUTORIAL_SEEN_STORAGE_KEY, seen)
+        .map_err(|e| format!("Failed to save tutorial state to localStorage: {e}"))
 }
 
 /// Triggers a browser file download using a temporary Blob URL and `<a download>`.

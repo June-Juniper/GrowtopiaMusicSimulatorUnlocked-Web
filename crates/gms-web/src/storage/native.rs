@@ -11,6 +11,8 @@ pub const API_URL_STORAGE_KEY: &str = "gms_studio.api_url.v1";
 #[allow(dead_code)]
 pub const CUSTOM_IMPORT_PRESETS_STORAGE_KEY: &str = "gms_studio.import_presets.v1";
 #[allow(dead_code)]
+pub const TUTORIAL_SEEN_STORAGE_KEY: &str = "gms_studio.tutorial_seen.v1";
+#[allow(dead_code)]
 pub const IDB_NAME: &str = "gms_studio_db";
 #[allow(dead_code)]
 pub const IDB_VERSION: u32 = 1;
@@ -48,6 +50,16 @@ pub fn load_custom_import_presets() -> CustomImportPresetStore {
 
 /// Persists user-defined MIDI Import Studio presets & pinned default (no-op on native).
 pub fn save_custom_import_presets(_store: &CustomImportPresetStore) -> Result<(), String> {
+    Ok(())
+}
+
+/// Loads whether the Quickstart Tutorial has been seen (returns `false` on native).
+pub fn load_tutorial_seen() -> bool {
+    false
+}
+
+/// Persists whether the Quickstart Tutorial has been seen (no-op on native).
+pub fn save_tutorial_seen(_seen: bool) -> Result<(), String> {
     Ok(())
 }
 
