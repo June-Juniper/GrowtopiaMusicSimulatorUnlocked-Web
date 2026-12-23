@@ -490,13 +490,14 @@ impl GmsWebStudioApp {
                         self.sel.multi_gmsf_cells.clone()
                     };
                     if let Some(m) = col_map {
-                        let mapped_start = m.source_to_compressed(range_start_col as usize) as u32;
-                        let mapped_end =
-                            m.source_to_compressed(range_end_col.saturating_sub(1) as usize) as u32
-                                + 1;
-                        range_start_col = mapped_start;
-                        range_end_col = mapped_end.max(mapped_start + 1);
+                        let (mapped_start, mapped_end) = m.source_range_to_compressed_excl(
+                            range_start_col as usize,
+                            range_end_col as usize,
+                        );
+                        range_start_col = mapped_start as u32;
+                        range_end_col = mapped_end as u32;
                     }
+                    d.total_project_cols = gmsf.columns as u32;
                     d.populate_from_gmsf(gmsf, mapped_sel, &mapped_multi);
                     d
                 }

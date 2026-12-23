@@ -158,6 +158,27 @@ impl GmsfColumnMap {
         }
     }
 
+    /// Maps an exclusive uncompressed column range `[src_start, src_end_excl)` to an exclusive
+    /// compressed range `(comp_start, comp_end_excl)`, keeping any trailing synthetic `|:`/`:|`
+    /// repeat pair intact.
+    pub(super) fn source_range_to_compressed_excl(
+        &self,
+        src_start: usize,
+        src_end_excl: usize,
+    ) -> (usize, usize) {
+        let comp_start = self.source_to_compressed(src_start);
+        let last_src = src_end_excl.saturating_sub(1);
+        let last_comp = self.source_to_compressed(last_src);
+        let comp_end_excl = if self.compressed_to_source_col.get(last_comp) == Some(&None)
+            && self.compressed_to_source_col.get(last_comp + 1) == Some(&None)
+        {
+            last_comp + 2
+        } else {
+            last_comp + 1
+        };
+        (comp_start, comp_end_excl.max(comp_start + 1))
+    }
+
     /// Maps an inclusive rendered (compressed) column range `[c_min, c_max]` to an inclusive
     /// bounding range of canonical source columns `(src_min, src_max)` for spatial-index search.
     pub(super) fn compressed_range_to_source_bounds(

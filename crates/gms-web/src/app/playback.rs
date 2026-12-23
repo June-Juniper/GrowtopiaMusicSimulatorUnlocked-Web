@@ -95,13 +95,22 @@ impl GmsWebStudioApp {
                         return;
                     }
                 };
+                let col_map = self.doc.gmsf_col_map.as_ref();
                 let start_col = if from_range {
-                    ((self.sel.range_start_tick / st) as usize).min(gmsf.columns.saturating_sub(1))
+                    let src_start = (self.sel.range_start_tick / st) as usize;
+                    let mapped = col_map.map_or(src_start, |m| m.source_to_compressed(src_start));
+                    mapped.min(gmsf.columns.saturating_sub(1))
                 } else {
                     0
                 };
                 if from_range && self.sel.range_end_tick > self.sel.range_start_tick {
-                    let end_col_excl = (self.sel.range_end_tick.div_ceil(st) as usize)
+                    let src_start = (self.sel.range_start_tick / st) as usize;
+                    let src_end_excl = self.sel.range_end_tick.div_ceil(st) as usize;
+                    let mapped_end_excl = match col_map {
+                        Some(m) => m.source_range_to_compressed_excl(src_start, src_end_excl).1,
+                        None => src_end_excl,
+                    };
+                    let end_col_excl = mapped_end_excl
                         .clamp(start_col + 1, gmsf.columns.max(start_col + 1))
                         .min(gmsf.columns);
                     gmsf.columns = end_col_excl;
