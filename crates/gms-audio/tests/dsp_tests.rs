@@ -244,3 +244,27 @@ fn a5_synthesize_fallback_parity_within_1e6() {
         );
     }
 }
+
+#[test]
+fn shape_waveform_guards_non_finite_and_clamps_extreme_durations() {
+    let sr = 44100_u32;
+    let base: Vec<f32> = (0..2048)
+        .map(|i| (2.0 * std::f64::consts::PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32)
+        .collect();
+
+    for bad_spt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let out = shape_waveform_for_duration_cow(&base, "piano", 960, 120, bad_spt, sr);
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "non-finite sec_per_tick={bad_spt} should return Cow::Borrowed"
+        );
+    }
+
+    // Extreme finite duration clamps to 12.0s without usize overflow
+    let out_huge = shape_waveform_for_duration_cow(&base, "piano", u32::MAX, 120, 1e200, sr);
+    assert_eq!(out_huge.len(), (sr as f64 * 12.0) as usize);
+
+    // Staccato branch with huge finite sec_per_tick clamps cleanly to base_wav.len()
+    let out_stac = shape_waveform_for_duration_cow(&base, "piano", 60, 120, 1e200, sr);
+    assert_eq!(out_stac.len(), base.len());
+}

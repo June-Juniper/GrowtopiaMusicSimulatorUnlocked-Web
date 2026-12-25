@@ -1,6 +1,7 @@
 //! Dynamic DPR-scaled `fontdue` glyph atlas (`R8Unorm`) and `wgpu::Texture` uploader.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
@@ -103,8 +104,8 @@ struct LineMetricsPt {
 
 /// Dynamic `fontdue` glyph cache packing into an `R8Unorm` texture atlas.
 pub struct GlyphAtlas {
-    sans_font: Font,
-    mono_font: Font,
+    sans_font: Arc<Font>,
+    mono_font: Arc<Font>,
     atlas_size: u32,
     max_atlas_size: u32,
     dpr: f32,
@@ -141,8 +142,8 @@ impl Default for GlyphAtlas {
 }
 
 impl GlyphAtlas {
-    /// Creates a new `GlyphAtlas` using `egui`'s embedded default fonts (`Ubuntu-Light` & `Hack`).
-    pub fn new() -> Self {
+    /// Parses `egui`'s embedded default fonts (`Ubuntu-Light` & `Hack`) into shareable handles.
+    pub(crate) fn load_default_fonts() -> (Arc<Font>, Arc<Font>) {
         let defs = egui::FontDefinitions::default();
         let hack_bytes: &[u8] = defs
             .font_data
@@ -155,26 +156,36 @@ impl GlyphAtlas {
             .map(|d| d.font.as_ref())
             .unwrap_or(hack_bytes);
 
-        let mono_font = Font::from_bytes(
-            if hack_bytes.is_empty() {
-                ubuntu_bytes
-            } else {
-                hack_bytes
-            },
-            FontSettings::default(),
-        )
-        .expect("embedded Hack font must parse with fontdue");
+        let mono_font = Arc::new(
+            Font::from_bytes(
+                if hack_bytes.is_empty() {
+                    ubuntu_bytes
+                } else {
+                    hack_bytes
+                },
+                FontSettings::default(),
+            )
+            .expect("embedded Hack font must parse with fontdue"),
+        );
 
-        let sans_font = Font::from_bytes(
-            if ubuntu_bytes.is_empty() {
-                hack_bytes
-            } else {
-                ubuntu_bytes
-            },
-            FontSettings::default(),
-        )
-        .expect("embedded Ubuntu-Light font must parse with fontdue");
+        let sans_font = Arc::new(
+            Font::from_bytes(
+                if ubuntu_bytes.is_empty() {
+                    hack_bytes
+                } else {
+                    ubuntu_bytes
+                },
+                FontSettings::default(),
+            )
+            .expect("embedded Ubuntu-Light font must parse with fontdue"),
+        );
 
+        (sans_font, mono_font)
+    }
+
+    /// Creates a new `GlyphAtlas` using `egui`'s embedded default fonts (`Ubuntu-Light` & `Hack`).
+    pub fn new() -> Self {
+        let (sans_font, mono_font) = Self::load_default_fonts();
         Self::from_fonts(sans_font, mono_font, 512)
     }
 
@@ -184,12 +195,20 @@ impl GlyphAtlas {
         mono_bytes: &[u8],
         initial_size: u32,
     ) -> Result<Self, &'static str> {
-        let sans_font = Font::from_bytes(sans_bytes, FontSettings::default())?;
-        let mono_font = Font::from_bytes(mono_bytes, FontSettings::default())?;
+        let sans_font = Arc::new(Font::from_bytes(sans_bytes, FontSettings::default())?);
+        let mono_font = Arc::new(Font::from_bytes(mono_bytes, FontSettings::default())?);
         Ok(Self::from_fonts(sans_font, mono_font, initial_size))
     }
 
-    fn from_fonts(sans_font: Font, mono_font: Font, initial_size: u32) -> Self {
+    pub(crate) fn from_shared_fonts(
+        sans_font: Arc<Font>,
+        mono_font: Arc<Font>,
+        initial_size: u32,
+    ) -> Self {
+        Self::from_fonts(sans_font, mono_font, initial_size)
+    }
+
+    fn from_fonts(sans_font: Arc<Font>, mono_font: Arc<Font>, initial_size: u32) -> Self {
         let sz = initial_size.clamp(256, 2048).next_power_of_two();
         Self {
             sans_font,

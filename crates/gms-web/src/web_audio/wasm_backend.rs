@@ -138,11 +138,18 @@ fn create_silent_wav_blob_url() -> Option<String> {
     web_sys::Url::create_object_url_with_blob(&blob).ok()
 }
 
+type VisListenerSlot = Option<(
+    web_sys::Document,
+    wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+)>;
+
 fn start_ios_keepalive_html_audio(
     el_slot: &mut Option<web_sys::Element>,
     blob_url_slot: &mut Option<String>,
+    vis_listener_slot: &mut VisListenerSlot,
     unlocked_slot: &Rc<RefCell<bool>>,
     in_flight_slot: &Rc<RefCell<bool>>,
+    ctx_generation: &Rc<Cell<u64>>,
 ) {
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::JsCast as _;
@@ -176,6 +183,12 @@ fn start_ios_keepalive_html_audio(
         let _ = el.set_attribute("preload", "auto");
         let _ = el.set_attribute("src", &url);
 
+        if let Some((old_doc, old_cb)) = vis_listener_slot.take() {
+            let _ = old_doc.remove_event_listener_with_callback(
+                "visibilitychange",
+                old_cb.as_ref().unchecked_ref(),
+            );
+        }
         let el_for_vis = el.clone();
         let unlocked_for_vis = unlocked_slot.clone();
         let doc_for_vis = document.clone();
@@ -199,7 +212,7 @@ fn start_ios_keepalive_html_audio(
         });
         let _ = document
             .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
-        on_vis.forget();
+        *vis_listener_slot = Some((document.clone(), on_vis));
 
         *blob_url_slot = Some(url);
         *el_slot = Some(el);
@@ -216,8 +229,13 @@ fn start_ios_keepalive_html_audio(
                     *in_flight_slot.borrow_mut() = true;
                     let unlocked_c = unlocked_slot.clone();
                     let in_flight_c = in_flight_slot.clone();
+                    let my_gen = ctx_generation.get();
+                    let ctx_gen_c = ctx_generation.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let res = wasm_bindgen_futures::JsFuture::from(promise).await;
+                        if ctx_gen_c.get() != my_gen {
+                            return;
+                        }
                         *in_flight_c.borrow_mut() = false;
                         if res.is_ok() {
                             *unlocked_c.borrow_mut() = true;
@@ -253,9 +271,11 @@ pub(super) struct WasmAudioBackend {
     worklet_node: Rc<RefCell<Option<web_sys::AudioWorkletNode>>>,
     worklet_init_started: Rc<Cell<bool>>,
     worklet_init_in_flight: Rc<Cell<bool>>,
+    worklet_init_failed: Rc<Cell<bool>>,
     resume_in_flight: Rc<Cell<bool>>,
     keepalive_audio: Option<web_sys::Element>,
     keepalive_blob_url: Option<String>,
+    keepalive_vis_listener: VisListenerSlot,
     html_audio_unlocked: Rc<RefCell<bool>>,
     html_audio_in_flight: Rc<RefCell<bool>>,
     playback_sync: Rc<RefCell<PlaybackSync>>,
@@ -280,6 +300,8 @@ impl WasmAudioBackend {
     }
 
     pub(super) fn reset_context(&mut self) {
+        use wasm_bindgen::JsCast as _;
+
         self.ctx_generation
             .set(self.ctx_generation.get().wrapping_add(1));
         self.stop_active_source();
@@ -290,12 +312,42 @@ impl WasmAudioBackend {
         *self.worklet_node.borrow_mut() = None;
         self.worklet_init_started.set(false);
         self.worklet_init_in_flight.set(false);
+        self.worklet_init_failed.set(false);
         self.resume_in_flight.set(false);
+        if let Some((doc, cb)) = self.keepalive_vis_listener.take() {
+            let _ = doc.remove_event_listener_with_callback(
+                "visibilitychange",
+                cb.as_ref().unchecked_ref(),
+            );
+        }
+        if let Some(el) = self.keepalive_audio.take() {
+            if let Ok(pause_fn) =
+                js_sys::Reflect::get(&el, &wasm_bindgen::JsValue::from_str("pause"))
+            {
+                if pause_fn.is_function() {
+                    let f: js_sys::Function = pause_fn.unchecked_into();
+                    let _ = f.call0(&el);
+                }
+            }
+            let _ = el.remove_attribute("src");
+            let _ = js_sys::Reflect::set(
+                &el,
+                &wasm_bindgen::JsValue::from_str("src"),
+                &wasm_bindgen::JsValue::from_str(""),
+            );
+            if let Ok(load_fn) = js_sys::Reflect::get(&el, &wasm_bindgen::JsValue::from_str("load"))
+            {
+                if load_fn.is_function() {
+                    let f: js_sys::Function = load_fn.unchecked_into();
+                    let _ = f.call0(&el);
+                }
+            }
+        }
         if let Some(url) = self.keepalive_blob_url.take() {
             let _ = web_sys::Url::revoke_object_url(&url);
         }
-        self.keepalive_audio = None;
         *self.html_audio_unlocked.borrow_mut() = false;
+        *self.html_audio_in_flight.borrow_mut() = false;
     }
 
     fn kick_resume_once(&self, ctx: &web_sys::AudioContext) {
@@ -366,8 +418,10 @@ impl WasmAudioBackend {
             start_ios_keepalive_html_audio(
                 &mut self.keepalive_audio,
                 &mut self.keepalive_blob_url,
+                &mut self.keepalive_vis_listener,
                 &self.html_audio_unlocked,
                 &self.html_audio_in_flight,
+                &self.ctx_generation,
             );
         }
         self.ensure_context_and_worklet(sample_rate);
@@ -377,13 +431,17 @@ impl WasmAudioBackend {
         let Ok(ctx) = self.ensure_context(sample_rate) else {
             return;
         };
-        if self.worklet_init_started.get() || self.worklet_init_in_flight.get() {
+        if self.worklet_init_started.get()
+            || self.worklet_init_in_flight.get()
+            || self.worklet_init_failed.get()
+        {
             return;
         }
         if is_ios_webkit() {
             return;
         }
         let Ok(worklet) = ctx.audio_worklet() else {
+            self.worklet_init_failed.set(true);
             return;
         };
 
@@ -392,13 +450,16 @@ impl WasmAudioBackend {
         let bag = web_sys::BlobPropertyBag::new();
         bag.set_type("text/javascript");
         let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag) else {
+            self.worklet_init_failed.set(true);
             return;
         };
         let Ok(blob_url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+            self.worklet_init_failed.set(true);
             return;
         };
         let Ok(promise) = worklet.add_module(&blob_url) else {
             let _ = web_sys::Url::revoke_object_url(&blob_url);
+            self.worklet_init_failed.set(true);
             return;
         };
 
@@ -407,6 +468,7 @@ impl WasmAudioBackend {
         let ctx_gen_c = self.ctx_generation.clone();
         let started_c = self.worklet_init_started.clone();
         let in_flight_c = self.worklet_init_in_flight.clone();
+        let failed_c = self.worklet_init_failed.clone();
         let gain_opt = self.master_gain.clone();
         let slot = self.worklet_node.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -425,7 +487,11 @@ impl WasmAudioBackend {
                     }
                     *slot.borrow_mut() = Some(node);
                     started_c.set(true);
+                } else {
+                    failed_c.set(true);
                 }
+            } else {
+                failed_c.set(true);
             }
         });
     }

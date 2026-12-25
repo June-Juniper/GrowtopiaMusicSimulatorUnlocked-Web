@@ -50,6 +50,9 @@ pub fn linear_resample_interp(samples: &[f32], new_len: usize, step: f64) -> Vec
     if samples.is_empty() || new_len == 0 {
         return Vec::new();
     }
+    if !step.is_finite() || step <= 0.0 || samples.len() == 1 {
+        return vec![samples[0]; new_len];
+    }
     let last_idx = samples.len() - 1;
     let max_x = last_idx as f64;
     let mut out = Vec::with_capacity(new_len);
@@ -348,10 +351,10 @@ fn downmix_and_resample(
         if frames == 0 {
             return Ok(vec![0.0]);
         }
-        let ch_f = ch as f32;
+        let ch_f = ch as f64;
         samples = samples[..frames * ch]
             .chunks_exact(ch)
-            .map(|frame| frame.iter().copied().sum::<f32>() / ch_f)
+            .map(|frame| (frame.iter().map(|&s| s as f64).sum::<f64>() / ch_f) as f32)
             .collect();
     }
 

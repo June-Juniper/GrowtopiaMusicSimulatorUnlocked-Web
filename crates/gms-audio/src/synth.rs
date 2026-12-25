@@ -126,8 +126,9 @@ pub fn synthesize_fallback(inst_key: &str, semi: i32, sample_rate: u32) -> Vec<f
         return out;
     }
 
-    let base_midi = fallback_base_midi_by_key(inst_key) + semi;
-    let freq = 440.0_f64 * 2.0_f64.powf(((base_midi - 69) as f64) / 12.0);
+    let semi_from_a4 =
+        ((fallback_base_midi_by_key(inst_key) as i64) + (semi as i64) - 69).clamp(-120, 120);
+    let freq = 440.0_f64 * 2.0_f64.powf((semi_from_a4 as f64) / 12.0);
     let dur = 0.65_f64;
     let n = (sr * dur) as usize;
     let decay_rate = if matches!(

@@ -51,6 +51,7 @@ pub fn show_dialogs(
     project_epoch: u64,
     current_path: &str,
     world_limit: u32,
+    q_step_ticks: u32,
     sample_status_text: &str,
     sample_has_error: bool,
     active_adapter: &str,
@@ -91,6 +92,7 @@ pub fn show_dialogs(
         project_epoch,
         current_path,
         world_limit,
+        q_step_ticks,
     );
     simple::show_shortcuts_dialog(ctx, &mut dialogs.shortcuts_open);
     simple::show_api_config_dialog(ctx, &mut dialogs.api_config, &mut actions);

@@ -2,6 +2,7 @@
 
 use egui::{Color32, CornerRadius, RichText, Sense, Vec2};
 use gms_core_public::registry::{DRUM_NAMES, GT_ROW_NOTE_LETTERS, ID_BLANK, ID_EMPTY};
+use gms_core_public::vol_pct_to_midi_vel;
 use gms_renderer::sequencer::{note_instrument_key, SequencerViewMode, SequencerWgpuCallback};
 use gms_renderer::theme::{instrument_color, ThemeMode};
 
@@ -69,9 +70,11 @@ impl GmsWebStudioApp {
                     if !targets.is_empty() {
                         self.push_undo();
                         let v = self.tools.draw_vol_pct.clamp(1, 100);
+                        let raw_vel = vol_pct_to_midi_vel(v);
                         for i in targets {
                             if let Some(ev) = self.doc.project.events.get_mut(i) {
                                 ev.vol_pct = v;
+                                ev.raw_eff_vel = raw_vel;
                             }
                         }
                         self.mark_project_mutated();

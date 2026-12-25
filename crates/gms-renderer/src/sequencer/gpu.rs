@@ -4,9 +4,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytemuck::Pod;
+use fontdue::Font;
 use wgpu::util::DeviceExt as _;
 
 use crate::atlas::{GlyphAtlas, TextInstance};
@@ -180,7 +182,41 @@ impl StaticBatchKey {
     }
 }
 
+pub(crate) const VIEWPORT_PRUNE_AFTER_FRAMES: u64 = 60;
+
+/// Advances `frame_counter` on the initial viewport, after a prior `paint()` completed a frame,
+/// or when a repeating viewport signals a new render frame (headless/no-paint fallback), so `K`
+/// distinct active viewports prepared in one frame share the same frame index and never evict each
+/// other mid-frame while preserving the 60-frame idle TTL even for non-repeating transient IDs.
+pub(crate) fn advance_frame_for_viewport<T>(
+    frame_counter: &mut u64,
+    viewports: &HashMap<u64, T>,
+    viewport_id: u64,
+    painted_since_advance: bool,
+    mut last_used_frame: impl FnMut(&T) -> u64,
+) -> u64 {
+    if *frame_counter == 0
+        || painted_since_advance
+        || viewports
+            .get(&viewport_id)
+            .is_some_and(|vp| last_used_frame(vp) == *frame_counter)
+    {
+        *frame_counter = frame_counter.saturating_add(1);
+    }
+    *frame_counter
+}
+
+pub(crate) fn retain_active_viewports<T>(
+    viewports: &mut HashMap<u64, T>,
+    current_frame: u64,
+    max_idle_frames: u64,
+    mut last_used_frame: impl FnMut(&T) -> u64,
+) {
+    viewports.retain(|_, vp| current_frame.saturating_sub(last_used_frame(vp)) <= max_idle_frames);
+}
+
 struct PreparedViewportBuffers {
+    atlas: GlyphAtlas,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     quad_instances: DynamicGpuBuffer,
@@ -194,10 +230,11 @@ struct PreparedViewportBuffers {
     layer_ranges: [LayerSliceRanges; 4],
     cached_key: Option<StaticBatchKey>,
     cached_data: Weak<SequencerRenderData>,
+    last_used_frame: u64,
 }
 
-/// Persistent `wgpu` pipelines, glyph atlas, and per-viewport instance buffers stored inside
-/// `egui_wgpu::CallbackResources`.
+/// Persistent `wgpu` pipelines, shared font handles, and per-viewport instance buffers/atlases
+/// stored inside `egui_wgpu::CallbackResources`.
 pub struct SequencerGpuResources {
     target_format: wgpu::TextureFormat,
     unit_quad_buffer: wgpu::Buffer,
@@ -208,7 +245,8 @@ pub struct SequencerGpuResources {
     line_pipeline: wgpu::RenderPipeline,
     text_pipeline: wgpu::RenderPipeline,
     poly_pipeline: wgpu::RenderPipeline,
-    pub atlas: GlyphAtlas,
+    sans_font: Arc<Font>,
+    mono_font: Arc<Font>,
     batch_scratch: SequencerBatchScratch,
     scratch_batch: SequencerBatch,
     scratch_quads: Vec<QuadInstance>,
@@ -216,6 +254,8 @@ pub struct SequencerGpuResources {
     scratch_lines: Vec<LineInstance>,
     scratch_polys: Vec<PolyVertex>,
     scratch_texts: Vec<TextInstance>,
+    frame_counter: u64,
+    painted_since_advance: AtomicBool,
     viewports: HashMap<u64, PreparedViewportBuffers>,
 }
 
@@ -415,6 +455,8 @@ impl SequencerGpuResources {
             }],
         );
 
+        let (sans_font, mono_font) = GlyphAtlas::load_default_fonts();
+
         Self {
             target_format,
             unit_quad_buffer,
@@ -425,7 +467,8 @@ impl SequencerGpuResources {
             line_pipeline,
             text_pipeline,
             poly_pipeline,
-            atlas: GlyphAtlas::new(),
+            sans_font,
+            mono_font,
             batch_scratch: SequencerBatchScratch::default(),
             scratch_batch: SequencerBatch::default(),
             scratch_quads: Vec::new(),
@@ -433,6 +476,8 @@ impl SequencerGpuResources {
             scratch_lines: Vec::new(),
             scratch_polys: Vec::new(),
             scratch_texts: Vec::new(),
+            frame_counter: 0,
+            painted_since_advance: AtomicBool::new(false),
             viewports: HashMap::new(),
         }
     }
@@ -484,13 +529,36 @@ impl SequencerGpuResources {
         })
     }
 
-    fn get_or_create_viewport(
-        &mut self,
+    /// Returns the isolated [`GlyphAtlas`] for `viewport_id`, if initialized.
+    pub fn viewport_atlas(&self, viewport_id: u64) -> Option<&GlyphAtlas> {
+        self.viewports.get(&viewport_id).map(|vp| &vp.atlas)
+    }
+
+    /// Drops all cached GPU buffers and glyph atlas state for `viewport_id`, returning `true` if
+    /// an entry was present.
+    pub fn remove_viewport(&mut self, viewport_id: u64) -> bool {
+        self.viewports.remove(&viewport_id).is_some()
+    }
+
+    pub(crate) fn prune_stale_viewports(&mut self, current_frame: u64) {
+        retain_active_viewports(
+            &mut self.viewports,
+            current_frame,
+            VIEWPORT_PRUNE_AFTER_FRAMES,
+            |vp| vp.last_used_frame,
+        );
+    }
+
+    fn get_or_create_viewport_in<'a>(
+        viewports: &'a mut HashMap<u64, PreparedViewportBuffers>,
         device: &wgpu::Device,
+        uniform_bgl: &wgpu::BindGroupLayout,
+        sans_font: &Arc<Font>,
+        mono_font: &Arc<Font>,
         viewport_id: u64,
-    ) -> &mut PreparedViewportBuffers {
-        let uniform_bgl = &self.uniform_bind_group_layout;
-        self.viewports.entry(viewport_id).or_insert_with(|| {
+        current_frame: u64,
+    ) -> &'a mut PreparedViewportBuffers {
+        let vp = viewports.entry(viewport_id).or_insert_with(|| {
             let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gms_viewport_uniform_buf"),
                 contents: bytemuck::cast_slice(&[ViewportUniforms {
@@ -507,6 +575,11 @@ impl SequencerGpuResources {
                 }],
             });
             PreparedViewportBuffers {
+                atlas: GlyphAtlas::from_shared_fonts(
+                    Arc::clone(sans_font),
+                    Arc::clone(mono_font),
+                    512,
+                ),
                 uniform_buffer,
                 uniform_bind_group,
                 quad_instances: DynamicGpuBuffer::new(
@@ -555,8 +628,11 @@ impl SequencerGpuResources {
                 layer_ranges: Default::default(),
                 cached_key: None,
                 cached_data: Weak::new(),
+                last_used_frame: current_frame,
             }
-        })
+        });
+        vp.last_used_frame = current_frame;
+        vp
     }
 }
 
@@ -640,54 +716,68 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
             .expect("SequencerGpuResources inserted");
 
         let dpr = screen_descriptor.pixels_per_point;
-        res.atlas.begin_frame();
-        res.atlas.set_dpr(dpr);
-
         let w = self.viewport_size_pt[0].max(1.0);
         let h = self.viewport_size_pt[1].max(1.0);
         let target_is_srgb = self.target_format.is_srgb();
+
+        let painted_since_advance = res.painted_since_advance.swap(false, Ordering::Relaxed);
+        let current_frame = advance_frame_for_viewport(
+            &mut res.frame_counter,
+            &res.viewports,
+            self.viewport_id,
+            painted_since_advance,
+            |vp| vp.last_used_frame,
+        );
+
+        let vp_bufs = SequencerGpuResources::get_or_create_viewport_in(
+            &mut res.viewports,
+            device,
+            &res.uniform_bind_group_layout,
+            &res.sans_font,
+            &res.mono_font,
+            self.viewport_id,
+            current_frame,
+        );
+        vp_bufs.atlas.begin_frame();
+        vp_bufs.atlas.set_dpr(dpr);
 
         let static_key = StaticBatchKey::from_inputs(
             w,
             h,
             dpr,
             target_is_srgb,
-            res.atlas.generation(),
+            vp_bufs.atlas.generation(),
             &self.viewport,
         );
 
-        let static_cache_hit = res.viewports.get(&self.viewport_id).is_some_and(|vp_bufs| {
-            vp_bufs.cached_key.as_ref() == Some(&static_key)
-                && vp_bufs
-                    .cached_data
-                    .upgrade()
-                    .is_some_and(|prev| Arc::ptr_eq(&prev, &self.data))
-        });
+        let static_cache_hit = vp_bufs.cached_key.as_ref() == Some(&static_key)
+            && vp_bufs
+                .cached_data
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, &self.data));
 
         if !static_cache_hit {
-            let mut batch = std::mem::take(&mut res.scratch_batch);
-            let mut batch_scratch = std::mem::take(&mut res.batch_scratch);
+            let batch = &mut res.scratch_batch;
             build_static_sequencer_batches(
                 w,
                 h,
                 &self.viewport,
                 &self.data,
-                &mut res.atlas,
-                &mut batch_scratch,
-                &mut batch,
+                &mut vp_bufs.atlas,
+                &mut res.batch_scratch,
+                batch,
             );
-            res.batch_scratch = batch_scratch;
 
-            let _ = res
+            let _ = vp_bufs
                 .atlas
                 .sync_gpu(device, queue, &res.atlas_bind_group_layout);
 
             // Flatten 4 layers into reusable scratch Vecs for single-buffer instanced draws.
-            let mut all_quads = std::mem::take(&mut res.scratch_quads);
-            let mut all_stipples = std::mem::take(&mut res.scratch_stipples);
-            let mut all_lines = std::mem::take(&mut res.scratch_lines);
-            let mut all_polys = std::mem::take(&mut res.scratch_polys);
-            let mut all_texts = std::mem::take(&mut res.scratch_texts);
+            let all_quads = &mut res.scratch_quads;
+            let all_stipples = &mut res.scratch_stipples;
+            let all_lines = &mut res.scratch_lines;
+            let all_polys = &mut res.scratch_polys;
+            let all_texts = &mut res.scratch_texts;
             all_quads.clear();
             all_stipples.clear();
             all_lines.clear();
@@ -726,8 +816,6 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
                 };
             }
 
-            res.scratch_batch = batch;
-
             // Refresh static_key with post-build atlas_generation in case building grew the atlas.
             // (`build_static_sequencer_batches` rebuilds once on generation change so all emitted
             // TextInstance UVs already match this post-growth atlas.)
@@ -736,33 +824,32 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
                 h,
                 dpr,
                 target_is_srgb,
-                res.atlas.generation(),
+                vp_bufs.atlas.generation(),
                 &self.viewport,
             );
-            let vp_bufs = res.get_or_create_viewport(device, self.viewport_id);
             let uniforms = ViewportUniforms {
                 viewport_info: [w, h, dpr, if target_is_srgb { 1.0 } else { 0.0 }],
             };
             queue.write_buffer(&vp_bufs.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             let max_q = vp_bufs
                 .quad_instances
-                .write_slice(device, queue, &all_quads)
+                .write_slice(device, queue, all_quads)
                 .min(u32::MAX as usize) as u32;
             let max_s = vp_bufs
                 .stipple_instances
-                .write_slice(device, queue, &all_stipples)
+                .write_slice(device, queue, all_stipples)
                 .min(u32::MAX as usize) as u32;
             let max_l = vp_bufs
                 .line_instances
-                .write_slice(device, queue, &all_lines)
+                .write_slice(device, queue, all_lines)
                 .min(u32::MAX as usize) as u32;
             let max_p = vp_bufs
                 .poly_vertices
-                .write_slice(device, queue, &all_polys)
+                .write_slice(device, queue, all_polys)
                 .min(u32::MAX as usize) as u32;
             let max_t = vp_bufs
                 .text_instances
-                .write_slice(device, queue, &all_texts)
+                .write_slice(device, queue, all_texts)
                 .min(u32::MAX as usize) as u32;
             for r in &mut ranges {
                 r.quads = r.quads.start.min(max_q)..r.quads.end.min(max_q);
@@ -774,20 +861,13 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
             vp_bufs.layer_ranges = ranges;
             vp_bufs.cached_key = Some(final_static_key);
             vp_bufs.cached_data = Arc::downgrade(&self.data);
-
-            res.scratch_quads = all_quads;
-            res.scratch_stipples = all_stipples;
-            res.scratch_lines = all_lines;
-            res.scratch_polys = all_polys;
-            res.scratch_texts = all_texts;
-        } else if res.atlas.gpu_bind_group().is_none() || res.atlas.is_dirty() {
-            let _ = res
+        } else if vp_bufs.atlas.gpu_bind_group().is_none() || vp_bufs.atlas.is_dirty() {
+            let _ = vp_bufs
                 .atlas
                 .sync_gpu(device, queue, &res.atlas_bind_group_layout);
         }
 
         // Dynamic Layer 2 playhead fast path: upload only the 48B line + 72B triangle when visible.
-        let vp_bufs = res.get_or_create_viewport(device, self.viewport_id);
         if let Some((line, tri)) = build_playhead_primitives(w, &self.viewport) {
             queue.write_buffer(&vp_bufs.playhead_line, 0, bytemuck::bytes_of(&line));
             queue.write_buffer(&vp_bufs.playhead_poly, 0, bytemuck::cast_slice(&tri));
@@ -795,6 +875,10 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
         } else {
             vp_bufs.playhead_visible = false;
         }
+
+        // Prune viewports idle beyond VIEWPORT_PRUNE_AFTER_FRAMES; current viewport already has
+        // `last_used_frame == current_frame` so it is never evicted in the frame it renders.
+        res.prune_stale_viewports(current_frame);
 
         Vec::new()
     }
@@ -808,10 +892,11 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
         let Some(res) = callback_resources.get::<SequencerGpuResources>() else {
             return;
         };
+        res.painted_since_advance.store(true, Ordering::Relaxed);
         let Some(vp_bufs) = res.viewports.get(&self.viewport_id) else {
             return;
         };
-        let Some(atlas_gpu) = &res.atlas.gpu_bind_group() else {
+        let Some(atlas_gpu) = vp_bufs.atlas.gpu_bind_group() else {
             return;
         };
 
@@ -880,7 +965,7 @@ impl egui_wgpu::CallbackTrait for SequencerWgpuCallback {
             // Pass 4: Textured Glyph Atlas Quads
             if !layer_range.texts.is_empty() {
                 render_pass.set_pipeline(&res.text_pipeline);
-                render_pass.set_bind_group(1, *atlas_gpu, &[]);
+                render_pass.set_bind_group(1, atlas_gpu, &[]);
                 if !unit_quad_bound {
                     render_pass.set_vertex_buffer(0, res.unit_quad_buffer.slice(..));
                     unit_quad_bound = true;

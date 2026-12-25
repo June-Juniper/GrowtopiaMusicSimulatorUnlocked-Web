@@ -61,13 +61,20 @@ fn compute_health_check_cache_counts_events_and_world_fit() {
         None,
     ));
     proj.duration_ticks = 120 * 100;
-    let cache = compute_health_check_cache(&proj, 7, "song.gmsu", 300);
+    let cache = compute_health_check_cache(&proj, 7, "song.gmsu", 300, 0);
     assert_eq!(cache.epoch, 7);
+    assert_eq!(cache.q_step_ticks, 0);
     assert_eq!(cache.plain_count, 1);
     assert_eq!(cache.sub100, 1);
     assert_eq!(cache.est_cols, 100);
     assert!(cache.fits_world);
     assert!(cache.report.contains("Song: song.gmsu"));
+
+    // Custom q_step_ticks override (240 instead of 120) halves column count to 50.
+    let cache_custom = compute_health_check_cache(&proj, 7, "song.gmsu", 300, 240);
+    assert_eq!(cache_custom.q_step_ticks, 240);
+    assert_eq!(cache_custom.est_cols, 50);
+    assert!(cache_custom.fits_world);
 }
 
 #[test]

@@ -80,6 +80,16 @@ pub struct TrackImportRow {
     pub fixed_base_midi: i32,
 }
 
+impl TrackImportRow {
+    pub(super) fn is_effectively_enabled(&self, any_solo: bool) -> bool {
+        if any_solo {
+            self.solo && !self.muted && self.config.enabled
+        } else {
+            !self.muted && self.config.enabled
+        }
+    }
+}
+
 /// Async result messages delivered into the modal state.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub enum MidiImportAsyncMsg {
@@ -277,5 +287,12 @@ impl MidiImportState {
         let next = self.runtime.stage_generation.get().wrapping_add(1);
         self.runtime.stage_generation.set(next);
         next
+    }
+
+    pub(super) fn can_import_into_studio(&self) -> bool {
+        self.preview.staged_project.is_some()
+            && !self.runtime.is_analyzing
+            && !self.runtime.is_staging
+            && self.runtime.error_text.is_none()
     }
 }

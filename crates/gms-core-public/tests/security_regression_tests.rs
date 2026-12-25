@@ -338,7 +338,7 @@ fn h19_sanitize_bounds_jagged_gmsf_and_json_deserialize() {
     });
     let parsed_gmsu: GMSUProject = serde_json::from_value(gmsu_json).unwrap();
     assert_eq!(parsed_gmsu.bpm, 1);
-    assert!(parsed_gmsu.ppqn >= 24);
+    assert!(parsed_gmsu.ppqn >= 1);
     assert!((1..=14).contains(&parsed_gmsu.rows));
     assert!(parsed_gmsu.vel_tolerance <= 100);
     assert!(parsed_gmsu.tempo_map[0].1 > 0);
@@ -500,4 +500,170 @@ fn x_d3d4269664_x_163616119d_settings_json_size_and_field_length_caps() {
         validate_value_for_key("compact5.micro_chunk_sizes", &def_arr, &over_arr),
         def_arr
     );
+}
+
+#[test]
+fn core_audit_fixes_unroll_smf_settings_and_sanitize() {
+    use gms_core_public::codecs::smf::{gmsf_to_midi_bytes, gmsu_to_midi_bytes, SmfEventKind};
+    use gms_core_public::codecs::unroll::{
+        build_unrolled_tempo_project, compute_unrolled_gmsu_span_sec,
+    };
+    use gms_core_public::registry::{ID_AUDIO_GEAR, MAX_GEAR_SLOTS};
+    use gms_core_public::settings::AppSettings;
+
+    // 1. compute_unrolled_gmsu_span_sec guards empty col_timeline
+    let mut empty_tl_proj = GMSUProject::new(480, 120.0);
+    empty_tl_proj.duration_ticks = 960; // 1.0s at 120 BPM
+    let (o_sec, s_sec) = compute_unrolled_gmsu_span_sec(&empty_tl_proj, &[], 120, 0, 2.0, false);
+    assert!((o_sec - 0.0).abs() < 1e-9);
+    assert!((s_sec - 1.0).abs() < 1e-9);
+
+    let tempo_only = build_unrolled_tempo_project(&empty_tl_proj, &[], 120);
+    let (o_sec2, s_sec2) = compute_unrolled_gmsu_span_sec(&tempo_only, &[], 120, 480, 1.5, true);
+    assert!((o_sec2 - 0.5).abs() < 1e-9);
+    assert!((s_sec2 - 1.5).abs() < 1e-9);
+
+    // 2. gmsf_to_midi_bytes clamps us_per_qn to 24-bit max (0x00FF_FFFF) at BPM = 1
+    let slow_gmsf = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 1,
+        columns: 1,
+        rows: STAFF_ROWS,
+        grid: vec![vec![Cell::Note(0)]; STAFF_ROWS],
+        metadata: String::new(),
+    };
+    let slow_midi = gmsf_to_midi_bytes(&slow_gmsf, 480, false, false).unwrap();
+    let parsed_slow = parse_smf_bytes(&slow_midi).unwrap();
+    let slow_tempos: Vec<u32> = parsed_slow.tracks[0]
+        .events
+        .iter()
+        .filter_map(|ev| match ev.kind {
+            SmfEventKind::Tempo { us_per_qn } => Some(us_per_qn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slow_tempos, vec![0x00FF_FFFF]);
+
+    // 3. try_unroll_gmsu_events rounds end_c with round_half_up_clamped and includes origin_tick in unrolled_dur
+    let mut boundary_proj = GMSUProject::new(480, 120.0);
+    boundary_proj.duration_ticks = 960;
+    boundary_proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    boundary_proj.events.push(GMSUEvent::new(
+        180,
+        120,
+        0,
+        1,
+        0,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    let (evs_b, _tl_b, _dur_b) =
+        try_unroll_gmsu_events(&boundary_proj, 0, Some(180), Some(120)).unwrap();
+    assert_eq!(evs_b.len(), 1);
+    assert_eq!(evs_b[0].tick, 180);
+
+    let (_evs_off, tl_off, dur_off) =
+        try_unroll_gmsu_events(&boundary_proj, 480, Some(720), Some(120)).unwrap();
+    assert!(!tl_off.is_empty());
+    assert!(dur_off >= 480 + (tl_off.len() as u32) * 120);
+
+    // 4. AppSettings invalid JSON version clamps to 1 without wiping other user settings
+    for bad_ver_json in [
+        r#"{"version": -5, "ui": {"theme": "light"}}"#,
+        r#"{"version": 999999999999, "ui": {"theme": "light"}}"#,
+        r#"{"version": 0, "ui": {"theme": "light"}}"#,
+    ] {
+        let parsed = AppSettings::from_json_str(bad_ver_json).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.ui.theme, "light");
+    }
+    let mut ver_s = AppSettings {
+        version: 99,
+        ..Default::default()
+    };
+    ver_s.validate();
+    assert_eq!(ver_s.version, 1);
+
+    // 5. GMSFProject::sanitize truncates trailing rows beyond self.rows
+    let mut trailing_gmsf = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: 2,
+        rows: 4,
+        grid: vec![vec![Cell::Note(0); 2]; 8],
+        metadata: String::new(),
+    };
+    trailing_gmsf.sanitize();
+    assert_eq!(trailing_gmsf.rows, 4);
+    assert_eq!(trailing_gmsf.grid.len(), 4);
+
+    // 6. GMSUEvent::sanitize clamps AudioGear slot row_y to STAFF_ROWS - 1
+    let mut gear_ev = GMSUEvent::new(
+        0,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        Some(&[1, 20, 2, 255, 0, 14, 3, 13, 4, 0]),
+    );
+    gear_ev.sanitize();
+    let expected_rows = [13u8, 13, 13, 13, 0];
+    let expected_ids = [1u8, 2, 0, 3, 4];
+    for s in 0..MAX_GEAR_SLOTS {
+        assert_eq!(gear_ev.gear_data[s * 2], expected_ids[s]);
+        assert_eq!(gear_ev.gear_data[s * 2 + 1], expected_rows[s]);
+    }
+
+    // 7. gmsu_to_midi_bytes (unroll_loops = false) sorts tempo_map and prepends tick-0 default
+    let mut tmap_proj = GMSUProject::new(480, 150.0); // 400_000 us/qn
+    tmap_proj.tempo_map = vec![(960, 300_000), (480, 500_000)];
+    let tmap_midi = gmsu_to_midi_bytes(&tmap_proj, None, false, None).unwrap();
+    let parsed_tmap = parse_smf_bytes(&tmap_midi).unwrap();
+    let exported_tempos: Vec<(u32, u32)> = parsed_tmap.tracks[0]
+        .events
+        .iter()
+        .filter_map(|ev| match ev.kind {
+            SmfEventKind::Tempo { us_per_qn } => Some((ev.tick, us_per_qn)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exported_tempos,
+        vec![(0, 400_000), (480, 500_000), (960, 300_000)]
+    );
+
+    // 8. Reconciled PPQN floor = 1 across GMSUProject::new, sanitize(), and parse_gmsu_bytes
+    assert_eq!(GMSUProject::new(0, 120.0).ppqn, 1);
+    let mut low_ppqn = GMSUProject::new(4, 120.0);
+    assert_eq!(low_ppqn.ppqn, 4);
+    low_ppqn.sanitize();
+    assert_eq!(low_ppqn.ppqn, 4);
+    let rt_low = parse_gmsu_bytes(&serialize_gmsu_bytes(&low_ppqn)).unwrap();
+    assert_eq!(rt_low.ppqn, 4);
+    let mut zero_ppqn = GMSUProject::new(4, 120.0);
+    zero_ppqn.ppqn = 0;
+    zero_ppqn.sanitize();
+    assert_eq!(zero_ppqn.ppqn, 1);
 }

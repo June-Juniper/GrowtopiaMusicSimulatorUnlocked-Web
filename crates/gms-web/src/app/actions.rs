@@ -678,6 +678,7 @@ impl GmsWebStudioApp {
             ev.key = std::borrow::Cow::Borrowed("audio_gear");
             ev.gear_data = gd;
             ev.vol_pct = self.note_panel.gear_vol.clamp(1, 100);
+            ev.raw_eff_vel = gms_core_public::vol_pct_to_midi_vel(ev.vol_pct);
             ev.raw_midi = raw_midi;
         }
         self.mark_project_mutated();

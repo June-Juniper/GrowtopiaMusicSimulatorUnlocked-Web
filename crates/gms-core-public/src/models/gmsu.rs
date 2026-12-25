@@ -13,7 +13,7 @@ use crate::registry::{
     default_base_midi_map, instrument_key_to_index, instrument_pitch_lookup, remap_gm_drum_to_gt,
     resolve_base_midi_table, static_instrument_key, PitchCandidate, DRUM_MIDI_NOTES,
     DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START,
-    STAFF_ROWS,
+    MAX_GEAR_SLOTS, STAFF_ROWS,
 };
 use crate::{bpm_to_us_per_qn, midi_vel_to_vol_pct};
 
@@ -107,6 +107,11 @@ impl GMSUEvent {
         self.vol_pct = self.vol_pct.clamp(1, 100);
         self.raw_midi = self.raw_midi.min(127);
         self.raw_eff_vel = self.raw_eff_vel.clamp(1, 127);
+        if self.cell_type == 1 {
+            for s in 0..MAX_GEAR_SLOTS {
+                self.gear_data[s * 2 + 1] = self.gear_data[s * 2 + 1].min((STAFF_ROWS - 1) as u8);
+            }
+        }
         if let Cow::Owned(ref s) = self.key {
             if let Some(static_k) = static_instrument_key(s) {
                 self.key = Cow::Borrowed(static_k);
@@ -424,7 +429,7 @@ impl GMSUProject {
     /// Clamps header, tempo map, and event fields into safe invariants.
     pub fn sanitize(&mut self) {
         self.ver = 1;
-        self.ppqn = self.ppqn.max(24);
+        self.ppqn = self.ppqn.max(1);
         self.bpm = self.bpm.clamp(1, 1000);
         if self.audio_gear_id == 0 {
             self.audio_gear_id = ID_AUDIO_GEAR;

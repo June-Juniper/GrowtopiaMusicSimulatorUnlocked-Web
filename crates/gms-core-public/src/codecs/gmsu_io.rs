@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::error::CodecError;
 use crate::models::gmsu::{intern_instrument_key, GMSUEvent, GMSUProject};
-use crate::registry::{default_base_midi_map, instrument_key_to_index, INSTRUMENT_KEYS};
+use crate::registry::{
+    default_base_midi_map, instrument_key_to_index, ID_AUDIO_GEAR, INSTRUMENT_KEYS,
+};
 use crate::{bpm_to_us_per_qn, decode_utf8_ignore, truncate_utf8_bytes};
 
 /// Maximum allowed size of an `EXT1` JSON extension chunk in `.GMSU` files (16 MiB).
@@ -41,7 +43,11 @@ pub fn serialize_gmsu_bytes(project: &GMSUProject) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + project.events.len() * 20);
     out.extend_from_slice(b"GMSU");
     out.push(1); // version 1
-    out.push(project.audio_gear_id.clamp(1, 255));
+    out.push(if project.audio_gear_id != 0 {
+        project.audio_gear_id
+    } else {
+        ID_AUDIO_GEAR
+    });
 
     let flags: u8 =
         (if project.fold_octave { 1 } else { 0 }) | (if project.legacy_drums { 2 } else { 0 });
@@ -501,7 +507,11 @@ pub fn parse_gmsu_bytes(data: &[u8]) -> Result<GMSUProject, CodecError> {
         ver: 1,
         ppqn: ppqn.max(1),
         bpm: bpm.clamp(1, 1000),
-        audio_gear_id: audio_gear_id.clamp(1, 255),
+        audio_gear_id: if audio_gear_id != 0 {
+            audio_gear_id
+        } else {
+            ID_AUDIO_GEAR
+        },
         rows: rows.clamp(1, crate::registry::STAFF_ROWS as u8),
         fold_octave,
         legacy_drums,
@@ -521,4 +531,31 @@ pub fn parse_gmsu_bytes(data: &[u8]) -> Result<GMSUProject, CodecError> {
     };
     proj.sanitize();
     Ok(proj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zero_audio_gear_id_maps_to_id_audio_gear() {
+        let proj = GMSUProject {
+            audio_gear_id: 0,
+            ..Default::default()
+        };
+
+        let mut bytes = serialize_gmsu_bytes(&proj);
+        assert_eq!(
+            bytes[5], ID_AUDIO_GEAR,
+            "serialize_gmsu_bytes must map audio_gear_id == 0 to ID_AUDIO_GEAR"
+        );
+
+        // Simulate an external/legacy GMSU stream whose header byte 5 is 0.
+        bytes[5] = 0;
+        let parsed = parse_gmsu_bytes(&bytes).expect("parse gmsu with zero audio_gear_id");
+        assert_eq!(
+            parsed.audio_gear_id, ID_AUDIO_GEAR,
+            "parse_gmsu_bytes must map audio_gear_id == 0 to ID_AUDIO_GEAR"
+        );
+    }
 }

@@ -83,6 +83,7 @@ pub struct WebAudioEngine {
     pub sample_rate: u32,
     pub playback: Option<PlaybackClock>,
     pub loaded_zip_sha256: Option<String>,
+    pub(super) bank_generation: u64,
     backend: AudioBackend,
 }
 
@@ -95,10 +96,16 @@ impl WebAudioEngine {
             sample_rate: sr,
             playback: None,
             loaded_zip_sha256: None,
+            bank_generation: 0,
             backend: AudioBackend::new(),
         }));
         engine.borrow().backend.register_gesture_unlock(&engine);
         engine
+    }
+
+    pub(super) fn bump_bank_generation(&mut self) -> u64 {
+        self.bank_generation = self.bank_generation.wrapping_add(1);
+        self.bank_generation
     }
 
     #[cfg(test)]
@@ -137,6 +144,7 @@ impl WebAudioEngine {
         self.bank = SampleBank::new(clamped);
         self.loaded_zip_sha256 = None;
         self.status = SampleBankStatus::ProceduralFallback;
+        self.bump_bank_generation();
         self.backend.reset_context();
     }
 
@@ -345,6 +353,7 @@ impl WebAudioEngine {
             source: source_label.to_string(),
             cache_key: cache_key.clone(),
         };
+        self.bump_bank_generation();
         Ok((count, cache_key))
     }
 }
@@ -416,5 +425,15 @@ mod tests {
         assert_eq!(eng.borrow().zip_sha256(), None);
         eng.borrow_mut().loaded_zip_sha256 = Some("abc123".to_string());
         assert_eq!(eng.borrow().zip_sha256(), Some("abc123"));
+    }
+
+    #[test]
+    fn engine_bumps_bank_generation_on_sample_rate_change() {
+        let eng = WebAudioEngine::new(44_100);
+        let gen0 = eng.borrow().bank_generation;
+        eng.borrow_mut().set_sample_rate(44_100);
+        assert_eq!(eng.borrow().bank_generation, gen0);
+        eng.borrow_mut().set_sample_rate(48_000);
+        assert!(eng.borrow().bank_generation > gen0);
     }
 }

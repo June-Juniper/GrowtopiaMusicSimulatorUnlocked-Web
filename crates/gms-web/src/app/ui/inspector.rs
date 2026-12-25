@@ -6,6 +6,7 @@ use gms_core_public::registry::{
     default_base_midi_map, note_id_to_instrument_key, GT_REGISTRY, ID_AUDIO_GEAR, ID_REPEAT_END,
     ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
+use gms_core_public::vol_pct_to_midi_vel;
 use gms_renderer::theme::ThemeMode;
 
 use crate::api::BundleAction;
@@ -169,7 +170,12 @@ impl GmsWebStudioApp {
                     self.doc.project.duration_ticks =
                         self.note_panel.ui_total_cols.max(1).saturating_mul(st);
                     let dropped = self.doc.project.remap_all_pitches("keep");
+                    if dropped > 0 {
+                        self.sel.selected_idx = None;
+                        self.sel.multi_indices.clear();
+                    }
                     self.mark_project_mutated();
+                    self.sync_selected_inspector();
                     self.sync_snap_division();
                     self.sync_draw_duration_preset();
                     self.ui.status_text = if dropped > 0 {
@@ -247,6 +253,7 @@ impl GmsWebStudioApp {
                             ev.note_id = nid;
                             ev.row_y = row;
                             ev.vol_pct = self.note_panel.ev_vol.clamp(1, 100);
+                            ev.raw_eff_vel = vol_pct_to_midi_vel(ev.vol_pct);
                             ev.raw_midi = raw_midi;
                             ev.cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
                                 2
@@ -359,6 +366,8 @@ impl GmsWebStudioApp {
                 )
                 .changed()
             {
+                self.doc.project_epoch = self.doc.project_epoch.wrapping_add(1);
+                self.ui.busy_api = false;
                 self.doc.is_dirty = true;
                 self.ui.autosave_pending = true;
             }
@@ -404,7 +413,12 @@ impl GmsWebStudioApp {
                     self.push_undo();
                     self.doc.project.base_midi_by_key = default_base_midi_map();
                     let dropped = self.doc.project.remap_all_pitches("default");
+                    if dropped > 0 {
+                        self.sel.selected_idx = None;
+                        self.sel.multi_indices.clear();
+                    }
                     self.mark_project_mutated();
+                    self.sync_selected_inspector();
                     self.ui.status_text = if dropped > 0 {
                         format!("Reset default tuning ({dropped} out-of-range note(s) dropped).")
                     } else {
@@ -431,7 +445,12 @@ impl GmsWebStudioApp {
                         }
                     }
                     let dropped = self.doc.project.remap_all_pitches("keep");
+                    if dropped > 0 {
+                        self.sel.selected_idx = None;
+                        self.sel.multi_indices.clear();
+                    }
                     self.mark_project_mutated();
+                    self.sync_selected_inspector();
                     self.ui.status_text = if dropped > 0 {
                         format!(
                             "Set root MIDI to {target} ({dropped} out-of-range note(s) dropped)."
@@ -548,6 +567,7 @@ impl GmsWebStudioApp {
                         }
                     });
                 if ui.button("Toggle").clicked() {
+                    self.push_undo();
                     if self
                         .doc
                         .project

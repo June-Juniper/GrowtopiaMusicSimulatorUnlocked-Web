@@ -1,5 +1,5 @@
 use gms_core_public::codecs::gmsf_io::GMSFProject;
-use gms_core_public::codecs::unroll::unroll_repeat_grid_columns;
+use gms_core_public::codecs::unroll::{unroll_repeat_grid_columns, MAX_UNROLL_GRID_COLS};
 use gms_core_public::models::cells::{is_musical_note_id, Cell};
 use gms_core_public::registry::{ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS};
 
@@ -38,10 +38,17 @@ pub fn try_render_gmsf_grid_mono(
     let total_frames = checked_render_frames(total_sec, sr)?;
 
     let mut mix_buffer = alloc_zeroed_f32(total_frames)?;
-    let mut seen_cols = vec![false; width];
+    let seen_len = col_timeline
+        .iter()
+        .copied()
+        .filter(|&c| c < width)
+        .max()
+        .map_or(0, |m| m.saturating_add(1))
+        .min(MAX_UNROLL_GRID_COLS);
+    let mut seen_cols = vec![false; seen_len];
     let mut unique_pairs = [false; WAVEFORM_SLOTS];
     for &col_x in &col_timeline {
-        if col_x >= width || seen_cols[col_x] {
+        if col_x >= seen_cols.len() || seen_cols[col_x] {
             continue;
         }
         seen_cols[col_x] = true;

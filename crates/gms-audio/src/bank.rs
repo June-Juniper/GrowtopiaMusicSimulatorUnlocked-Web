@@ -28,11 +28,150 @@ pub const MAX_SAMPLE_SEMI_INDEX: i32 = 25;
 
 /// Minimum length of a ZIP End of Central Directory (EOCD) record.
 const ZIP_EOCD_MIN_LEN: usize = 22;
+/// Fixed length of a ZIP Central Directory File Header (CDFH) record.
+const ZIP_CDFH_FIXED_LEN: usize = 46;
+/// Fixed length of a ZIP64 End of Central Directory Locator record.
+const ZIP64_EOCD_LOCATOR_LEN: usize = 20;
 /// Maximum tail window to search for a ZIP EOCD record (`22 + u16::MAX`).
 const ZIP_EOCD_MAX_SEARCH: usize = ZIP_EOCD_MIN_LEN + u16::MAX as usize;
 
-/// Pre-validates that `zip_bytes` contains a single well-formed trailing EOCD record
-/// (`PK\x05\x06`) within the final 65,557 bytes, preventing `zip` EOCD backtracking DoS.
+/// Computes standard IEEE 802.3 CRC-32 (used for ZIP Unicode Path/Comment extra fields).
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Validates CDFH `extra_field` TLV records to match `zip` 2.6.1's `parse_extra_field`
+/// semantics while rejecting ZIP64 (`0x0001`) and AES (`0x9901`) records outright.
+fn validate_cdfh_extra_field(
+    extra: &[u8],
+    raw_fname: &[u8],
+    raw_comment: &[u8],
+) -> Result<(), AudioError> {
+    let mut current_fname = raw_fname;
+    let mut current_comment = raw_comment;
+    let mut offset = 0usize;
+
+    // `zip` 2.6.1 swallows `ZipError::Io` when fewer than 4 trailing bytes remain.
+    while offset + 4 <= extra.len() {
+        let tag = u16::from_le_bytes([extra[offset], extra[offset + 1]]);
+        let field_len = u16::from_le_bytes([extra[offset + 2], extra[offset + 3]]) as usize;
+        let data_start = offset + 4;
+
+        match tag {
+            0x0001 => {
+                return Err(AudioError::ZipError(
+                    "ZIP64 extra fields in sample bank archives are not supported".to_string(),
+                ));
+            }
+            0x9901 => {
+                return Err(AudioError::ZipError(
+                    "AES extra fields in sample bank archives are not supported".to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        let Some(data_end) = data_start.checked_add(field_len) else {
+            return Err(AudioError::ZipError(
+                "ZIP extra field length overflow".to_string(),
+            ));
+        };
+        if data_end > extra.len() {
+            return Err(AudioError::ZipError(
+                "ZIP extra field record is truncated".to_string(),
+            ));
+        }
+        let data = &extra[data_start..data_end];
+
+        match tag {
+            0x000a => {
+                // NTFS extra field
+                if field_len != 32
+                    || u16::from_le_bytes([data[4], data[5]]) != 0x0001
+                    || u16::from_le_bytes([data[6], data[7]]) != 24
+                {
+                    return Err(AudioError::ZipError(
+                        "Malformed NTFS extra field in ZIP central directory".to_string(),
+                    ));
+                }
+            }
+            0x5455 => {
+                // Extended Timestamp extra field
+                if field_len < 1 {
+                    return Err(AudioError::ZipError(
+                        "Malformed Extended Timestamp extra field in ZIP central directory"
+                            .to_string(),
+                    ));
+                }
+                let flags = data[0];
+                if (flags & 0b1111_1000) != 0
+                    || (field_len != 5 && field_len as u32 != 1 + 4 * flags.count_ones())
+                {
+                    return Err(AudioError::ZipError(
+                        "Malformed Extended Timestamp extra field in ZIP central directory"
+                            .to_string(),
+                    ));
+                }
+            }
+            0x7075 => {
+                // Info-ZIP Unicode Path extra field
+                if field_len < 5
+                    || data[0] != 1
+                    || std::str::from_utf8(&data[5..]).is_err()
+                    || u32::from_le_bytes([data[1], data[2], data[3], data[4]])
+                        != crc32_ieee(current_fname)
+                {
+                    return Err(AudioError::ZipError(
+                        "Malformed Unicode Path extra field in ZIP central directory".to_string(),
+                    ));
+                }
+                current_fname = &data[5..];
+            }
+            0x6375 => {
+                // Info-ZIP Unicode Comment extra field.
+                // Reject non-ASCII raw comments because `zip` 2.6.1 checks CRC-32 against
+                // the decoded UTF-8 `file.file_comment.as_bytes()`, whereas for ASCII raw,
+                // CP437, and UTF-8 bytes are identical.
+                if !raw_comment.is_ascii() {
+                    return Err(AudioError::ZipError(
+                        "Non-ASCII comment with Unicode Comment extra field in ZIP central directory"
+                            .to_string(),
+                    ));
+                }
+                if field_len < 5
+                    || data[0] != 1
+                    || std::str::from_utf8(&data[5..]).is_err()
+                    || u32::from_le_bytes([data[1], data[2], data[3], data[4]])
+                        != crc32_ieee(current_comment)
+                {
+                    return Err(AudioError::ZipError(
+                        "Malformed Unicode Comment extra field in ZIP central directory"
+                            .to_string(),
+                    ));
+                }
+                current_comment = &data[5..];
+            }
+            _ => {}
+        }
+
+        offset = data_end;
+    }
+
+    Ok(())
+}
+
+/// Pre-validates that `zip_bytes` contains a well-formed trailing EOCD record
+/// (`PK\x05\x06`) within the final 65,557 bytes and a complete, valid central directory,
+/// preventing `zip` EOCD backtracking DoS and parser-differential bypasses without
+/// false-rejecting archives whose compressed data contains raw `PK\x05\x06` bytes.
 fn validate_zip_eocd(zip_bytes: &[u8]) -> Result<(), AudioError> {
     let len = zip_bytes.len();
     if len < ZIP_EOCD_MIN_LEN {
@@ -44,85 +183,201 @@ fn validate_zip_eocd(zip_bytes: &[u8]) -> Result<(), AudioError> {
     let search_start = len.saturating_sub(ZIP_EOCD_MAX_SEARCH);
     let last_possible = len - ZIP_EOCD_MIN_LEN;
 
-    let mut eocd_pos: Option<usize> = None;
-    let mut sig_count: usize = 0;
-    for pos in search_start..=last_possible {
-        if &zip_bytes[pos..pos + 4] == b"PK\x05\x06" {
-            sig_count += 1;
-            if sig_count > 1 {
+    let mut last_err: Option<AudioError> = None;
+    for pos in (search_start..=last_possible).rev() {
+        if &zip_bytes[pos..pos + 4] != b"PK\x05\x06" {
+            continue;
+        }
+
+        let comment_len = u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]) as usize;
+        let remaining = len - (pos + ZIP_EOCD_MIN_LEN);
+        if comment_len != remaining {
+            last_err.get_or_insert_with(|| {
+                AudioError::ZipError(format!(
+                    "ZIP EOCD comment length {comment_len} does not match trailing bytes {remaining}"
+                ))
+            });
+            continue;
+        }
+
+        if zip_bytes[pos + 4..].windows(4).any(|w| w == b"PK\x05\x06") {
+            return Err(AudioError::ZipError(
+                "ZIP EOCD comment must not contain an embedded EOCD signature".to_string(),
+            ));
+        }
+
+        let disk_num = u16::from_le_bytes([zip_bytes[pos + 4], zip_bytes[pos + 5]]);
+        let cd_disk = u16::from_le_bytes([zip_bytes[pos + 6], zip_bytes[pos + 7]]);
+        let disk_entries = u16::from_le_bytes([zip_bytes[pos + 8], zip_bytes[pos + 9]]);
+        let total_entries = u16::from_le_bytes([zip_bytes[pos + 10], zip_bytes[pos + 11]]);
+        let cd_size = u32::from_le_bytes([
+            zip_bytes[pos + 12],
+            zip_bytes[pos + 13],
+            zip_bytes[pos + 14],
+            zip_bytes[pos + 15],
+        ]);
+        let cd_offset = u32::from_le_bytes([
+            zip_bytes[pos + 16],
+            zip_bytes[pos + 17],
+            zip_bytes[pos + 18],
+            zip_bytes[pos + 19],
+        ]);
+
+        if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
+            return Err(AudioError::ZipError(
+                "Multi-disk ZIP archives are not supported".to_string(),
+            ));
+        }
+        if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
+            return Err(AudioError::ZipError(
+                "ZIP64 sample bank archives are not supported".to_string(),
+            ));
+        }
+        if (total_entries as usize) > MAX_ZIP_ENTRIES {
+            return Err(AudioError::ZipError(format!(
+                "ZIP archive declares {total_entries} entries, exceeding maximum {MAX_ZIP_ENTRIES}"
+            )));
+        }
+
+        let cd_start = cd_offset as usize;
+        let cd_len = cd_size as usize;
+        let Some(cd_end) = cd_start.checked_add(cd_len) else {
+            return Err(AudioError::ZipError(
+                "ZIP central directory offset + size overflow".to_string(),
+            ));
+        };
+        if cd_end > pos {
+            return Err(AudioError::ZipError(
+                "ZIP central directory extends past EOCD record".to_string(),
+            ));
+        }
+
+        if pos.saturating_sub(cd_end) >= ZIP64_EOCD_LOCATOR_LEN
+            && &zip_bytes[pos - ZIP64_EOCD_LOCATOR_LEN..pos - ZIP64_EOCD_LOCATOR_LEN + 4]
+                == b"PK\x06\x07"
+        {
+            return Err(AudioError::ZipError(
+                "ZIP64 sample bank archives are not supported".to_string(),
+            ));
+        }
+
+        let mut cursor = cd_start;
+        for _ in 0..total_entries {
+            if !cursor
+                .checked_add(ZIP_CDFH_FIXED_LEN)
+                .is_some_and(|end| end <= cd_end)
+            {
                 return Err(AudioError::ZipError(
-                    "ZIP archive contains multiple EOCD signatures in trailing window".to_string(),
+                    "ZIP central directory header is truncated".to_string(),
                 ));
             }
-            eocd_pos = Some(pos);
+            if &zip_bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+                return Err(AudioError::ZipError(
+                    "ZIP central directory does not start with a valid header signature"
+                        .to_string(),
+                ));
+            }
+
+            let compression_method =
+                u16::from_le_bytes([zip_bytes[cursor + 10], zip_bytes[cursor + 11]]);
+            if compression_method == 99 {
+                return Err(AudioError::ZipError(
+                    "AES-encrypted sample bank archives are not supported".to_string(),
+                ));
+            }
+
+            let comp_size = u32::from_le_bytes([
+                zip_bytes[cursor + 20],
+                zip_bytes[cursor + 21],
+                zip_bytes[cursor + 22],
+                zip_bytes[cursor + 23],
+            ]);
+            let uncomp_size = u32::from_le_bytes([
+                zip_bytes[cursor + 24],
+                zip_bytes[cursor + 25],
+                zip_bytes[cursor + 26],
+                zip_bytes[cursor + 27],
+            ]);
+            let fname_len =
+                u16::from_le_bytes([zip_bytes[cursor + 28], zip_bytes[cursor + 29]]) as usize;
+            let extra_len =
+                u16::from_le_bytes([zip_bytes[cursor + 30], zip_bytes[cursor + 31]]) as usize;
+            let entry_comment_len =
+                u16::from_le_bytes([zip_bytes[cursor + 32], zip_bytes[cursor + 33]]) as usize;
+            let disk_start = u16::from_le_bytes([zip_bytes[cursor + 34], zip_bytes[cursor + 35]]);
+            let local_header_offset = u32::from_le_bytes([
+                zip_bytes[cursor + 42],
+                zip_bytes[cursor + 43],
+                zip_bytes[cursor + 44],
+                zip_bytes[cursor + 45],
+            ]);
+
+            if comp_size == u32::MAX
+                || uncomp_size == u32::MAX
+                || local_header_offset == u32::MAX
+                || disk_start == u16::MAX
+            {
+                return Err(AudioError::ZipError(
+                    "ZIP64 sample bank archives are not supported".to_string(),
+                ));
+            }
+            if disk_start != 0 {
+                return Err(AudioError::ZipError(
+                    "Multi-disk ZIP archives are not supported".to_string(),
+                ));
+            }
+            if (local_header_offset as usize) >= cd_start {
+                return Err(AudioError::ZipError(
+                    "ZIP local file entry offset must precede central directory".to_string(),
+                ));
+            }
+
+            let Some(fname_start) = cursor.checked_add(ZIP_CDFH_FIXED_LEN) else {
+                return Err(AudioError::ZipError(
+                    "ZIP central directory entry length overflow".to_string(),
+                ));
+            };
+            let Some(extra_start) = fname_start.checked_add(fname_len) else {
+                return Err(AudioError::ZipError(
+                    "ZIP central directory entry length overflow".to_string(),
+                ));
+            };
+            let Some(extra_end) = extra_start.checked_add(extra_len) else {
+                return Err(AudioError::ZipError(
+                    "ZIP central directory entry length overflow".to_string(),
+                ));
+            };
+            let Some(next_cursor) = extra_end.checked_add(entry_comment_len) else {
+                return Err(AudioError::ZipError(
+                    "ZIP central directory entry length overflow".to_string(),
+                ));
+            };
+            if next_cursor > cd_end {
+                return Err(AudioError::ZipError(
+                    "ZIP central directory entry extends past central directory".to_string(),
+                ));
+            }
+
+            validate_cdfh_extra_field(
+                &zip_bytes[extra_start..extra_end],
+                &zip_bytes[fname_start..extra_start],
+                &zip_bytes[extra_end..next_cursor],
+            )?;
+            cursor = next_cursor;
         }
+
+        if cursor != cd_end {
+            return Err(AudioError::ZipError(
+                "ZIP central directory size does not match parsed entries".to_string(),
+            ));
+        }
+
+        return Ok(());
     }
 
-    let Some(pos) = eocd_pos else {
-        return Err(AudioError::ZipError(
-            "ZIP archive missing trailing EOCD record".to_string(),
-        ));
-    };
-
-    let disk_num = u16::from_le_bytes([zip_bytes[pos + 4], zip_bytes[pos + 5]]);
-    let cd_disk = u16::from_le_bytes([zip_bytes[pos + 6], zip_bytes[pos + 7]]);
-    let disk_entries = u16::from_le_bytes([zip_bytes[pos + 8], zip_bytes[pos + 9]]);
-    let total_entries = u16::from_le_bytes([zip_bytes[pos + 10], zip_bytes[pos + 11]]);
-    let cd_size = u32::from_le_bytes([
-        zip_bytes[pos + 12],
-        zip_bytes[pos + 13],
-        zip_bytes[pos + 14],
-        zip_bytes[pos + 15],
-    ]);
-    let cd_offset = u32::from_le_bytes([
-        zip_bytes[pos + 16],
-        zip_bytes[pos + 17],
-        zip_bytes[pos + 18],
-        zip_bytes[pos + 19],
-    ]);
-    let comment_len = u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]) as usize;
-
-    let remaining = len - (pos + ZIP_EOCD_MIN_LEN);
-    if comment_len != remaining {
-        return Err(AudioError::ZipError(format!(
-            "ZIP EOCD comment length {comment_len} does not match trailing bytes {remaining}"
-        )));
-    }
-    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
-        return Err(AudioError::ZipError(
-            "Multi-disk ZIP archives are not supported".to_string(),
-        ));
-    }
-    if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
-        return Err(AudioError::ZipError(
-            "ZIP64 sample bank archives are not supported".to_string(),
-        ));
-    }
-    if (total_entries as usize) > MAX_ZIP_ENTRIES {
-        return Err(AudioError::ZipError(format!(
-            "ZIP archive declares {total_entries} entries, exceeding maximum {MAX_ZIP_ENTRIES}"
-        )));
-    }
-
-    let cd_start = cd_offset as usize;
-    let cd_len = cd_size as usize;
-    let Some(cd_end) = cd_start.checked_add(cd_len) else {
-        return Err(AudioError::ZipError(
-            "ZIP central directory offset + size overflow".to_string(),
-        ));
-    };
-    if cd_end > pos {
-        return Err(AudioError::ZipError(
-            "ZIP central directory extends past EOCD record".to_string(),
-        ));
-    }
-    if total_entries > 0 && (cd_len < 4 || &zip_bytes[cd_start..cd_start + 4] != b"PK\x01\x02") {
-        return Err(AudioError::ZipError(
-            "ZIP central directory does not start with a valid header signature".to_string(),
-        ));
-    }
-
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        AudioError::ZipError("ZIP archive missing trailing EOCD record".to_string())
+    }))
 }
 
 /// Computes lowercase hex SHA-256 of arbitrary bytes (e.g. `notes.zip` for IndexedDB cache keying).
@@ -473,13 +728,14 @@ impl SampleBank {
         if sample_key != "drum" {
             let nearest = self.by_inst[inst_idx]
                 .iter()
-                .min_by_key(|&&(idx, _)| ((idx - semi).abs(), idx));
+                .min_by_key(|&&(idx, _)| (idx.abs_diff(semi), idx));
 
             if let Some(&(nearest_idx, ref base_wav)) = nearest {
                 if base_wav.len() <= 1 {
                     return Cow::Borrowed(base_wav.as_slice());
                 }
-                let ratio = 2.0_f64.powf((semi - nearest_idx) as f64 / 12.0);
+                let delta = (semi as i64) - (nearest_idx as i64);
+                let ratio = 2.0_f64.powf((delta.clamp(-120, 120) as f64) / 12.0);
                 let new_len = (((base_wav.len() as f64) / ratio).round_ties_even().max(1.0)
                     as usize)
                     .min(MAX_SAMPLE_FRAMES);
@@ -504,5 +760,16 @@ impl SampleBank {
         };
         let semi = pitches[r] as i32;
         self.get_waveform_for_key_semi(ikey, semi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crc32_ieee;
+
+    #[test]
+    fn crc32_ieee_matches_standard_check_value() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
     }
 }

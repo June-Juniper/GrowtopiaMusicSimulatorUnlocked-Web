@@ -63,7 +63,7 @@ pub fn shape_waveform_for_duration_cow<'a>(
     sec_per_tick: f64,
     sample_rate: u32,
 ) -> Cow<'a, [f32]> {
-    if base_wav.len() <= 4 || inst_key == "drum" {
+    if base_wav.len() <= 4 || inst_key == "drum" || !sec_per_tick.is_finite() {
         return Cow::Borrowed(base_wav);
     }
 
@@ -74,7 +74,7 @@ pub fn shape_waveform_for_duration_cow<'a>(
     }
 
     let sr_f = sample_rate.max(1) as f64;
-    let dur_sec = ((dt as f64) * sec_per_tick).max(0.010);
+    let dur_sec = ((dt as f64) * sec_per_tick).clamp(0.010, 12.0);
     let min_f = (0.010 * sr_f) as usize;
     let target_f = ((dur_sec * sr_f).round_ties_even() as usize).max(min_f);
 
@@ -82,7 +82,7 @@ pub fn shape_waveform_for_duration_cow<'a>(
         let min_rel = (0.016 * sr_f) as usize;
         let max_rel = (0.045 * sr_f) as usize;
         let rel_f = target_f.min(max_rel).max(min_rel);
-        let end_f = base_wav.len().min(target_f + rel_f);
+        let end_f = base_wav.len().min(target_f.saturating_add(rel_f));
         let mut out = base_wav[..end_f].to_vec();
         let fade_start = end_f.saturating_sub(rel_f);
         apply_power_fadeout(&mut out[fade_start..end_f], 1.6);
@@ -92,7 +92,7 @@ pub fn shape_waveform_for_duration_cow<'a>(
     // Long / sustained note (dt > st)
     let rel_f = (0.065 * sr_f) as usize;
     let max_out_f = (sr_f * 12.0) as usize;
-    let total_out_f = (target_f + rel_f).min(max_out_f);
+    let total_out_f = target_f.saturating_add(rel_f).min(max_out_f);
 
     if total_out_f < base_wav.len() {
         let mut out = base_wav[..total_out_f].to_vec();

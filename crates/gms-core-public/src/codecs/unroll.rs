@@ -304,7 +304,9 @@ pub fn try_unroll_gmsu_events(
     }
 
     let start_c = (start_tick / st).min((width - 1) as u32) as usize;
-    let end_c = end_tick.map(|et| (et / st).min((width - 1) as u32) as usize);
+    let end_c = end_tick.map(|et| {
+        round_half_up_clamped(et as f64 / st as f64).clamp(0, (width - 1) as i64) as usize
+    });
     let col_timeline = unroll_repeat_flat_grid(&rep_grid, width, rows, start_c, end_c, None);
 
     let mut by_frame: Vec<(usize, i64, usize)> = Vec::with_capacity(project.events.len());
@@ -329,7 +331,7 @@ pub fn try_unroll_gmsu_events(
             }
             let e = &project.events[ev_idx];
             let ev_t = (base_t + dt).max(0);
-            if ev_t < start_tick as i64 && play_step == 0 && start_tick > 0 {
+            if ev_t < start_tick as i64 && start_tick > 0 {
                 continue;
             }
             if let Some(et) = end_tick {
@@ -354,8 +356,9 @@ pub fn try_unroll_gmsu_events(
         .map(|e| e.tick as u64 + e.duration_ticks.max(1) as u64)
         .max()
         .unwrap_or(0);
-    let unrolled_dur =
-        ((col_timeline.len() as u64 * st as u64).max(max_active_end)).min(u32::MAX as u64) as u32;
+    let timeline_end =
+        (origin_tick as u64).saturating_add((col_timeline.len() as u64).saturating_mul(st as u64));
+    let unrolled_dur = timeline_end.max(max_active_end).min(u32::MAX as u64) as u32;
 
     Ok((active_evs, col_timeline, unrolled_dur))
 }
@@ -400,6 +403,31 @@ pub fn unroll_tempo_map(
         return res;
     }
 
+    let mut baseline: Vec<(u32, u32)> = Vec::with_capacity(tempo_map.len() + 1);
+    {
+        let mut sorted_tm: Vec<(u32, u32)> =
+            tempo_map.iter().map(|&(t, u)| (t, u.max(1))).collect();
+        sorted_tm.sort_by_key(|&(t, _)| t);
+        for (t, u) in sorted_tm {
+            if let Some(last) = baseline.last_mut() {
+                if last.0 == t {
+                    last.1 = u;
+                    continue;
+                }
+            }
+            baseline.push((t, u));
+        }
+        if baseline.first().is_none_or(|&(t, _)| t > 0) {
+            baseline.insert(0, (0, def_us));
+        }
+    }
+    let baseline_tempo_at = |tick: u32| -> u32 {
+        let idx = baseline
+            .partition_point(|&(t, _)| t <= tick)
+            .saturating_sub(1);
+        baseline[idx].1
+    };
+
     let mut by_frame: BTreeMap<usize, Vec<(i64, u32)>> = BTreeMap::new();
     for &(t_tick, us_qn) in tempo_map {
         let us_val = us_qn.max(1);
@@ -411,26 +439,71 @@ pub fn unroll_tempo_map(
         entries.sort_by_key(|&(dt, _)| dt);
     }
 
+    let push_tempo = |unrolled: &mut Vec<(u32, u32)>,
+                      last_us: &mut Option<u32>,
+                      ev_t: u32,
+                      us_val: u32,
+                      force_at_zero: bool|
+     -> bool {
+        if let Some(last) = unrolled.last_mut() {
+            if last.0 == ev_t {
+                last.1 = us_val;
+                *last_us = Some(us_val);
+                return true;
+            }
+        }
+        if *last_us != Some(us_val) || (force_at_zero && ev_t == 0) {
+            if unrolled.len() >= MAX_UNROLLED_TEMPO_EVENTS {
+                return false;
+            }
+            unrolled.push((ev_t, us_val));
+            *last_us = Some(us_val);
+        }
+        true
+    };
+
     let mut unrolled: Vec<(u32, u32)> = Vec::new();
     let mut last_us: Option<u32> = None;
+    let mut prev_f_idx: Option<usize> = None;
     'timeline: for (play_step, &f_idx) in col_timeline.iter().enumerate() {
         let base_t = play_step as i64 * st as i64;
-        if let Some(entries) = by_frame.get(&f_idx) {
+        let is_jump = prev_f_idx.is_some_and(|prev| f_idx != prev.saturating_add(1));
+        prev_f_idx = Some(f_idx);
+
+        let entries = by_frame.get(&f_idx);
+        if let Some(entries) = entries {
             for &(dt, us_val) in entries {
-                let ev_t = (base_t + dt).max(0).min(u32::MAX as i64) as u32;
-                if let Some(last) = unrolled.last_mut() {
-                    if last.0 == ev_t {
-                        last.1 = us_val;
-                        last_us = Some(us_val);
-                        continue;
-                    }
+                if dt >= 0 {
+                    break;
                 }
-                if last_us != Some(us_val) || ev_t == 0 {
-                    if unrolled.len() >= MAX_UNROLLED_TEMPO_EVENTS {
-                        break 'timeline;
-                    }
-                    unrolled.push((ev_t, us_val));
-                    last_us = Some(us_val);
+                let ev_t = (base_t + dt).max(0).min(u32::MAX as i64) as u32;
+                if !push_tempo(&mut unrolled, &mut last_us, ev_t, us_val, true) {
+                    break 'timeline;
+                }
+            }
+        }
+
+        if is_jump {
+            let frame_start_tick = (f_idx as u64)
+                .saturating_mul(st as u64)
+                .min(u32::MAX as u64) as u32;
+            let active_us = baseline_tempo_at(frame_start_tick);
+            if last_us.unwrap_or(def_us) != active_us {
+                let ev_t = base_t.max(0).min(u32::MAX as i64) as u32;
+                if !push_tempo(&mut unrolled, &mut last_us, ev_t, active_us, false) {
+                    break 'timeline;
+                }
+            }
+        }
+
+        if let Some(entries) = entries {
+            for &(dt, us_val) in entries {
+                if dt < 0 {
+                    continue;
+                }
+                let ev_t = (base_t + dt).max(0).min(u32::MAX as i64) as u32;
+                if !push_tempo(&mut unrolled, &mut last_us, ev_t, us_val, true) {
+                    break 'timeline;
                 }
             }
         }
@@ -496,6 +569,20 @@ pub fn compute_unrolled_gmsu_span_sec(
     rendered_duration_sec: f64,
     from_range: bool,
 ) -> (f64, f64) {
+    let min_span = if from_range { 0.05 } else { 0.25 };
+    if col_timeline.is_empty() {
+        let origin_sec = unrolled_proj.tick_to_seconds(start_tick as f64);
+        let musical_span = if unrolled_proj.duration_ticks > start_tick {
+            (unrolled_proj.tick_to_seconds(unrolled_proj.duration_ticks as f64) - origin_sec)
+                .max(0.0)
+        } else {
+            rendered_duration_sec.max(0.0)
+        };
+        let span_sec = musical_span
+            .max(min_span)
+            .min(rendered_duration_sec.max(min_span));
+        return (origin_sec, span_sec);
+    }
     let origin_tick = (col_timeline[0] as u64)
         .saturating_mul(step_ticks.max(1) as u64)
         .min(u32::MAX as u64) as u32;
@@ -506,9 +593,115 @@ pub fn compute_unrolled_gmsu_span_sec(
         .min(u32::MAX as u64) as u32;
     let musical_span =
         (unrolled_proj.tick_to_seconds(unrolled_end_tick as f64) - origin_sec).max(0.0);
-    let min_span = if from_range { 0.05 } else { 0.25 };
     let span_sec = musical_span
         .max(min_span)
         .min(rendered_duration_sec.max(min_span));
     (origin_sec, span_sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unroll_tempo_map_restores_baseline_tempo_on_repeat_jump() {
+        // Tempo changes at col 0 (500k), col 1 (400k), col 3 (300k).
+        // Repeat jumps from col 3 back to col 2, which has no tempo event of its own;
+        // active tempo at col 2 (tick 240) is 400k and must be restored at play_step 4 (tick 480).
+        let tempo_map = vec![(0, 500_000), (120, 400_000), (360, 300_000)];
+        let col_timeline = vec![0, 1, 2, 3, 2, 3];
+        let unrolled = unroll_tempo_map(&tempo_map, &col_timeline, 120, 500_000);
+        assert_eq!(
+            unrolled,
+            vec![
+                (0, 500_000),
+                (120, 400_000),
+                (360, 300_000),
+                (480, 400_000),
+                (600, 300_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_unroll_tempo_map_coalesces_baseline_and_preserves_monotonicity() {
+        // Unsorted + duplicate tick 120 (last entry 420_000 wins); empty map has no spurious jump.
+        let tempo_map = vec![
+            (360, 300_000),
+            (120, 450_000),
+            (120, 420_000),
+            (230, 410_000), // rounds to f_idx=2, dt=-10
+        ];
+        let col_timeline = vec![0, 1, 2, 3, 2, 3];
+        let unrolled = unroll_tempo_map(&tempo_map, &col_timeline, 120, 500_000);
+        assert_eq!(
+            unrolled,
+            vec![
+                (0, 500_000),
+                (120, 420_000),
+                (230, 410_000),
+                (360, 300_000),
+                (470, 410_000),
+                (600, 300_000),
+            ]
+        );
+        for w in unrolled.windows(2) {
+            assert!(
+                w[0].0 < w[1].0,
+                "tempo map ticks must be strictly increasing"
+            );
+        }
+
+        // Empty tempo_map with repeat jump should not emit a redundant default_us entry.
+        let flat = unroll_tempo_map(&[], &[0, 1, 0, 1], 120, 500_000);
+        assert_eq!(flat, vec![(0, 500_000)]);
+    }
+
+    #[test]
+    fn test_try_unroll_gmsu_events_filters_pre_start_tick_at_play_step_1() {
+        // st = 120, start_tick = 100 -> start_c = 0, origin_tick = 0.
+        // Event at tick 80 rounds to f_idx = 1 (dt = -40), so at play_step = 1 its ev_t = 80 < 100
+        // and must be filtered out, while tick 110 (f_idx = 1, dt = -10, ev_t = 110 >= 100) stays.
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.duration_ticks = 360;
+        proj.events = vec![
+            GMSUEvent::new(
+                0,
+                120,
+                2,
+                ID_REPEAT_START as i32,
+                0,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ),
+            GMSUEvent::new(
+                240,
+                120,
+                2,
+                ID_REPEAT_END as i32,
+                0,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ),
+            GMSUEvent::new(80, 60, 0, 1, 2, 100, 60, 100, Some("piano"), None),
+            GMSUEvent::new(110, 60, 0, 1, 3, 100, 62, 100, Some("piano"), None),
+        ];
+
+        let (events, timeline, _) = try_unroll_gmsu_events(&proj, 100, None, Some(120)).unwrap();
+        assert_eq!(timeline, vec![0, 1, 2, 0, 1, 2]);
+        assert!(
+            events.iter().all(|e| e.tick >= 100),
+            "no unrolled event should leak before start_tick=100; got {:?}",
+            events.iter().map(|e| e.tick).collect::<Vec<_>>()
+        );
+        // First pass has only tick 110; second pass (offset +360) has 440 and 470.
+        let ticks: Vec<u32> = events.iter().map(|e| e.tick).collect();
+        assert_eq!(ticks, vec![110, 440, 470]);
+    }
 }

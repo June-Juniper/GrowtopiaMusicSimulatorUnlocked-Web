@@ -124,22 +124,70 @@ fn event_matches_cells(
     ev.cell_type == 0 && gear_slot_pairs.contains((ev.note_id, ev.row_y))
 }
 
-#[inline]
-fn sync_event_with_gear_volume(
-    ev: &mut GMSUEvent,
-    gears_by_row: &[Option<AudioGearCell>; STAFF_ROWS],
-) {
-    if ev.cell_type == 1 {
-        let ry = ev.row_y as usize;
-        if ry < STAFF_ROWS {
-            if let Some(cell) = gears_by_row[ry] {
-                if ev.vol_pct != cell.volume {
-                    ev.vol_pct = cell.volume;
-                    ev.raw_eff_vel = vol_pct_to_midi_vel(cell.volume);
-                }
+fn gear_contains_event_slots(gear: &AudioGearCell, ev: &GMSUEvent) -> bool {
+    for s in 0..MAX_GEAR_SLOTS {
+        let nid = ev.gear_data[s * 2];
+        let s_row = ev.gear_data[s * 2 + 1];
+        if is_musical_note_id(nid) {
+            let found = (0..MAX_GEAR_SLOTS)
+                .any(|gs| gear.gear_data[gs * 2] == nid && gear.gear_data[gs * 2 + 1] == s_row);
+            if !found {
+                return false;
             }
         }
     }
+    true
+}
+
+fn find_matching_gear(
+    ev: &GMSUEvent,
+    gears_by_row: &[Option<AudioGearCell>; STAFF_ROWS],
+) -> Option<(usize, AudioGearCell)> {
+    if ev.cell_type != 1 {
+        return None;
+    }
+    let has_any = (0..MAX_GEAR_SLOTS).any(|s| is_musical_note_id(ev.gear_data[s * 2]));
+    let ry = ev.row_y as usize;
+    if ry < STAFF_ROWS {
+        if let Some(gear) = gears_by_row[ry] {
+            if !has_any || gear_contains_event_slots(&gear, ev) {
+                return Some((ry, gear));
+            }
+        }
+    }
+    if !has_any {
+        return None;
+    }
+    for (r, gear_opt) in gears_by_row.iter().enumerate() {
+        if r == ry {
+            continue;
+        }
+        if let Some(gear) = *gear_opt {
+            if gear_contains_event_slots(&gear, ev) {
+                return Some((r, gear));
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn apply_matched_gear(ev: &mut GMSUEvent, matched_row: usize, cell: AudioGearCell) {
+    ev.row_y = matched_row as u8;
+    if ev.vol_pct != cell.volume {
+        ev.vol_pct = cell.volume;
+        ev.raw_eff_vel = vol_pct_to_midi_vel(cell.volume);
+    }
+}
+
+#[inline]
+fn sync_event_with_gear(
+    ev: &mut GMSUEvent,
+    gears_by_row: &[Option<AudioGearCell>; STAFF_ROWS],
+) -> Option<usize> {
+    let (matched_row, cell) = find_matching_gear(ev, gears_by_row)?;
+    apply_matched_gear(ev, matched_row, cell);
+    Some(matched_row)
 }
 
 fn append_repeat_markers_from_cells(
@@ -218,10 +266,11 @@ impl LineageColumn {
                 continue;
             }
             if event_matches_cells(&ev, &valid_musical_rows, &gear_slot_pairs) {
-                sync_event_with_gear_volume(&mut ev, &gears_by_row);
                 if ev.cell_type == 1 {
-                    if (ev.row_y as usize) < STAFF_ROWS {
-                        covered_gears |= 1u16 << ev.row_y;
+                    if let Some(matched_row) = sync_event_with_gear(&mut ev, &gears_by_row) {
+                        if matched_row < STAFF_ROWS {
+                            covered_gears |= 1u16 << matched_row;
+                        }
                     }
                 } else {
                     covered_plain.insert((ev.row_y, ev.note_id));
@@ -318,10 +367,11 @@ pub fn merge_window_sub_events(
     let span = window.len().max(1);
     let eff_step_ticks = step_ticks.max(1);
     let step_i = eff_step_ticks as i64;
-    let (valid_rows, gears_by_row, gear_slot_pairs) = extract_column_state(merged_cells, num_rows);
+    let eff_rows = if num_rows == 0 { STAFF_ROWS } else { num_rows };
+    let (valid_rows, gears_by_row, gear_slot_pairs) = extract_column_state(merged_cells, eff_rows);
 
     let mut merged_subs: Vec<(i64, GMSUEvent)> = Vec::new();
-    let mut seen_sigs: BTreeSet<(i64, u8, u8, u8)> = BTreeSet::new();
+    let mut seen_sigs: BTreeSet<(i64, u8, u8, u8, u8, [u8; 10])> = BTreeSet::new();
     let max_dt = (step_i - 1).max(0);
 
     for (w_idx, col) in window.iter().enumerate() {
@@ -344,25 +394,305 @@ pub fn merge_window_sub_events(
                 raw_scaled.clamp(min_dt, max_dt)
             };
 
+            let matched_gear = if ev.cell_type == 1 {
+                find_matching_gear(ev, &gears_by_row)
+            } else {
+                None
+            };
+            let resolved_row_y = matched_gear.map_or(ev.row_y, |(r, _)| r as u8);
+
             if span > 1 {
-                let sig = (scaled_dt, ev.row_y, ev.note_id, ev.raw_midi);
+                let gear_sig = if ev.cell_type == 1 {
+                    ev.gear_data
+                } else {
+                    [0u8; 10]
+                };
+                let sig = (
+                    scaled_dt,
+                    ev.cell_type,
+                    resolved_row_y,
+                    ev.note_id,
+                    ev.raw_midi,
+                    gear_sig,
+                );
                 if !seen_sigs.insert(sig) {
                     continue;
                 }
             }
 
             let mut cloned = ev.clone();
-            sync_event_with_gear_volume(&mut cloned, &gears_by_row);
+            if let Some((matched_row, cell)) = matched_gear {
+                apply_matched_gear(&mut cloned, matched_row, cell);
+            }
             cloned.duration_ticks = (cloned.duration_ticks / span as u32).max(1);
             merged_subs.push((scaled_dt, cloned));
         }
     }
 
-    append_repeat_markers_from_cells(
-        &mut merged_subs,
-        merged_cells,
-        if num_rows == 0 { STAFF_ROWS } else { num_rows },
-        eff_step_ticks,
-    );
+    append_repeat_markers_from_cells(&mut merged_subs, merged_cells, eff_rows, eff_step_ticks);
     Some(merged_subs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_merge_window_sub_events_preserves_distinct_audiogears() {
+        let gear_a_data = [1, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+        let gear_b_data = [1, 2, 3, 4, 0, 0, 0, 0, 0, 0];
+
+        // Both AudioGears share (row_y=0, note_id=50, raw_midi=60) and scale to scaled_dt=30,
+        // but carry distinct gear_data payloads.
+        let ev_a = GMSUEvent::new(
+            0,
+            120,
+            1,
+            50,
+            0,
+            100,
+            60,
+            127,
+            Some("piano"),
+            Some(&gear_a_data),
+        );
+        let ev_b = GMSUEvent::new(
+            0,
+            120,
+            1,
+            50,
+            0,
+            100,
+            60,
+            127,
+            Some("piano"),
+            Some(&gear_b_data),
+        );
+        let ev_a_dup = ev_a.clone();
+
+        let col0 = LineageColumn::new(
+            vec![Cell::Note(0); STAFF_ROWS],
+            vec![0],
+            false,
+            None,
+            Some(vec![(60, ev_a), (60, ev_a_dup)]),
+        );
+        let col1 = LineageColumn::new(
+            vec![Cell::Note(0); STAFF_ROWS],
+            vec![1],
+            false,
+            None,
+            Some(vec![(-60, ev_b)]),
+        );
+
+        let mut merged_cells = vec![Cell::Note(0); STAFF_ROWS];
+        merged_cells[0] = Cell::AudioGear(AudioGearCell {
+            gear_id: 50,
+            volume: 100,
+            gear_data: gear_a_data,
+        });
+        merged_cells[1] = Cell::AudioGear(AudioGearCell {
+            gear_id: 50,
+            volume: 100,
+            gear_data: gear_b_data,
+        });
+
+        let merged = merge_window_sub_events(&[col0, col1], &merged_cells, 120, STAFF_ROWS)
+            .expect("merged sub_events");
+        assert_eq!(
+            merged.len(),
+            2,
+            "distinct AudioGears must not collide; duplicate must dedup"
+        );
+        assert_eq!(merged[0].0, 30);
+        assert_eq!(merged[1].0, 30);
+        assert_eq!(merged[0].1.gear_data, gear_a_data);
+        assert_eq!(merged[1].1.gear_data, gear_b_data);
+    }
+
+    #[test]
+    fn test_merge_window_sub_events_zero_num_rows_uses_staff_rows() {
+        let note_ev = GMSUEvent::new(0, 120, 0, 1, 2, 100, 60, 127, Some("piano"), None);
+        let col = LineageColumn::new(
+            vec![Cell::Note(0); STAFF_ROWS],
+            vec![0],
+            false,
+            None,
+            Some(vec![(0, note_ev)]),
+        );
+
+        let mut merged_cells = vec![Cell::Note(0); STAFF_ROWS];
+        merged_cells[2] = Cell::Note(1);
+        merged_cells[5] = Cell::Note(ID_REPEAT_START);
+
+        let merged =
+            merge_window_sub_events(&[col], &merged_cells, 120, 0).expect("merged sub_events");
+        assert!(
+            merged
+                .iter()
+                .any(|(_, e)| e.cell_type == 0 && e.note_id == 1 && e.row_y == 2),
+            "musical note must be preserved when num_rows == 0"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|(_, e)| e.is_repeat() && e.note_id == ID_REPEAT_START && e.row_y == 5),
+            "repeat marker must be appended when num_rows == 0"
+        );
+    }
+
+    #[test]
+    fn test_sync_sub_events_relocated_and_swapped_audiogears() {
+        let gear_a_data = [1, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+        let gear_b_data = [3, 4, 4, 5, 0, 0, 0, 0, 0, 0];
+
+        // Originally ev_a was on row 0 (vol 100) and ev_b was on row 1 (vol 80).
+        let ev_a = GMSUEvent::new(
+            0,
+            120,
+            1,
+            15,
+            0,
+            100,
+            60,
+            127,
+            Some("piano"),
+            Some(&gear_a_data),
+        );
+        let ev_b = GMSUEvent::new(
+            0,
+            120,
+            1,
+            15,
+            1,
+            80,
+            64,
+            102,
+            Some("bass"),
+            Some(&gear_b_data),
+        );
+
+        // In cells: gear_b moved to row 0 (vol 50), gear_a moved to row 6 (vol 70).
+        let mut cells = vec![Cell::Note(0); STAFF_ROWS];
+        cells[0] = Cell::AudioGear(AudioGearCell {
+            gear_id: 15,
+            volume: 50,
+            gear_data: gear_b_data,
+        });
+        cells[6] = Cell::AudioGear(AudioGearCell {
+            gear_id: 15,
+            volume: 70,
+            gear_data: gear_a_data,
+        });
+
+        let mut col = LineageColumn::new(
+            cells,
+            vec![0],
+            false,
+            None,
+            Some(vec![(12, ev_a), (24, ev_b)]),
+        );
+        col.sync_sub_events_with_cells(STAFF_ROWS, 120);
+
+        let subs = col.sub_events.expect("sub_events");
+        // Must have exactly 2 AudioGear events (no duplicate synthesis for row 6).
+        assert_eq!(subs.len(), 2);
+
+        let sub_a = subs
+            .iter()
+            .find(|(_, e)| e.gear_data == gear_a_data)
+            .expect("gear_a");
+        assert_eq!(sub_a.0, 12);
+        assert_eq!(sub_a.1.row_y, 6);
+        assert_eq!(sub_a.1.vol_pct, 70);
+        assert_eq!(sub_a.1.raw_eff_vel, vol_pct_to_midi_vel(70));
+
+        let sub_b = subs
+            .iter()
+            .find(|(_, e)| e.gear_data == gear_b_data)
+            .expect("gear_b");
+        assert_eq!(sub_b.0, 24);
+        assert_eq!(sub_b.1.row_y, 0);
+        assert_eq!(sub_b.1.vol_pct, 50);
+        assert_eq!(sub_b.1.raw_eff_vel, vol_pct_to_midi_vel(50));
+    }
+
+    #[test]
+    fn test_merge_window_sub_events_relocated_audiogear_updates_row_and_volume() {
+        let gear_a_data = [1, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+        let gear_b_data = [3, 4, 4, 5, 0, 0, 0, 0, 0, 0];
+
+        let ev_a = GMSUEvent::new(
+            0,
+            120,
+            1,
+            15,
+            0,
+            100,
+            60,
+            127,
+            Some("piano"),
+            Some(&gear_a_data),
+        );
+        let ev_b = GMSUEvent::new(
+            0,
+            120,
+            1,
+            15,
+            0,
+            100,
+            64,
+            127,
+            Some("bass"),
+            Some(&gear_b_data),
+        );
+
+        let col0 = LineageColumn::new(
+            vec![Cell::Note(0); STAFF_ROWS],
+            vec![0],
+            false,
+            None,
+            Some(vec![(0, ev_a)]),
+        );
+        let col1 = LineageColumn::new(
+            vec![Cell::Note(0); STAFF_ROWS],
+            vec![1],
+            false,
+            None,
+            Some(vec![(0, ev_b)]),
+        );
+
+        // In merged_cells: gear_a is at row 0 (vol 40), gear_b was relocated to row 3 (vol 75).
+        let mut merged_cells = vec![Cell::Note(0); STAFF_ROWS];
+        merged_cells[0] = Cell::AudioGear(AudioGearCell {
+            gear_id: 15,
+            volume: 40,
+            gear_data: gear_a_data,
+        });
+        merged_cells[3] = Cell::AudioGear(AudioGearCell {
+            gear_id: 15,
+            volume: 75,
+            gear_data: gear_b_data,
+        });
+
+        let merged = merge_window_sub_events(&[col0, col1], &merged_cells, 120, STAFF_ROWS)
+            .expect("merged sub_events");
+        assert_eq!(merged.len(), 2);
+
+        let sub_a = merged
+            .iter()
+            .find(|(_, e)| e.gear_data == gear_a_data)
+            .expect("gear_a");
+        assert_eq!(sub_a.1.row_y, 0);
+        assert_eq!(sub_a.1.vol_pct, 40);
+        assert_eq!(sub_a.1.raw_eff_vel, vol_pct_to_midi_vel(40));
+
+        let sub_b = merged
+            .iter()
+            .find(|(_, e)| e.gear_data == gear_b_data)
+            .expect("gear_b");
+        assert_eq!(sub_b.1.row_y, 3);
+        assert_eq!(sub_b.1.vol_pct, 75);
+        assert_eq!(sub_b.1.raw_eff_vel, vol_pct_to_midi_vel(75));
+    }
 }

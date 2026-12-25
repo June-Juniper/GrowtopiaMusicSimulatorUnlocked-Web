@@ -1045,10 +1045,15 @@ fn test_smf_overlapping_same_pitch_notes_and_5byte_vlq() {
 
 #[test]
 fn test_unroll_tempo_map_leading_default_and_intra_frame_sort() {
-    // First entry at tick 240 > 0 must emit (0, default_us) first
+    // First entry at tick 240 > 0 must emit (0, default_us) first, and jumping back from
+    // frame 2 to frame 1 (play_step=3, tick 360) must restore the baseline tempo (500_000)
+    // before re-applying 250_000 on frame 2 (play_step=4, tick 480).
     let tl = vec![0, 1, 2, 1, 2, 3];
     let tmap = unroll_tempo_map(&[(240, 250_000)], &tl, 120, 500_000);
-    assert_eq!(tmap, vec![(0, 500_000), (240, 250_000)]);
+    assert_eq!(
+        tmap,
+        vec![(0, 500_000), (240, 250_000), (360, 500_000), (480, 250_000)]
+    );
 
     // Intra-frame entries (both rounding to frame 1 at st=120) must be sorted by dt
     let tmap_unsorted =

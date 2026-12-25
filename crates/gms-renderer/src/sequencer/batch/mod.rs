@@ -154,7 +154,7 @@ pub(crate) fn build_playhead_primitives(
         SequencerViewMode::Gmsu => vp.tick_to_x(pu),
         SequencerViewMode::Gmsf => vp.col_to_x(pu) + vp.pixels_per_col * 0.5,
     };
-    if px < lw || px > w {
+    if !px.is_finite() || px < lw || px > w {
         return None;
     }
     let grid_bottom = vp.grid_bottom();

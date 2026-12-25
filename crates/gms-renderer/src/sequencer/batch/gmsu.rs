@@ -569,6 +569,9 @@ fn draw_gmsu_events(
     }
 
     let hovered_idx = vp.hover_local_pos.and_then(|[hx, hy]| {
+        if hx < lw || hx > w || hy < hh {
+            return None;
+        }
         scratch
             .visible_gmsu
             .iter()
@@ -598,9 +601,11 @@ fn draw_gmsu_events(
         let y1 = item.y1;
         let raw_y0 = item.raw_y0;
         let cell_w = x1 - x0;
-        let show_row_text = (raw_y0 + y1) * 0.5 >= hh + 2.0;
+        let show_row_text = (raw_y0 + y1) * 0.5 >= hh + 7.0;
 
-        let (vis_x0, vis_x1) = scratch.vis_spans[idx];
+        let (raw_vis_x0, raw_vis_x1) = scratch.vis_spans[idx];
+        let vis_x0 = raw_vis_x0.max(lw);
+        let vis_x1 = raw_vis_x1.min(w);
         let vis_w = (vis_x1 - vis_x0).max(0.0);
         let is_hovered = hovered_idx == Some(idx);
 
@@ -652,7 +657,7 @@ fn draw_gmsu_events(
                     0.0,
                     flags,
                 );
-                if show_row_text && (is_hovered || vis_w >= min_char_w) {
+                if show_row_text && vis_w > 0.0 && (is_hovered || vis_w >= min_char_w) {
                     let style = TextStyle::mono_bold(8);
                     let (tw, _) = atlas.measure_text(sym, style);
                     if tw + 3.0 <= vis_w {
@@ -672,7 +677,7 @@ fn draw_gmsu_events(
                                 anchor_x0: vis_x0,
                                 y0,
                                 y1,
-                                min_w: cell_w,
+                                min_w: vis_w,
                                 pad: 4.0,
                                 text_w: tw,
                                 lw,
@@ -698,7 +703,7 @@ fn draw_gmsu_events(
                     flags |= quad_flags::TOP_BEVEL;
                 }
                 out.push_quad(1, x0, y0, x1, y1, gold, outline_col, outline_w, 0.0, flags);
-                if show_row_text && (is_hovered || vis_w >= min_char_w) {
+                if show_row_text && vis_w > 0.0 && (is_hovered || vis_w >= min_char_w) {
                     label_buf.clear();
                     let _ = write!(label_buf, "@Gear({slot_count}) {}%", ev.vol_pct);
                     let style = TextStyle::mono_bold(7);
@@ -720,7 +725,7 @@ fn draw_gmsu_events(
                                 anchor_x0: vis_x0,
                                 y0,
                                 y1,
-                                min_w: cell_w,
+                                min_w: vis_w,
                                 pad: 5.0,
                                 text_w: full_w,
                                 lw,
@@ -772,8 +777,10 @@ fn draw_gmsu_events(
                 }
                 if cell_w >= 14.0 {
                     flags |= quad_flags::RESIZE_HANDLE;
-                    if ev.is_primary_selected || ev.is_multi_selected {
+                    if ev.is_primary_selected {
                         flags |= quad_flags::RESIZE_PRIMARY_SEL;
+                    } else if ev.is_multi_selected {
+                        flags |= quad_flags::RESIZE_MULTI_SEL;
                     }
                 }
                 let vel_frac = (ev.vol_pct as f32 / 100.0).clamp(0.0, 1.0);
@@ -789,7 +796,7 @@ fn draw_gmsu_events(
                     vel_frac,
                     flags,
                 );
-                if show_row_text && (is_hovered || vis_w >= min_char_w) {
+                if show_row_text && vis_w > 0.0 && (is_hovered || vis_w >= min_char_w) {
                     label_buf.clear();
                     let _ = write!(label_buf, "{letter}{accidental}[{note_id}]");
                     if dt != 0 {

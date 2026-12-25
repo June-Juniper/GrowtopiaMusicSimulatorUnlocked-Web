@@ -73,8 +73,8 @@ impl GMSFProject {
         if self.grid.len() < self.rows {
             self.grid
                 .resize(self.rows, vec![Cell::Note(0); self.columns]);
-        } else if self.grid.len() > STAFF_ROWS {
-            self.grid.truncate(STAFF_ROWS);
+        } else if self.grid.len() > self.rows {
+            self.grid.truncate(self.rows);
         }
         for row in self.grid.iter_mut().take(self.rows) {
             if row.len() < self.columns {
@@ -82,6 +82,7 @@ impl GMSFProject {
             }
             for cell in row.iter_mut().take(self.columns) {
                 if let Cell::AudioGear(gear) = cell {
+                    gear.gear_id = self.audio_gear_id;
                     gear.volume = gear.volume.clamp(1, 100);
                 }
             }
@@ -247,7 +248,11 @@ pub fn serialize_gmsf_bytes(
     let cols_i = cols.min(65535);
     let rows_i = rows.min(65535);
     let bpm_i = bpm.clamp(1, 1000);
-    let gear_id_i = audio_gear_id.clamp(1, 255);
+    let gear_id_i = if audio_gear_id != 0 {
+        audio_gear_id
+    } else {
+        ID_AUDIO_GEAR
+    };
 
     for (r, row) in grid.iter().take(rows_i).enumerate() {
         if row.len() < cols_i {
@@ -378,4 +383,56 @@ pub fn probe_gms_bytes(data: &[u8]) -> Option<ProbeInfo> {
         has_racks: racks_count > 0,
         metadata: parsed.metadata,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_gmsf_zero_audio_gear_id_maps_to_id_audio_gear() {
+        let mut grid = vec![vec![Cell::Note(0); 2]; STAFF_ROWS];
+        grid[0][0] = Cell::Note(1); // Piano note must NOT be treated as AudioGear
+        grid[1][0] = Cell::AudioGear(AudioGearCell::new(0, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 80));
+
+        let bytes = serialize_gmsf_bytes(120, 2, &grid, 0, "").expect("serialize gmsf");
+        assert_eq!(
+            bytes[5], ID_AUDIO_GEAR,
+            "serialize_gmsf_bytes must map audio_gear_id == 0 to ID_AUDIO_GEAR"
+        );
+
+        let parsed = parse_gmsf_bytes(&bytes).expect("parse gmsf");
+        assert_eq!(parsed.audio_gear_id, ID_AUDIO_GEAR);
+        assert_eq!(parsed.grid[0][0], Cell::Note(1));
+        assert!(
+            matches!(parsed.grid[1][0], Cell::AudioGear(g) if g.gear_id == ID_AUDIO_GEAR && g.volume == 80)
+        );
+    }
+
+    #[test]
+    fn test_gmsf_sanitize_normalizes_audio_gear_ids() {
+        let mut grid = vec![vec![Cell::Note(0); 2]; STAFF_ROWS];
+        grid[0][0] = Cell::AudioGear(AudioGearCell::new(0, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 50));
+        grid[0][1] = Cell::AudioGear(AudioGearCell::new(1, &[2, 1, 0, 0, 0, 0, 0, 0, 0, 0], 150));
+
+        let mut proj = GMSFProject {
+            ver: 1,
+            magic: 0x4D47,
+            audio_gear_id: 0,
+            bpm: 120,
+            columns: 2,
+            rows: STAFF_ROWS,
+            grid,
+            metadata: String::new(),
+        };
+        proj.sanitize();
+
+        assert_eq!(proj.audio_gear_id, ID_AUDIO_GEAR);
+        assert!(
+            matches!(proj.grid[0][0], Cell::AudioGear(g) if g.gear_id == ID_AUDIO_GEAR && g.volume == 50)
+        );
+        assert!(
+            matches!(proj.grid[0][1], Cell::AudioGear(g) if g.gear_id == ID_AUDIO_GEAR && g.volume == 100)
+        );
+    }
 }

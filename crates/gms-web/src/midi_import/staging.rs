@@ -77,11 +77,7 @@ impl MidiImportState {
                     .iter()
                     .map(|t| {
                         let mut cfg = t.config.clone();
-                        cfg.enabled = if any_solo {
-                            t.solo && !t.muted && t.config.enabled
-                        } else {
-                            !t.muted && t.config.enabled
-                        };
+                        cfg.enabled = t.is_effectively_enabled(any_solo);
                         cfg.base_midi = if t.use_auto_base_midi {
                             None
                         } else {

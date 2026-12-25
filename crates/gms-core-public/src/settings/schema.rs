@@ -230,7 +230,8 @@ impl Default for AppSettings {
     }
 }
 
-pub const SCHEMA_INT_BOUNDS: [(&str, i64, i64); 19] = [
+pub const SCHEMA_INT_BOUNDS: [(&str, i64, i64); 20] = [
+    ("version", 1, 1),
     ("ui.row_height", 8, 128),
     ("ui.default_active_note_id", 1, 34),
     ("ui.default_draw_vol_pct", 1, 100),

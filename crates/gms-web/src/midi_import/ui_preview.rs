@@ -61,8 +61,9 @@ pub(super) fn show_import_viewport_column(
         if lanes.len() > state.tracks.len() {
             lanes.truncate(state.tracks.len());
         }
+        let any_solo = state.tracks.iter().any(|t| t.solo);
         for (idx, t) in state.tracks.iter().enumerate() {
-            let enabled = t.config.enabled && !t.muted;
+            let enabled = t.is_effectively_enabled(any_solo);
             if let Some(slot) = lanes.get_mut(idx) {
                 slot.track_idx = t.analysis.track_idx;
                 slot.enabled = enabled;

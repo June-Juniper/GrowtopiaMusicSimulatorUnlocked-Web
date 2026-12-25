@@ -229,6 +229,19 @@ where
     input.click();
 }
 
+struct OpenCallbacksGuard {
+    req: web_sys::IdbOpenDbRequest,
+}
+
+impl Drop for OpenCallbacksGuard {
+    fn drop(&mut self) {
+        self.req.set_onupgradeneeded(None);
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+        self.req.set_onblocked(None);
+    }
+}
+
 async fn open_idb() -> Result<web_sys::IdbDatabase, String> {
     use futures_channel_oneshot::Receiver;
 
@@ -259,7 +272,6 @@ async fn open_idb() -> Result<web_sys::IdbDatabase, String> {
             let _ = db.create_object_store(IDB_STORE_AUTOSAVE);
         }
     });
-    req.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
 
     let (tx, rx) = Receiver::new();
     let tx_ok = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
@@ -292,15 +304,23 @@ async fn open_idb() -> Result<web_sys::IdbDatabase, String> {
         }
     });
 
-    req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
-    req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-    req.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
+    // Declare guard after closures so Drop detaches callbacks from req before closures drop.
+    let guard = OpenCallbacksGuard { req };
+    guard
+        .req
+        .set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+    guard
+        .req
+        .set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    guard
+        .req
+        .set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    guard
+        .req
+        .set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
 
     let result = rx.await_result().await;
-    req.set_onupgradeneeded(None);
-    req.set_onsuccess(None);
-    req.set_onerror(None);
-    req.set_onblocked(None);
+    drop(guard);
     drop(on_upgrade);
     drop(on_success);
     drop(on_error);
@@ -374,12 +394,12 @@ thread_local! {
 }
 
 fn clear_cached_idb() {
-    CACHED_IDB.with(|slot| {
-        if let Some(old) = slot.borrow_mut().take() {
-            old.db.set_onclose(None);
-            old.db.set_onversionchange(None);
-        }
-    });
+    let old = CACHED_IDB.with(|slot| slot.borrow_mut().take());
+    if let Some(old) = old {
+        old.db.set_onclose(None);
+        old.db.set_onversionchange(None);
+        old.db.close();
+    }
 }
 
 async fn get_or_open_idb() -> Result<web_sys::IdbDatabase, String> {
@@ -387,6 +407,13 @@ async fn get_or_open_idb() -> Result<web_sys::IdbDatabase, String> {
         return Ok(db);
     }
     let db = open_idb().await?;
+
+    // If a concurrent open already populated CACHED_IDB while we awaited, close this
+    // duplicate handle (which has no closures attached) and return the live cached DB.
+    if let Some(existing) = CACHED_IDB.with(|slot| slot.borrow().as_ref().map(|h| h.db.clone())) {
+        db.close();
+        return Ok(existing);
+    }
 
     let on_close = Closure::<dyn FnMut(web_sys::Event)>::new(|_ev: web_sys::Event| {
         clear_cached_idb();
@@ -399,6 +426,7 @@ async fn get_or_open_idb() -> Result<web_sys::IdbDatabase, String> {
     db.set_onclose(Some(on_close.as_ref().unchecked_ref()));
     db.set_onversionchange(Some(on_versionchange.as_ref().unchecked_ref()));
 
+    clear_cached_idb();
     CACHED_IDB.with(|slot| {
         *slot.borrow_mut() = Some(CachedIdbHandle {
             db: db.clone(),
@@ -443,6 +471,22 @@ fn slices_to_uint8_array(slices: &[&[u8]]) -> Result<js_sys::Uint8Array, String>
     Ok(arr)
 }
 
+struct PutCallbacksGuard {
+    tx: web_sys::IdbTransaction,
+    reqs: Vec<web_sys::IdbRequest>,
+}
+
+impl Drop for PutCallbacksGuard {
+    fn drop(&mut self) {
+        for req in &self.reqs {
+            req.set_onerror(None);
+        }
+        self.tx.set_oncomplete(None);
+        self.tx.set_onabort(None);
+        self.tx.set_onerror(None);
+    }
+}
+
 async fn idb_put_entries_inner(
     store_name: &str,
     entries: &[(&str, &[&[u8]])],
@@ -452,6 +496,18 @@ async fn idb_put_entries_inner(
         return Ok(());
     }
     use futures_channel_oneshot::Receiver;
+
+    // Materialize all Uint8Array values before opening/binding the IDB transaction so
+    // errors never leave callbacks attached and the transaction cannot auto-commit early.
+    let mut prepared: Vec<(&str, js_sys::Uint8Array)> = Vec::with_capacity(entries.len());
+    for &(key, slices) in entries {
+        let val = if slices.len() == 1 {
+            js_sys::Uint8Array::from(slices[0])
+        } else {
+            slices_to_uint8_array(slices)?
+        };
+        prepared.push((key, val));
+    }
 
     let tx = open_transaction(store_name, web_sys::IdbTransactionMode::Readwrite).await?;
     let store = tx
@@ -489,31 +545,31 @@ async fn idb_put_entries_inner(
         }
     });
 
-    tx.set_oncomplete(Some(on_tx_complete.as_ref().unchecked_ref()));
-    tx.set_onabort(Some(on_tx_abort.as_ref().unchecked_ref()));
-    tx.set_onerror(Some(on_tx_err.as_ref().unchecked_ref()));
+    // Declare guard after closures so Drop detaches callbacks from tx/reqs before closures drop.
+    let mut guard = PutCallbacksGuard {
+        tx,
+        reqs: Vec::with_capacity(prepared.len()),
+    };
+    guard
+        .tx
+        .set_oncomplete(Some(on_tx_complete.as_ref().unchecked_ref()));
+    guard
+        .tx
+        .set_onabort(Some(on_tx_abort.as_ref().unchecked_ref()));
+    guard
+        .tx
+        .set_onerror(Some(on_tx_err.as_ref().unchecked_ref()));
 
-    let mut reqs = Vec::with_capacity(entries.len());
-    for &(key, slices) in entries {
-        let val = if slices.len() == 1 {
-            js_sys::Uint8Array::from(slices[0])
-        } else {
-            slices_to_uint8_array(slices)?
-        };
+    for (key, val) in prepared {
         let req = store
             .put_with_key(&val.into(), &wasm_bindgen::JsValue::from_str(key))
             .map_err(|e| format!("IDB put error: {e:?}"))?;
         req.set_onerror(Some(on_req_err.as_ref().unchecked_ref()));
-        reqs.push(req);
+        guard.reqs.push(req);
     }
 
     let res = rx.await_result().await;
-    for req in reqs {
-        req.set_onerror(None);
-    }
-    tx.set_oncomplete(None);
-    tx.set_onabort(None);
-    tx.set_onerror(None);
+    drop(guard);
     drop(on_tx_complete);
     drop(on_req_err);
     drop(on_tx_abort);
@@ -540,6 +596,17 @@ pub async fn idb_put_batch(store_name: &str, entries: &[(&str, &[u8])]) -> Resul
 /// Stores concatenated byte slices under `key` inside a single `Uint8Array` without intermediate copies.
 pub async fn idb_put_slices(store_name: &str, key: &str, slices: &[&[u8]]) -> Result<(), String> {
     idb_put_entries_inner(store_name, &[(key, slices)]).await
+}
+
+struct GetCallbacksGuard {
+    req: web_sys::IdbRequest,
+}
+
+impl Drop for GetCallbacksGuard {
+    fn drop(&mut self) {
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+    }
 }
 
 /// Loads raw bytes for `key` from IndexedDB `store_name`.
@@ -577,10 +644,15 @@ pub async fn idb_get_bytes(store_name: &str, key: &str) -> Result<Option<Vec<u8>
         }
     });
 
-    req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
-    req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+    // Declare guard after closures so Drop detaches callbacks from req before closures drop.
+    let guard = GetCallbacksGuard { req };
+    guard
+        .req
+        .set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
+    guard.req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
     let res = rx.await_result().await;
-    req.set_onsuccess(None);
-    req.set_onerror(None);
+    drop(guard);
+    drop(on_ok);
+    drop(on_err);
     res
 }

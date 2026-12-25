@@ -234,29 +234,27 @@ pub fn gmsf_to_midi_bytes(
                 continue;
             }
             let cell = row[x];
+            if let Cell::AudioGear(gear) = cell {
+                let vel = vol_pct_to_midi_vel(gear.volume);
+                for s in 0..MAX_GEAR_SLOTS {
+                    let sub_id = gear.gear_data[s * 2];
+                    let sub_y = gear.gear_data[s * 2 + 1] as usize;
+                    if sub_id == 0 {
+                        continue;
+                    }
+                    let (Some(ikey), Some(midi_n)) =
+                        compute_cell_midi_note_fast(sub_id, sub_y, &base_midi_table, drum_rows)
+                    else {
+                        continue;
+                    };
+                    let ch = allocate_midi_channel(&mut ch_by_key, &mut used_ch, ikey);
+                    push_note(ikey, ch, midi_n, tick_on, vel)?;
+                }
+                continue;
+            }
             let cid = get_cell_id(&cell);
             if cid == 0 || cid == ID_REPEAT_START || cid == ID_REPEAT_END {
                 continue;
-            }
-            if cid == audio_gear_id {
-                if let Cell::AudioGear(gear) = cell {
-                    let vel = vol_pct_to_midi_vel(gear.volume);
-                    for s in 0..MAX_GEAR_SLOTS {
-                        let sub_id = gear.gear_data[s * 2];
-                        let sub_y = gear.gear_data[s * 2 + 1] as usize;
-                        if sub_id == 0 {
-                            continue;
-                        }
-                        let (Some(ikey), Some(midi_n)) =
-                            compute_cell_midi_note_fast(sub_id, sub_y, &base_midi_table, drum_rows)
-                        else {
-                            continue;
-                        };
-                        let ch = allocate_midi_channel(&mut ch_by_key, &mut used_ch, ikey);
-                        push_note(ikey, ch, midi_n, tick_on, vel)?;
-                    }
-                    continue;
-                }
             }
             let (Some(ikey), Some(midi_n)) =
                 compute_cell_midi_note_fast(cid, y, &base_midi_table, drum_rows)
@@ -273,7 +271,7 @@ pub fn gmsf_to_midi_bytes(
         emit_resolved_notes(spans, track_events.entry(key).or_default());
     }
 
-    let us_per_qn = bpm_to_us_per_qn(bpm_c as f64);
+    let us_per_qn = bpm_to_us_per_qn(bpm_c as f64).clamp(1, 0x00FF_FFFF);
     let mut t0 = vec![
         ExportSmfEvent {
             tick: 0,
@@ -442,7 +440,12 @@ pub fn gmsu_to_midi_bytes(
     let export_tmap = if unroll_loops {
         unroll_tempo_map(src_tmap, &col_timeline, st, us_per_qn)
     } else {
-        src_tmap.to_vec()
+        let mut tmap = src_tmap.to_vec();
+        tmap.sort_by_key(|&(t, _)| t);
+        if tmap.first().is_none_or(|&(t, _)| t > 0) {
+            tmap.insert(0, (0, us_per_qn));
+        }
+        tmap
     };
 
     let mut t0 = vec![
@@ -489,4 +492,66 @@ pub fn gmsu_to_midi_bytes(
         &mut ch_by_key,
         &mut used_ch,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codecs::smf::parser::{parse_smf_bytes, SmfEventKind};
+    use crate::models::cells::AudioGearCell;
+    use crate::registry::{ID_AUDIO_GEAR, STAFF_ROWS};
+
+    #[test]
+    fn test_gmsf_to_midi_exports_audio_gear_with_zero_or_mismatched_gear_id() {
+        let mut grid = vec![vec![Cell::Note(0); 2]; STAFF_ROWS];
+        // Col 0, row 0: AudioGear with gear_id == 0 (previously dropped by cid == 0 check).
+        // Slot 0: Piano (id=1) at row 2, volume 50%.
+        grid[0][0] = Cell::AudioGear(AudioGearCell::new(0, &[1, 2, 0, 0, 0, 0, 0, 0, 0, 0], 50));
+        // Col 1, row 0: AudioGear with mismatched gear_id == 1 (Piano ID, previously
+        // misexported as a plain Piano note at row 0 with velocity 127).
+        // Slot 0: Bass (id=3) at row 4, volume 75%.
+        grid[0][1] = Cell::AudioGear(AudioGearCell::new(1, &[3, 4, 0, 0, 0, 0, 0, 0, 0, 0], 75));
+
+        let gmsf = GMSFProject {
+            ver: 1,
+            magic: 0x4D47,
+            audio_gear_id: ID_AUDIO_GEAR,
+            bpm: 120,
+            columns: 2,
+            rows: STAFF_ROWS,
+            grid,
+            metadata: String::new(),
+        };
+
+        let midi_bytes = gmsf_to_midi_bytes(&gmsf, 480, false, false).expect("export gmsf to midi");
+        let smf = parse_smf_bytes(&midi_bytes).expect("parse exported midi");
+
+        let mut note_ons: Vec<(u32, u8, u8)> = Vec::new();
+        for trk in &smf.tracks {
+            for ev in &trk.events {
+                if let SmfEventKind::NoteOn { note, vel, .. } = ev.kind {
+                    if vel > 0 {
+                        note_ons.push((ev.tick, note, vel));
+                    }
+                }
+            }
+        }
+        note_ons.sort_by_key(|&(tick, note, _)| (tick, note));
+
+        let base_midi_by_key = merge_base_midi_map(None, &gmsf.metadata);
+        let base_midi_table = resolve_base_midi_table(&base_midi_by_key);
+        let (_, expected_note_0) =
+            compute_cell_midi_note_fast(1, 2, &base_midi_table, &DRUM_ROWS_FIXED);
+        let (_, expected_note_1) =
+            compute_cell_midi_note_fast(3, 4, &base_midi_table, &DRUM_ROWS_FIXED);
+
+        assert_eq!(
+            note_ons,
+            vec![
+                (0, expected_note_0.unwrap(), vol_pct_to_midi_vel(50)),
+                (120, expected_note_1.unwrap(), vol_pct_to_midi_vel(75)),
+            ],
+            "AudioGear cells with gear_id == 0 or mismatched gear_id must export their gear sub-notes and volumes"
+        );
+    }
 }

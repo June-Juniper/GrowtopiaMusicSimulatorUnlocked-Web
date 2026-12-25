@@ -17,6 +17,7 @@ pub struct HealthCheckCache {
     pub epoch: u64,
     pub path: String,
     pub world_limit: u32,
+    pub q_step_ticks: u32,
     pub plain_count: usize,
     pub gear_count: usize,
     pub rep_count: usize,
@@ -33,6 +34,7 @@ pub(super) fn compute_health_check_cache(
     project_epoch: u64,
     current_path: &str,
     world_limit: u32,
+    q_step_ticks: u32,
 ) -> HealthCheckCache {
     let plain_count = proj.events.iter().filter(|e| e.cell_type == 0).count();
     let gear_count = proj.events.iter().filter(|e| e.cell_type == 1).count();
@@ -53,7 +55,8 @@ pub(super) fn compute_health_check_cache(
     let dur_sec = proj.duration_seconds();
     let mins = (dur_sec as u64) / 60;
     let secs = (dur_sec as u64) % 60;
-    let st_ticks = resolve_project_step_ticks(proj, None).max(1);
+    let step_override = (q_step_ticks > 0).then_some(q_step_ticks);
+    let st_ticks = resolve_project_step_ticks(proj, step_override).max(1);
     let max_ev_t = proj
         .events
         .iter()
@@ -115,6 +118,7 @@ pub(super) fn compute_health_check_cache(
         epoch: project_epoch,
         path: current_path.to_string(),
         world_limit,
+        q_step_ticks,
         plain_count,
         gear_count,
         rep_count,
@@ -127,6 +131,7 @@ pub(super) fn compute_health_check_cache(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_health_check_dialog(
     ctx: &egui::Context,
     open_flag: &mut bool,
@@ -135,19 +140,23 @@ pub(super) fn show_health_check_dialog(
     project_epoch: u64,
     current_path: &str,
     world_limit: u32,
+    q_step_ticks: u32,
 ) {
     if !*open_flag {
         return;
     }
 
     let cache_valid = cache_slot.as_ref().is_some_and(|c| {
-        c.epoch == project_epoch && c.world_limit == world_limit && c.path == current_path
+        c.epoch == project_epoch
+            && c.world_limit == world_limit
+            && c.q_step_ticks == q_step_ticks
+            && c.path == current_path
     });
     if !cache_valid {
         *cache_slot = None;
     }
     let cached = cache_slot.get_or_insert_with(|| {
-        compute_health_check_cache(proj, project_epoch, current_path, world_limit)
+        compute_health_check_cache(proj, project_epoch, current_path, world_limit, q_step_ticks)
     });
     let plain_count = cached.plain_count;
     let gear_count = cached.gear_count;

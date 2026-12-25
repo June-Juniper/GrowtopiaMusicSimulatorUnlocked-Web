@@ -106,7 +106,7 @@ pub(super) fn draw_sidebar_and_hud(
         );
         out.push_line(3, lw - 0.5, cy0, lw - 0.5, ry1, bevel_mid, 1.0, None);
 
-        if y_mid >= hh + 4.0 && ry1 - cy0 >= 10.0 {
+        if y_mid >= hh + 7.0 && ry1 - cy0 >= 10.0 {
             let badge_x0 = if compact_sidebar { 3.0 } else { 6.0 };
             let badge_x1 = if compact_sidebar { 19.0 } else { 25.0 };
             let badge_h = (rh * 0.5 - 2.0).clamp(5.0, 9.0);

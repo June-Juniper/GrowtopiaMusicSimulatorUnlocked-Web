@@ -80,6 +80,7 @@ pub(crate) fn decode_decoded_bank_with_version(
     }
 
     let mut bank = SampleBank::new(sr);
+    let mut total_frames: usize = 0;
     for _ in 0..count {
         let klen = *bytes.get(off)? as usize;
         off = off.checked_add(1)?;
@@ -91,6 +92,9 @@ pub(crate) fn decode_decoded_bank_with_version(
 
         let semi_end = off.checked_add(4)?;
         let semi = i32::from_le_bytes(bytes.get(off..semi_end)?.try_into().ok()?);
+        if !(0..=gms_audio::bank::MAX_SAMPLE_SEMI_INDEX).contains(&semi) {
+            return None;
+        }
         off = semi_end;
 
         let slen_end = off.checked_add(4)?;
@@ -98,6 +102,11 @@ pub(crate) fn decode_decoded_bank_with_version(
         if slen > gms_audio::riff::MAX_SAMPLE_FRAMES {
             return None;
         }
+        let next_total = total_frames.checked_add(slen)?;
+        if next_total > gms_audio::bank::MAX_BANK_DECODED_FRAMES {
+            return None;
+        }
+        total_frames = next_total;
         off = slen_end;
 
         let samples = if is_v2 {
@@ -105,7 +114,8 @@ pub(crate) fn decode_decoded_bank_with_version(
             let s_end = off.checked_add(byte_len)?;
             let sbytes = bytes.get(off..s_end)?;
             off = s_end;
-            let mut buf = Vec::with_capacity(slen);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(slen).ok()?;
             for &b in sbytes.as_chunks::<2>().0 {
                 buf.push(i16::from_le_bytes(b) as f32 * PCM16_INV);
             }
@@ -115,7 +125,8 @@ pub(crate) fn decode_decoded_bank_with_version(
             let s_end = off.checked_add(byte_len)?;
             let sbytes = bytes.get(off..s_end)?;
             off = s_end;
-            let mut buf = Vec::with_capacity(slen);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(slen).ok()?;
             for &b in sbytes.as_chunks::<4>().0 {
                 buf.push(f32::from_le_bytes(b));
             }
@@ -155,6 +166,7 @@ async fn decode_decoded_bank_async(bytes: &[u8], expected_sr: u32) -> Option<(Sa
     }
 
     let mut bank = SampleBank::new(sr);
+    let mut total_frames: usize = 0;
     for idx in 0..count {
         let klen = *bytes.get(off)? as usize;
         off = off.checked_add(1)?;
@@ -166,6 +178,9 @@ async fn decode_decoded_bank_async(bytes: &[u8], expected_sr: u32) -> Option<(Sa
 
         let semi_end = off.checked_add(4)?;
         let semi = i32::from_le_bytes(bytes.get(off..semi_end)?.try_into().ok()?);
+        if !(0..=gms_audio::bank::MAX_SAMPLE_SEMI_INDEX).contains(&semi) {
+            return None;
+        }
         off = semi_end;
 
         let slen_end = off.checked_add(4)?;
@@ -173,6 +188,11 @@ async fn decode_decoded_bank_async(bytes: &[u8], expected_sr: u32) -> Option<(Sa
         if slen > gms_audio::riff::MAX_SAMPLE_FRAMES {
             return None;
         }
+        let next_total = total_frames.checked_add(slen)?;
+        if next_total > gms_audio::bank::MAX_BANK_DECODED_FRAMES {
+            return None;
+        }
+        total_frames = next_total;
         off = slen_end;
 
         let samples = if is_v2 {
@@ -180,7 +200,8 @@ async fn decode_decoded_bank_async(bytes: &[u8], expected_sr: u32) -> Option<(Sa
             let s_end = off.checked_add(byte_len)?;
             let sbytes = bytes.get(off..s_end)?;
             off = s_end;
-            let mut buf = Vec::with_capacity(slen);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(slen).ok()?;
             for &b in sbytes.as_chunks::<2>().0 {
                 buf.push(i16::from_le_bytes(b) as f32 * PCM16_INV);
             }
@@ -190,7 +211,8 @@ async fn decode_decoded_bank_async(bytes: &[u8], expected_sr: u32) -> Option<(Sa
             let s_end = off.checked_add(byte_len)?;
             let sbytes = bytes.get(off..s_end)?;
             off = s_end;
-            let mut buf = Vec::with_capacity(slen);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(slen).ok()?;
             for &b in sbytes.as_chunks::<4>().0 {
                 buf.push(f32::from_le_bytes(b));
             }
@@ -216,10 +238,11 @@ async fn decode_decoded_bank_async(bytes: &[u8], expected_sr: u32) -> Option<(Sa
 async fn encode_decoded_bank_async(
     engine: &Rc<RefCell<WebAudioEngine>>,
     target_sr: u32,
+    expected_gen: u64,
 ) -> Option<Vec<u8>> {
     let items: Vec<(&'static str, i32)> = {
         let eng = engine.borrow();
-        if eng.sample_rate != target_sr {
+        if eng.sample_rate != target_sr || eng.bank_generation != expected_gen {
             return None;
         }
         eng.bank
@@ -235,12 +258,10 @@ async fn encode_decoded_bank_async(
     for (idx, (ikey, semi)) in items.into_iter().enumerate() {
         {
             let eng = engine.borrow();
-            if eng.sample_rate != target_sr {
+            if eng.sample_rate != target_sr || eng.bank_generation != expected_gen {
                 return None;
             }
-            let Some(samples) = eng.bank.get_exact(ikey, semi) else {
-                continue;
-            };
+            let samples = eng.bank.get_exact(ikey, semi)?;
             let kb = ikey.as_bytes();
             let klen = kb.len().min(255);
             out.push(klen as u8);
@@ -256,6 +277,9 @@ async fn encode_decoded_bank_async(
             gloo_timers::future::TimeoutFuture::new(0).await;
         }
     }
+    if engine.borrow().bank_generation != expected_gen {
+        return None;
+    }
     Some(out)
 }
 
@@ -265,8 +289,12 @@ pub fn spawn_load_default_sample_bank(
     engine: Rc<RefCell<WebAudioEngine>>,
     ctx: Option<egui::Context>,
 ) {
-    let target_sr = engine.borrow().sample_rate;
-    engine.borrow_mut().status = SampleBankStatus::Loading("Checking cache...".to_string());
+    let (target_sr, my_gen) = {
+        let mut eng = engine.borrow_mut();
+        let gen = eng.bump_bank_generation();
+        eng.status = SampleBankStatus::Loading("Checking cache...".to_string());
+        (eng.sample_rate, gen)
+    };
     if let Some(ref c) = ctx {
         c.request_repaint();
     }
@@ -277,20 +305,29 @@ pub fn spawn_load_default_sample_bank(
                 c.request_repaint();
             }
         };
+        let is_stale = |eng: &WebAudioEngine, expected_gen: u64| -> bool {
+            eng.sample_rate != target_sr || eng.bank_generation != expected_gen
+        };
 
         // 1. Check IndexedDB for cached SHA + decoded SampleBank at target_sr
         if let Ok(Some(sha_bytes)) = idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_SHA_KEY).await {
+            if is_stale(&engine.borrow(), my_gen) {
+                return;
+            }
             if let Ok(sha) = String::from_utf8(sha_bytes) {
                 let cache_key = format_bank_cache_key(&sha, target_sr);
                 if let Ok(Some(decoded_bytes)) = idb_get_bytes(IDB_STORE_SAMPLES, &cache_key).await
                 {
+                    if is_stale(&engine.borrow(), my_gen) {
+                        return;
+                    }
                     if let Some((bank, is_legacy)) =
                         decode_decoded_bank_async(&decoded_bytes, target_sr).await
                     {
                         let cnt = bank.sample_count();
-                        let applied = {
+                        let applied_gen = {
                             let mut eng = engine.borrow_mut();
-                            if eng.sample_rate == target_sr {
+                            if !is_stale(&eng, my_gen) {
                                 eng.bank = bank;
                                 eng.loaded_zip_sha256 = Some(sha);
                                 eng.status = SampleBankStatus::Loaded {
@@ -298,19 +335,24 @@ pub fn spawn_load_default_sample_bank(
                                     source: "IndexedDB Cache".to_string(),
                                     cache_key: cache_key.clone(),
                                 };
-                                true
+                                Some(eng.bump_bank_generation())
                             } else {
-                                false
+                                None
                             }
+                        };
+                        let Some(encode_gen) = applied_gen else {
+                            return;
                         };
                         notify();
                         // Auto-migrate legacy "GMSB" float32 cache entry to compact "GMSB2" i16 PCM.
-                        if applied && is_legacy {
+                        if is_legacy {
                             if let Some(v2_bytes) =
-                                encode_decoded_bank_async(&engine, target_sr).await
+                                encode_decoded_bank_async(&engine, target_sr, encode_gen).await
                             {
-                                let _ =
-                                    idb_put_bytes(IDB_STORE_SAMPLES, &cache_key, &v2_bytes).await;
+                                if !is_stale(&engine.borrow(), encode_gen) {
+                                    let _ = idb_put_bytes(IDB_STORE_SAMPLES, &cache_key, &v2_bytes)
+                                        .await;
+                                }
                             }
                         }
                         return;
@@ -319,33 +361,52 @@ pub fn spawn_load_default_sample_bank(
             }
         }
 
+        if is_stale(&engine.borrow(), my_gen) {
+            return;
+        }
+
         // 2. Check IndexedDB for raw notes.zip bytes (e.g. sample rate changed after previous download)
         let (zip_bytes, fetched_fresh) =
             match idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY).await {
                 Ok(Some(cached_zip)) if !cached_zip.is_empty() => (cached_zip, false),
                 _ => {
-                    engine.borrow_mut().status =
-                        SampleBankStatus::Loading("Fetching assets/notes.zip...".to_string());
+                    {
+                        let mut eng = engine.borrow_mut();
+                        if is_stale(&eng, my_gen) {
+                            return;
+                        }
+                        eng.status =
+                            SampleBankStatus::Loading("Fetching assets/notes.zip...".to_string());
+                    }
                     notify();
                     match fetch_notes_zip().await {
                         Ok(bytes) => (bytes, true),
                         Err(err) => {
-                            engine.borrow_mut().status = SampleBankStatus::Error(err);
-                            notify();
+                            let mut eng = engine.borrow_mut();
+                            if !is_stale(&eng, my_gen) {
+                                eng.status = SampleBankStatus::Error(err);
+                                drop(eng);
+                                notify();
+                            }
                             return;
                         }
                     }
                 }
             };
 
-        engine.borrow_mut().status =
-            SampleBankStatus::Loading("Decoding WAV samples...".to_string());
+        {
+            let mut eng = engine.borrow_mut();
+            if is_stale(&eng, my_gen) {
+                return;
+            }
+            eng.status = SampleBankStatus::Loading("Decoding WAV samples...".to_string());
+        }
         notify();
         gloo_timers::future::TimeoutFuture::new(0).await;
 
         let load_res = {
             let mut eng = engine.borrow_mut();
-            if eng.sample_rate != target_sr {
+            if is_stale(&eng, my_gen) {
                 return;
             }
             match eng.load_zip_bytes_sync(&zip_bytes, "assets/notes.zip") {
@@ -354,7 +415,7 @@ pub fn spawn_load_default_sample_bank(
                         .loaded_zip_sha256
                         .clone()
                         .unwrap_or_else(|| sha256_hex(&zip_bytes));
-                    Some((key, sha))
+                    Some((key, sha, eng.bank_generation))
                 }
                 Err(err) => {
                     eng.status = SampleBankStatus::Error(err);
@@ -364,9 +425,12 @@ pub fn spawn_load_default_sample_bank(
         };
         notify();
 
-        if let Some((cache_key, sha)) = load_res {
+        if let Some((cache_key, sha, encode_gen)) = load_res {
             gloo_timers::future::TimeoutFuture::new(0).await;
-            if let Some(encoded) = encode_decoded_bank_async(&engine, target_sr).await {
+            if let Some(encoded) = encode_decoded_bank_async(&engine, target_sr, encode_gen).await {
+                if is_stale(&engine.borrow(), encode_gen) {
+                    return;
+                }
                 if fetched_fresh {
                     let _ = idb_put_batch(
                         IDB_STORE_SAMPLES,
@@ -413,7 +477,7 @@ pub fn load_custom_notes_zip(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let (count, cache_key, encoded, sha) = {
+        let (count, cache_key, encoded, sha, my_gen) = {
             let mut eng = engine.borrow_mut();
             let (count, cache_key) = eng.load_zip_bytes_sync(&zip_bytes, &source_name)?;
             let encoded = encode_decoded_bank(&eng.bank);
@@ -421,11 +485,15 @@ pub fn load_custom_notes_zip(
                 .loaded_zip_sha256
                 .clone()
                 .unwrap_or_else(|| sha256_hex(&zip_bytes));
-            (count, cache_key, encoded, sha)
+            (count, cache_key, encoded, sha, eng.bank_generation)
         };
 
         let cache_key_bg = cache_key.clone();
+        let engine_bg = engine.clone();
         wasm_bindgen_futures::spawn_local(async move {
+            if engine_bg.borrow().bank_generation != my_gen {
+                return;
+            }
             let _ = idb_put_batch(
                 IDB_STORE_SAMPLES,
                 &[
@@ -558,5 +626,39 @@ mod tests {
             err.contains("exceeds maximum allowed size"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn gmsb2_rejects_out_of_range_semi_and_excess_cumulative_frames() {
+        let sr = 44_100u32;
+        for bad_semi in [-1_i32, gms_audio::bank::MAX_SAMPLE_SEMI_INDEX + 1, i32::MAX] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(GMSB2_MAGIC);
+            bad.extend_from_slice(&sr.to_le_bytes());
+            bad.extend_from_slice(&1u32.to_le_bytes());
+            bad.push(5u8);
+            bad.extend_from_slice(b"piano");
+            bad.extend_from_slice(&bad_semi.to_le_bytes());
+            bad.extend_from_slice(&2u32.to_le_bytes());
+            bad.extend_from_slice(&[0u8; 4]);
+            assert!(
+                decode_decoded_bank_with_version(&bad, sr).is_none(),
+                "semi={bad_semi} should be rejected"
+            );
+        }
+
+        // Cumulative frames exceeding MAX_BANK_DECODED_FRAMES (12 entries * 2_880_000 = 34_560_000 > 32_000_000)
+        // Even with truncated payload, the cumulative frame check rejects before allocating/slicing.
+        let mut over = Vec::new();
+        over.extend_from_slice(GMSB2_MAGIC);
+        over.extend_from_slice(&sr.to_le_bytes());
+        over.extend_from_slice(&12u32.to_le_bytes());
+        for i in 0i32..12 {
+            over.push(5u8);
+            over.extend_from_slice(b"piano");
+            over.extend_from_slice(&i.to_le_bytes());
+            over.extend_from_slice(&(gms_audio::riff::MAX_SAMPLE_FRAMES as u32).to_le_bytes());
+        }
+        assert!(decode_decoded_bank_with_version(&over, sr).is_none());
     }
 }

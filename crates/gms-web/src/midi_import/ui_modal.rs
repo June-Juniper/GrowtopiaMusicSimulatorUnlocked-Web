@@ -495,7 +495,7 @@ fn show_modal_footer(
             if ui.button("Cancel").clicked() {
                 *should_close = true;
             }
-            let can_import = state.preview.staged_project.is_some() && !state.runtime.is_analyzing;
+            let can_import = state.can_import_into_studio();
             if ui
                 .add_enabled(
                     can_import,
@@ -513,8 +513,7 @@ fn show_modal_footer(
         ui.horizontal(|ui| {
             render_status(ui, state);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_import =
-                    state.preview.staged_project.is_some() && !state.runtime.is_analyzing;
+                let can_import = state.can_import_into_studio();
                 if ui
                     .add_enabled(
                         can_import,

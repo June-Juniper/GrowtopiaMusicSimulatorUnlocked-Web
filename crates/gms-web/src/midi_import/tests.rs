@@ -162,3 +162,73 @@ fn bump_stage_generation_aborts_active_cancel_token() {
     assert!(token.is_aborted());
     assert!(st.runtime.active_stage_cancel.borrow().is_none());
 }
+
+#[test]
+fn can_import_into_studio_gates_on_is_staging_and_is_analyzing() {
+    let mut st = MidiImportState::open_for_file(
+        "test.mid".to_string(),
+        Vec::new(),
+        &ApiClient::default(),
+        &egui::Context::default(),
+    );
+    st.runtime.is_analyzing = false;
+    st.runtime.is_staging = false;
+    st.runtime.error_text = None;
+    assert!(!st.can_import_into_studio());
+
+    st.preview.staged_project = Some(GMSUProject::new(480, 120.0));
+    assert!(st.can_import_into_studio());
+
+    st.runtime.is_staging = true;
+    assert!(!st.can_import_into_studio());
+
+    st.runtime.is_staging = false;
+    st.runtime.is_analyzing = true;
+    assert!(!st.can_import_into_studio());
+
+    // Issue 2: A failed re-stage sets error_text while leaving stale staged_project present.
+    st.runtime.is_analyzing = false;
+    st.runtime.error_text = Some("Staging failed: timeout".to_string());
+    assert!(!st.can_import_into_studio());
+
+    st.runtime.error_text = None;
+    assert!(st.can_import_into_studio());
+}
+
+#[test]
+fn track_effective_visibility_respects_any_solo_and_mute() {
+    let make_row = |enabled: bool, solo: bool, muted: bool| TrackImportRow {
+        analysis: TrackAnalysisDto {
+            track_idx: 0,
+            track_name: "Piano".to_string(),
+            channel: 0,
+            gm_program: 0,
+            note_count: 10,
+            min_pitch: 60,
+            max_pitch: 72,
+            avg_pitch: 66.0,
+            polyphony_max: 2,
+            is_drum: false,
+            suggested_gt_instrument: "piano".to_string(),
+            suggested_base_midi: 50,
+            suggested_role: "Lead".to_string(),
+        },
+        config: TrackImportConfigDto {
+            enabled,
+            ..Default::default()
+        },
+        solo,
+        muted,
+        use_auto_base_midi: true,
+        fixed_base_midi: 50,
+    };
+    let t_solo = make_row(true, true, false);
+    let t_other = make_row(true, false, false);
+    let t_solo_muted = make_row(true, true, true);
+
+    assert!(t_solo.is_effectively_enabled(true));
+    assert!(!t_other.is_effectively_enabled(true));
+    assert!(!t_solo_muted.is_effectively_enabled(true));
+    assert!(t_other.is_effectively_enabled(false));
+    assert!(!t_solo_muted.is_effectively_enabled(false));
+}

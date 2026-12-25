@@ -689,3 +689,22 @@ fn gms11_mono_render_parity_and_streaming_flac_validity() {
         Err(AudioError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn render_gmsf_huge_columns_on_empty_grid_does_not_oom() {
+    let bank = SampleBank::new(44100);
+    let empty_huge_cols = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: usize::MAX,
+        rows: STAFF_ROWS,
+        grid: Vec::new(),
+        metadata: String::new(),
+    };
+    let rendered = try_render_gmsf_grid_mono(&empty_huge_cols, &bank, 0)
+        .expect("empty grid with huge columns should not OOM");
+    assert!(rendered.col_timeline.is_empty());
+    assert!(!rendered.mono.is_empty());
+}

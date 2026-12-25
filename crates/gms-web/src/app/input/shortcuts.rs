@@ -2,7 +2,7 @@
 
 use egui::Key;
 
-use super::super::{GmsWebStudioApp, StudioTool};
+use super::super::{DragOperation, GmsWebStudioApp, StudioTool};
 
 impl GmsWebStudioApp {
     pub(in super::super) fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -10,6 +10,7 @@ impl GmsWebStudioApp {
             let mut closed_modal = false;
             if let Some(ref mut imp) = self.midi_import {
                 if imp.open {
+                    imp.bump_stage_generation();
                     self.audio.borrow_mut().stop();
                     imp.runtime.auditioning_slice = false;
                     imp.open = false;
@@ -67,6 +68,9 @@ impl GmsWebStudioApp {
             || self.dialogs.about_open
             || self.legal.open
         {
+            return;
+        }
+        if !matches!(self.sel.drag_op, DragOperation::None) {
             return;
         }
 

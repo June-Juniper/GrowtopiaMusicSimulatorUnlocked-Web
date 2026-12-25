@@ -217,3 +217,32 @@ fn l2_and_l3_riff_rejects_bad_bit_depth_and_target_sr_and_rounds_pcm16() {
     let q1 = i16::from_le_bytes([pcm[2], pcm[3]]);
     assert_eq!((q0, q1), (1, -1));
 }
+
+#[test]
+fn linear_resample_interp_guards_invalid_step_and_single_sample() {
+    use gms_audio::linear_resample_interp;
+
+    for bad_step in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.5] {
+        let out = linear_resample_interp(&[0.25, 0.75], 4, bad_step);
+        assert_eq!(out, vec![0.25, 0.25, 0.25, 0.25]);
+    }
+    assert_eq!(
+        linear_resample_interp(&[0.42], 3, 0.5),
+        vec![0.42, 0.42, 0.42]
+    );
+}
+
+#[test]
+fn downmix_multichannel_ieee_float_accumulates_in_f64_without_overflow() {
+    // 4 channels each at f32::MAX / 2.0: f32 sum overflows to +Inf, f64 sum averages cleanly.
+    let val = f32::MAX * 0.5;
+    let mut data = Vec::new();
+    for _ in 0..4 {
+        data.extend_from_slice(&val.to_le_bytes());
+    }
+    let wav = build_wav(3, 4, 44100, 32, &data, &[], &[]);
+    let mono = decode_riff_wav_bytes(&wav, 44100).unwrap();
+    assert_eq!(mono.len(), 1);
+    assert!(mono[0].is_finite(), "f64 downmix should not overflow f32");
+    assert!((mono[0] - val).abs() / val < 1e-6);
+}

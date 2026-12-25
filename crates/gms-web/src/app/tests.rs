@@ -1111,6 +1111,7 @@ fn w7_spatial_index_hit_test_and_marquee_parity_on_unsorted_overlapping_events()
     app.sel.drag_op = super::DragOperation::Marquee {
         origin_local: m0,
         current_local: m0,
+        base_indices: Vec::new(),
     };
     app.handle_primary_drag(m1, m1, 600.0, 2.0);
     let expected_marquee: Vec<usize> = app
@@ -1376,6 +1377,7 @@ fn viewport_hit_test_and_marquee_survive_extreme_scroll_without_panic() {
     app.sel.drag_op = super::DragOperation::Marquee {
         origin_local: m0,
         current_local: m0,
+        base_indices: Vec::new(),
     };
     app.handle_primary_drag(m1, m1, 600.0, 2.0);
     assert!(app.sel.multi_indices.is_empty());
@@ -1601,6 +1603,7 @@ fn gmsf_compressed_empty_repeats_maps_hit_test_draw_marquee_and_erase_coordinate
     app.sel.drag_op = super::DragOperation::Marquee {
         origin_local: m0,
         current_local: m0,
+        base_indices: Vec::new(),
     };
     app.handle_primary_drag(m1, m1, 600.0, 2.0);
     assert_eq!(app.sel.multi_indices, vec![1]);
@@ -1703,4 +1706,749 @@ fn gmsf_compressed_empty_repeats_spatial_index_hits_events_after_rest() {
         app.hit_test_event(Pos2::new(x_target, y_row6), 2.0),
         Some((target_idx, false))
     );
+}
+
+#[test]
+fn shift_click_deselect_updates_selected_idx_and_skips_drag() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        240,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.tools.tool = StudioTool::Select;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.sidebar_width = 50.0;
+    app.tools.vp.header_height = 24.0;
+    app.tools.vp.row_height = 28.0;
+    app.tools.vp.scroll_x_units = 0.0;
+    app.tools.vp.scroll_y_px = 0.0;
+
+    app.sel.multi_indices = vec![0, 1];
+    app.sel.selected_idx = Some(1);
+
+    let y = app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5;
+    let x1 = app.tools.vp.tick_to_x(260.0);
+    let p1 = Pos2::new(x1, y);
+    app.handle_primary_press(p1, p1, 240, 6, Modifiers::SHIFT, 2.0);
+
+    assert_eq!(app.sel.multi_indices, vec![0]);
+    assert_eq!(app.sel.selected_idx, Some(0));
+    assert!(matches!(app.sel.drag_op, super::DragOperation::None));
+}
+
+#[test]
+fn cancel_accidental_touch_drag_rolls_back_gmsf_paint_and_erase() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.duration_ticks = 480;
+    let ev0 = GMSUEvent::new(0, 120, 0, 1, 6, 100, 63, 127, Some("piano"), None);
+    let ev1 = GMSUEvent::new(120, 120, 0, 1, 5, 100, 64, 127, Some("piano"), None);
+    app.doc.project.events = vec![ev0.clone(), ev1.clone()];
+    app.sel.selected_idx = Some(0);
+    app.sel.multi_indices = vec![0];
+
+    // Simulate DrawGmsfPaint adding an event and extending duration
+    app.sel.drag_op = super::DragOperation::DrawGmsfPaint {
+        last_cell: Some((4, 5)),
+        start_idx: 2,
+        prev_duration_ticks: 480,
+        prev_selected_idx: Some(0),
+        prev_multi_indices: vec![0],
+    };
+    app.doc.project.events.push(GMSUEvent::new(
+        600,
+        120,
+        0,
+        1,
+        4,
+        100,
+        65,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.duration_ticks = 720;
+    app.sel.selected_idx = Some(2);
+    app.sel.multi_indices = vec![2];
+
+    app.cancel_accidental_touch_drag(1.0);
+    assert_eq!(app.doc.project.events.len(), 2);
+    assert_eq!(app.doc.project.duration_ticks, 480);
+    assert_eq!(app.sel.selected_idx, Some(0));
+    assert_eq!(app.sel.multi_indices, vec![0]);
+
+    // Simulate EraseNotes removing ev1 then ev0
+    let removed1 = (1, app.doc.project.events.remove(1));
+    let removed0 = (0, app.doc.project.events.remove(0));
+    app.sel.selected_idx = None;
+    app.sel.multi_indices.clear();
+    app.sel.drag_op = super::DragOperation::EraseNotes {
+        erased_any: true,
+        steps: vec![removed1, removed0],
+        prev_selected_idx: Some(0),
+        prev_multi_indices: vec![0],
+    };
+
+    app.cancel_accidental_touch_drag(2.0);
+    assert_eq!(app.doc.project.events.len(), 2);
+    assert_eq!(app.doc.project.events[0].tick, ev0.tick);
+    assert_eq!(app.doc.project.events[1].tick, ev1.tick);
+    assert_eq!(app.sel.selected_idx, Some(0));
+    assert_eq!(app.sel.multi_indices, vec![0]);
+}
+
+#[test]
+fn place_note_into_grid_column_preserves_max_volume_and_ignores_full_gear() {
+    use super::projection::place_note_into_grid_column;
+    use gms_core_public::models::cells::AudioGearCell;
+
+    let mut grid = vec![vec![Cell::Note(0); 2]; STAFF_ROWS];
+    grid[3][0] = Cell::Note(1); // implicit volume 100
+    place_note_into_grid_column(&mut grid, ID_AUDIO_GEAR, 0, 3, 4, 60, false);
+    match grid[3][0] {
+        Cell::AudioGear(g) => {
+            assert_eq!(g.volume, 100);
+            assert_eq!(g.gear_data[0], 1);
+            assert_eq!(g.gear_data[2], 4);
+        }
+        other => panic!("expected AudioGear, got {other:?}"),
+    }
+
+    // Fill all 5 slots with volume 85, then attempt to add a 6th note with volume 40.
+    let full_gd = [1, 3, 4, 3, 5, 3, 6, 3, 8, 3];
+    let full_gear = AudioGearCell::new(ID_AUDIO_GEAR, &full_gd, 85);
+    grid[4][1] = Cell::AudioGear(full_gear);
+    place_note_into_grid_column(&mut grid, ID_AUDIO_GEAR, 1, 4, 9, 40, false);
+    assert_eq!(grid[4][1], Cell::AudioGear(full_gear));
+}
+
+#[test]
+fn apply_settings_invalidates_gmsf_cache_and_refreshes_ui_total_cols() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.duration_ticks = 960;
+    app.timing_panel.q_step_ticks = 120;
+    app.mark_project_mutated();
+    let _ = app.ensure_gmsf_cache().unwrap();
+    assert!(!app.doc.gmsf_dirty);
+    assert_eq!(app.note_panel.ui_total_cols, 8);
+
+    let mut new_settings = app.settings.clone();
+    new_settings.quantizer.step_ticks = 240;
+    app.apply_settings(new_settings, &egui::Context::default());
+
+    assert!(app.doc.gmsf_dirty);
+    assert!(app.doc.gmsf_col_map.is_none());
+    assert_eq!(app.doc.cached_step_ticks, 240);
+    assert_eq!(app.doc.cached_total_cols, 4);
+    assert_eq!(app.note_panel.ui_total_cols, 4);
+}
+
+#[test]
+fn toggle_view_mode_clears_playhead_and_midi_import_resets_ui_state() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.tools.vp.playhead_unit = Some(120.0);
+    app.toggle_view_mode();
+    assert!(app.tools.vp.playhead_unit.is_none());
+
+    app.timing_panel.q_step_ticks = 240;
+    app.sel.selected_gmsf_cell = Some((2, 5));
+    app.sel.multi_gmsf_cells = vec![(2, 5)];
+    app.tools.vp.current_page = 3;
+    app.tools.vp.scroll_x_units = 42.0;
+
+    let mut imported = GMSUProject::new(480, 140.0);
+    imported.duration_ticks = 960;
+    app.apply_imported_midi_project("demo.mid".to_string(), imported);
+
+    assert_eq!(app.timing_panel.q_step_ticks, 0);
+    assert_eq!(app.sel.selected_gmsf_cell, None);
+    assert!(app.sel.multi_gmsf_cells.is_empty());
+    assert!(app.compact5.c5_leaderboard.is_empty());
+    assert_eq!(app.tools.vp.current_page, 0);
+    assert_eq!(app.tools.vp.scroll_x_units, 0.0);
+    assert_eq!(app.sel.range_start_tick, 0);
+    assert_eq!(app.sel.range_end_tick, 960);
+}
+
+#[test]
+fn apply_compacted_gmsf_stops_playhead_and_resets_step_pins_and_selection() {
+    use gms_core_public::codecs::gmsf_io::GMSFProject;
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.tools.vp.playhead_unit = Some(60.0);
+    app.timing_panel.q_step_ticks = 240;
+    app.compact5.c5_pinned_ranges = vec![(0, 480)];
+    app.sel.selected_gmsf_cell = Some((3, 2));
+    app.sel.multi_gmsf_cells = vec![(3, 2), (4, 3)];
+
+    let mut gmsf = GMSFProject {
+        ver: 1,
+        magic: 0,
+        audio_gear_id: ID_AUDIO_GEAR,
+        bpm: 120,
+        columns: 4,
+        rows: STAFF_ROWS,
+        grid: vec![vec![Cell::Note(0); 4]; STAFF_ROWS],
+        metadata: String::new(),
+    };
+    gmsf.grid[6][0] = Cell::Note(1);
+    app.apply_compacted_gmsf(gmsf);
+
+    assert!(app.tools.vp.playhead_unit.is_none());
+    assert_eq!(app.timing_panel.q_step_ticks, 0);
+    assert!(app.compact5.c5_pinned_ranges.is_empty());
+    assert_eq!(app.sel.selected_gmsf_cell, None);
+    assert!(app.sel.multi_gmsf_cells.is_empty());
+    assert!(!app.doc.gmsf_dirty);
+    assert!(app.doc.gmsf_cache.is_some());
+}
+
+#[test]
+fn vol_pct_to_midi_vel_survives_remap_all_pitches_roundtrip() {
+    use gms_core_public::vol_pct_to_midi_vel;
+
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.vel_tolerance = 0;
+    for v in 1u8..=100u8 {
+        let mut ev = GMSUEvent::new(
+            (v as i64) * 120,
+            120,
+            0,
+            1,
+            6,
+            v as i32,
+            60,
+            127,
+            Some("piano"),
+            None,
+        );
+        ev.raw_eff_vel = vol_pct_to_midi_vel(ev.vol_pct);
+        proj.events.push(ev);
+    }
+
+    let dropped = proj.remap_all_pitches("keep");
+    assert_eq!(dropped, 0);
+    for (idx, ev) in proj.events.iter().enumerate() {
+        let expected = (idx + 1) as u8;
+        assert_eq!(
+            ev.vol_pct, expected,
+            "volume {expected}% should not revert on remap_all_pitches"
+        );
+    }
+}
+
+#[test]
+fn shift_marquee_preserves_and_merges_base_indices() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        240,
+        120,
+        0,
+        1,
+        4,
+        100,
+        64,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        480,
+        120,
+        0,
+        1,
+        2,
+        100,
+        67,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.tools.tool = StudioTool::Select;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.sidebar_width = 50.0;
+    app.tools.vp.header_height = 24.0;
+    app.tools.vp.row_height = 28.0;
+    app.tools.vp.scroll_x_units = 0.0;
+    app.tools.vp.scroll_y_px = 0.0;
+
+    // Pre-select event 0 and start Shift+Marquee in empty space around tick 450, row 1..3.
+    app.sel.multi_indices = vec![0];
+    app.sel.selected_idx = Some(0);
+    let m0 = Pos2::new(
+        app.tools.vp.tick_to_x(450.0),
+        app.tools.vp.row_to_y(1) + 4.0,
+    );
+    app.handle_primary_press(m0, m0, 450, 1, Modifiers::SHIFT, 2.0);
+    assert!(matches!(
+        app.sel.drag_op,
+        super::DragOperation::Marquee { ref base_indices, .. } if base_indices == &vec![0]
+    ));
+
+    // Drag marquee across event 2 (tick 480..600, row 2) -> selection merges [0, 2].
+    let m1 = Pos2::new(
+        app.tools.vp.tick_to_x(620.0),
+        app.tools.vp.row_to_y(2) + 20.0,
+    );
+    app.handle_primary_drag(m1, m1, 600.0, 2.0);
+    assert_eq!(app.sel.multi_indices, vec![0, 2]);
+    assert_eq!(app.sel.selected_idx, Some(0));
+    app.finish_drag_op();
+
+    // Non-shift marquee on empty space clears prior selection.
+    let m2 = Pos2::new(
+        app.tools.vp.tick_to_x(900.0),
+        app.tools.vp.row_to_y(0) + 4.0,
+    );
+    app.handle_primary_press(m2, m2, 900, 0, Modifiers::NONE, 2.0);
+    assert!(app.sel.multi_indices.is_empty());
+    assert_eq!(app.sel.selected_idx, None);
+}
+
+#[test]
+fn place_gmsf_cell_if_absent_enforces_max_client_events() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc
+        .project
+        .events
+        .resize_with(super::MAX_CLIENT_EVENTS, || {
+            GMSUEvent::new(0, 120, 0, 1, 6, 100, 60, 127, Some("piano"), None)
+        });
+    app.tools.active_note_id = 1;
+
+    assert!(!app.place_gmsf_cell_if_absent(1200, 2, true));
+    assert_eq!(app.doc.project.events.len(), super::MAX_CLIENT_EVENTS);
+    assert!(app.ui.status_text.contains("note limit reached"));
+}
+
+#[test]
+fn keyboard_shortcuts_ignored_while_drag_operation_active() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        60,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.sel.selected_idx = Some(0);
+    app.sel.multi_indices = vec![0];
+    app.sel.drag_op = super::DragOperation::MoveNotes {
+        orig_positions: vec![(0, 0, 6, [0u8; 10])],
+        start_tick: 0,
+        start_row: 6,
+        last_applied_dt: 0,
+        last_applied_dr: 0,
+        moved: false,
+    };
+
+    let ctx = egui::Context::default();
+    let del_input = || egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+
+    let _ = ctx.run(del_input(), |ctx| {
+        app.handle_keyboard_shortcuts(ctx);
+    });
+    assert_eq!(
+        app.doc.project.events.len(),
+        1,
+        "Delete must not mutate events mid-drag"
+    );
+
+    app.sel.drag_op = super::DragOperation::None;
+    let _ = ctx.run(del_input(), |ctx| {
+        app.handle_keyboard_shortcuts(ctx);
+    });
+    assert!(
+        app.doc.project.events.is_empty(),
+        "Delete should remove selected event once drag finishes"
+    );
+}
+
+#[test]
+fn pass2_audiogear_merges_occupied_cell_instead_of_clobbering() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    let st = 120u32;
+    // Plain note at col 0, row 6 (piano)
+    proj.events.push(GMSUEvent::new(
+        0,
+        st as i64,
+        0,
+        1,
+        6,
+        90,
+        60,
+        114,
+        Some("piano"),
+        None,
+    ));
+    // AudioGear event also quantized to col 0, row 6 containing (note_id=4, row=6) and (note_id=5, row=3)
+    proj.events.push(GMSUEvent::new(
+        0,
+        st as i64,
+        1,
+        ID_AUDIO_GEAR as i32,
+        6,
+        80,
+        60,
+        102,
+        Some("audio_gear"),
+        Some(&[4, 6, 5, 3, 0, 0, 0, 0, 0, 0]),
+    ));
+    proj.duration_ticks = st;
+
+    let gmsf = build_gmsf_grid_from_project(&proj, st, 2).unwrap();
+    match gmsf.grid[6][0] {
+        Cell::AudioGear(g) => {
+            assert_eq!(g.volume, 90);
+            assert_eq!(g.gear_data[0], 1);
+            assert_eq!(g.gear_data[1], 6);
+            assert_eq!(g.gear_data[2], 4);
+            assert_eq!(g.gear_data[3], 6);
+        }
+        other => panic!("expected merged AudioGear at (6, 0), got {other:?}"),
+    }
+    match gmsf.grid[3][0] {
+        Cell::AudioGear(g) => {
+            assert_eq!(g.volume, 80);
+            assert_eq!(g.gear_data[0], 5);
+            assert_eq!(g.gear_data[1], 3);
+        }
+        other => panic!("expected AudioGear sub-slot at (3, 0), got {other:?}"),
+    }
+}
+
+#[test]
+fn action_save_gear_slots_updates_raw_eff_vel() {
+    use gms_core_public::vol_pct_to_midi_vel;
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.vel_tolerance = 0;
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.sel.selected_idx = Some(0);
+    app.note_panel.gear_slots[0] = (1, 6);
+    app.note_panel.gear_vol = 37;
+
+    app.action_save_gear_slots();
+
+    let ev = &app.doc.project.events[0];
+    assert_eq!(ev.cell_type, 1);
+    assert_eq!(ev.note_id, ID_AUDIO_GEAR);
+    assert_eq!(ev.vol_pct, 37);
+    assert_eq!(ev.raw_eff_vel, vol_pct_to_midi_vel(37));
+
+    // Confirm remap_all_pitches preserves the saved volume when raw_eff_vel matches
+    let dropped = app.doc.project.remap_all_pitches("keep");
+    assert_eq!(dropped, 0);
+    assert_eq!(app.doc.project.events[0].vol_pct, 37);
+}
+
+#[test]
+fn finish_drag_op_syncs_inspector_for_draw_note_and_marquee() {
+    // 1. DrawNote stretch syncs inspector duration on finish_drag_op
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.tools.audition_on_click = false;
+    app.tools.tool = StudioTool::Draw;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.step_ticks = 120;
+    app.tools.vp.snap_step_ticks = 120;
+    app.tools.vp.draw_duration_ticks = 120;
+
+    let draw_start = Pos2::new(
+        app.tools.vp.tick_to_x(240.0),
+        app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5,
+    );
+    app.handle_primary_press(draw_start, draw_start, 240, 6, Modifiers::NONE, 2.0);
+    assert_eq!(app.note_panel.ev_dur, 120);
+
+    let draw_end = Pos2::new(
+        app.tools.vp.tick_to_x(480.0),
+        app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5,
+    );
+    app.handle_primary_drag(draw_end, draw_end, 500.0, 2.0);
+    let stretched_dur = app.doc.project.events[0].duration_ticks;
+    assert!(stretched_dur > 120);
+    app.finish_drag_op();
+    assert_eq!(app.note_panel.ev_dur, stretched_dur);
+
+    // 2. Marquee selection syncs inspector fields for newly selected event on finish_drag_op
+    let mut app2 = GmsWebStudioApp::new_for_test();
+    app2.doc.project = GMSUProject::new(480, 120.0);
+    app2.tools.audition_on_click = false;
+    app2.tools.tool = StudioTool::Select;
+    app2.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app2.tools.vp.sidebar_width = 50.0;
+    app2.tools.vp.header_height = 24.0;
+    app2.tools.vp.row_height = 28.0;
+    app2.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app2.doc.project.events.push(GMSUEvent::new(
+        480,
+        240,
+        0,
+        4,
+        2,
+        75,
+        48,
+        95,
+        Some("bass"),
+        None,
+    ));
+    app2.sel.selected_idx = Some(0);
+    app2.sync_selected_inspector();
+    assert_eq!(app2.note_panel.ev_tick, 0);
+    assert_eq!(app2.note_panel.ev_dur, 120);
+    assert_eq!(app2.note_panel.ev_nid, 1);
+
+    let m0 = Pos2::new(
+        app2.tools.vp.tick_to_x(450.0),
+        app2.tools.vp.row_to_y(1) + 4.0,
+    );
+    app2.handle_primary_press(m0, m0, 450, 1, Modifiers::NONE, 2.0);
+    let m1 = Pos2::new(
+        app2.tools.vp.tick_to_x(740.0),
+        app2.tools.vp.row_to_y(2) + 20.0,
+    );
+    app2.handle_primary_drag(m1, m1, 600.0, 2.0);
+    assert_eq!(app2.sel.selected_idx, Some(1));
+    app2.finish_drag_op();
+    assert_eq!(app2.note_panel.ev_tick, 480);
+    assert_eq!(app2.note_panel.ev_dur, 240);
+    assert_eq!(app2.note_panel.ev_nid, 4);
+    assert_eq!(app2.note_panel.ev_row, 2);
+    assert_eq!(app2.note_panel.ev_vol, 75);
+}
+
+#[test]
+fn handle_viewport_input_ignores_competing_buttons_mid_drag() {
+    use super::{DragOperation, EventPosDelta};
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.tools.audition_on_click = false;
+    app.tools.tool = StudioTool::Draw;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.sidebar_width = 50.0;
+    app.tools.vp.header_height = 24.0;
+    app.tools.vp.row_height = 28.0;
+    app.doc.project.events.push(GMSUEvent::new(
+        240,
+        240,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+
+    let ctx = egui::Context::default();
+    let run_viewport_frame = |app: &mut GmsWebStudioApp, events: Vec<egui::Event>| -> egui::Rect {
+        let mut captured = egui::Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(800.0, 500.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(800.0, 450.0), egui::Sense::click_and_drag());
+                captured = rect;
+                app.handle_viewport_input(rect, &response, ui);
+            });
+        });
+        captured
+    };
+
+    // Prime layout rect
+    let vp_rect = run_viewport_frame(&mut app, vec![]);
+    let note_pos = Pos2::new(
+        vp_rect.min.x + app.tools.vp.tick_to_x(300.0),
+        vp_rect.min.y + app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5,
+    );
+
+    // 1. Active MoveNotes drag: middle-drag start & secondary click must not clobber drag_op,
+    //    clear pending_drag_undo, or delete the event.
+    app.sel.drag_op = DragOperation::MoveNotes {
+        orig_positions: vec![(0, 240, 6, [0u8; 10])],
+        start_tick: 240,
+        start_row: 6,
+        last_applied_dt: 120,
+        last_applied_dr: 0,
+        moved: true,
+    };
+    app.sel.pending_drag_undo = Some(UndoEntry::MoveEvents {
+        deltas: vec![EventPosDelta {
+            idx: 0,
+            tick: 240,
+            row_y: 6,
+            gear_data: [0u8; 10],
+            raw_midi: 63,
+        }],
+        selected_idx: Some(0),
+        multi_indices: vec![0],
+    });
+
+    // Right-click (secondary press + release) over the note mid-drag
+    run_viewport_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(note_pos),
+            egui::Event::PointerButton {
+                pos: note_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run_viewport_frame(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: note_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.doc.project.events.len(), 1);
+    assert!(matches!(app.sel.drag_op, DragOperation::MoveNotes { .. }));
+    assert!(app.sel.pending_drag_undo.is_some());
+
+    // Middle-button drag start mid-MoveNotes
+    let mid_drag_pos = note_pos + egui::vec2(24.0, 0.0);
+    run_viewport_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(note_pos),
+            egui::Event::PointerButton {
+                pos: note_pos,
+                button: egui::PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run_viewport_frame(&mut app, vec![egui::Event::PointerMoved(mid_drag_pos)]);
+    assert!(matches!(app.sel.drag_op, DragOperation::MoveNotes { .. }));
+    assert!(app.sel.pending_drag_undo.is_some());
+
+    // Clean up middle button state
+    run_viewport_frame(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: mid_drag_pos,
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+
+    // 2. Active Pan drag: primary drag start must not overwrite Pan or draw a new note.
+    app.sel.pending_drag_undo = None;
+    app.sel.drag_op = DragOperation::Pan {
+        start_x: note_pos.x,
+        start_y: note_pos.y,
+        orig_scroll_x: 0.0,
+        orig_scroll_y: 0.0,
+    };
+    let grid_empty = Pos2::new(
+        vp_rect.min.x + app.tools.vp.tick_to_x(720.0),
+        vp_rect.min.y + app.tools.vp.row_to_y(3) + 10.0,
+    );
+    let grid_empty_drag = grid_empty + egui::vec2(24.0, 0.0);
+    run_viewport_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(grid_empty),
+            egui::Event::PointerButton {
+                pos: grid_empty,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run_viewport_frame(&mut app, vec![egui::Event::PointerMoved(grid_empty_drag)]);
+    assert!(matches!(app.sel.drag_op, DragOperation::Pan { .. }));
+    assert_eq!(app.doc.project.events.len(), 1);
 }

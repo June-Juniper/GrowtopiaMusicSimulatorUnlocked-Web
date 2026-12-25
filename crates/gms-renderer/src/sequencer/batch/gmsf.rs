@@ -303,7 +303,7 @@ fn draw_gmsf_cells(
             continue;
         }
         let y0 = raw_y0.max(hh);
-        let show_row_text = (raw_y0 + y1) * 0.5 >= hh + 2.0;
+        let show_row_text = (raw_y0 + y1) * 0.5 >= hh + 7.0;
         let cell_w = x1 - x0;
         let is_sel = cell.is_primary_selected || cell.is_multi_selected;
         let out_col = if cell.is_primary_selected {
@@ -328,9 +328,9 @@ fn draw_gmsf_cells(
             }
         }
 
-        let is_hovered = vp
-            .hover_local_pos
-            .is_some_and(|[hx, hy]| hx >= x0 && hx <= x1 && hy >= y0 && hy <= y1);
+        let is_hovered = vp.hover_local_pos.is_some_and(|[hx, hy]| {
+            hx >= lw && hx <= w && hy >= hh && hx >= x0 && hx <= x1 && hy >= y0 && hy <= y1
+        });
 
         match cell.kind {
             RenderEventKind::AudioGear { slot_count } => {

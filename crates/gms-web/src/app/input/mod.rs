@@ -18,6 +18,9 @@ impl GmsWebStudioApp {
     }
 
     pub(super) fn toggle_view_mode(&mut self) {
+        if self.audio.borrow().is_playing() || self.tools.vp.playhead_unit.is_some() {
+            self.stop_playback();
+        }
         self.tools.vp.view_mode = match self.tools.vp.view_mode {
             SequencerViewMode::Gmsu => {
                 self.tools.vp.scroll_x_units /= self.tools.vp.step_ticks.max(1) as f32;

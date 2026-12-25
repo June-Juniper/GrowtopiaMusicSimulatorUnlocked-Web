@@ -775,3 +775,711 @@ fn mid_batch_atlas_growth_rebuilds_text_uvs_to_post_growth_coordinates() {
         }
     }
 }
+
+#[test]
+fn per_viewport_glyph_atlases_are_isolated_from_midframe_wipe_or_growth() {
+    let (sans, mono) = GlyphAtlas::load_default_fonts();
+    let mut atlas_vp0 = GlyphAtlas::from_shared_fonts(
+        std::sync::Arc::clone(&sans),
+        std::sync::Arc::clone(&mono),
+        512,
+    );
+    let mut atlas_vp1 = GlyphAtlas::from_shared_fonts(sans, mono, 512);
+
+    let mut insts0 = Vec::new();
+    atlas_vp0.layout_text(
+        10.0,
+        20.0,
+        "C1#",
+        crate::atlas::TextStyle::mono_bold(8),
+        crate::atlas::TextAnchor::W,
+        [1.0; 4],
+        &mut insts0,
+    );
+    let gen0_before = atlas_vp0.generation();
+    let size0_before = atlas_vp0.atlas_size();
+    let cached0_before = atlas_vp0.cached_glyph_count();
+    let uvs0_before: Vec<[f32; 4]> = insts0.iter().map(|t| t.uv_rect).collect();
+
+    // Saturate and reset vp1's atlas via DPR changes + large glyphs; vp0 must remain untouched.
+    atlas_vp1.set_dpr(3.5);
+    let mut insts1 = Vec::new();
+    for ch in ('\u{00C0}'..='\u{024F}').take(150) {
+        let mut s = [0u8; 4];
+        let txt = ch.encode_utf8(&mut s);
+        atlas_vp1.layout_text(
+            0.0,
+            0.0,
+            txt,
+            crate::atlas::TextStyle::sans_bold(32),
+            crate::atlas::TextAnchor::W,
+            [1.0; 4],
+            &mut insts1,
+        );
+    }
+    atlas_vp1.begin_frame();
+
+    assert_eq!(atlas_vp0.generation(), gen0_before);
+    assert_eq!(atlas_vp0.atlas_size(), size0_before);
+    assert_eq!(atlas_vp0.cached_glyph_count(), cached0_before);
+
+    let mut insts0_after = Vec::new();
+    atlas_vp0.layout_text(
+        10.0,
+        20.0,
+        "C1#",
+        crate::atlas::TextStyle::mono_bold(8),
+        crate::atlas::TextAnchor::W,
+        [1.0; 4],
+        &mut insts0_after,
+    );
+    let uvs0_after: Vec<[f32; 4]> = insts0_after.iter().map(|t| t.uv_rect).collect();
+    assert_eq!(uvs0_before, uvs0_after);
+}
+
+#[test]
+fn gmsu_long_note_label_span_clamped_to_visible_viewport_and_pops_out() {
+    // Note spans ticks 0..2400 (20 columns wide). Scroll to tick 2220 so only 1.5 columns (42px)
+    // remain visible to the right of the 152px sidebar.
+    let mut vp = SequencerViewportState {
+        step_ticks: 120,
+        scroll_x_units: 2220.0,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+    let lw = vp.sidebar_width;
+    let w = 800.0;
+
+    let data = SequencerRenderData {
+        gmsu_events: vec![SequencerEventItem {
+            tick: 0,
+            duration_ticks: 2400,
+            row_y: 2,
+            vol_pct: 100,
+            kind: RenderEventKind::from_note_id(1, 0),
+            is_primary_selected: false,
+            is_multi_selected: false,
+        }],
+        total_project_cols: 32,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+    build_sequencer_batches(w, 520.0, &vp, &data, &mut atlas, &mut batch);
+
+    // Every Layer 1 note label glyph must stay inside [lw, w], never hidden behind sidebar.
+    assert!(
+        !batch.layers[1].texts.is_empty(),
+        "expected visible portion of long note to emit a short label"
+    );
+    for t in &batch.layers[1].texts {
+        assert!(
+            t.rect[0] >= lw && t.rect[2] <= w,
+            "label glyph leaked outside [lw={lw}, w={w}]: {:?}",
+            t.rect
+        );
+    }
+
+    // Hovering the visible sliver must trigger a Layer 2 popout pill because full label doesn't fit in 42px.
+    vp.hover_local_pos = Some([lw + 10.0, vp.row_to_y(2) + 10.0]);
+    build_sequencer_batches(w, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert_eq!(
+        batch.layers[2].quads.len(),
+        1,
+        "expected popout pill quad on Layer 2 when visible span is narrower than full label"
+    );
+    let popout_texts: Vec<_> = batch.layers[2]
+        .texts
+        .iter()
+        .filter(|t| t.rect[1] >= vp.header_height)
+        .collect();
+    assert!(
+        !popout_texts.is_empty(),
+        "expected popout pill text on Layer 2"
+    );
+    for t in popout_texts {
+        assert!(
+            t.rect[0] >= lw && t.rect[2] <= w,
+            "popout glyph leaked outside [lw={lw}, w={w}]: {:?}",
+            t.rect
+        );
+    }
+
+    // Long note extending off-screen right: only 35px visible before w.
+    let mut vp_right = SequencerViewportState {
+        step_ticks: 120,
+        scroll_x_units: 0.0,
+        ..Default::default()
+    };
+    vp_right.sync_square_grid();
+    let w_narrow = lw + 100.0;
+    let data_right = SequencerRenderData {
+        gmsu_events: vec![SequencerEventItem {
+            tick: 280, // starts at lw + 65.3px (34.7px visible before w_narrow)
+            duration_ticks: 2400,
+            row_y: 2,
+            vol_pct: 100,
+            kind: RenderEventKind::from_note_id(1, 0),
+            is_primary_selected: false,
+            is_multi_selected: false,
+        }],
+        total_project_cols: 32,
+        ..Default::default()
+    };
+    build_sequencer_batches(
+        w_narrow,
+        520.0,
+        &vp_right,
+        &data_right,
+        &mut atlas,
+        &mut batch,
+    );
+    for t in &batch.layers[1].texts {
+        assert!(
+            t.rect[0] >= lw && t.rect[2] <= w_narrow,
+            "right-clipped note label leaked past w_narrow={w_narrow}: {:?}",
+            t.rect
+        );
+    }
+    vp_right.hover_local_pos = Some([w_narrow - 10.0, vp_right.row_to_y(2) + 10.0]);
+    build_sequencer_batches(
+        w_narrow,
+        520.0,
+        &vp_right,
+        &data_right,
+        &mut atlas,
+        &mut batch,
+    );
+    assert_eq!(
+        batch.layers[2].quads.len(),
+        1,
+        "expected Layer 2 popout pill when right edge clips visible span"
+    );
+}
+
+#[test]
+fn gmsu_resize_handle_distinguishes_primary_vs_multi_selection() {
+    let mut vp = SequencerViewportState::default();
+    vp.sync_square_grid();
+
+    let data = SequencerRenderData {
+        gmsu_events: vec![
+            SequencerEventItem {
+                tick: 0,
+                duration_ticks: 120,
+                row_y: 0,
+                vol_pct: 100,
+                kind: RenderEventKind::from_note_id(1, 0),
+                is_primary_selected: true,
+                is_multi_selected: false,
+            },
+            SequencerEventItem {
+                tick: 240,
+                duration_ticks: 120,
+                row_y: 1,
+                vol_pct: 100,
+                kind: RenderEventKind::from_note_id(2, 0),
+                is_primary_selected: false,
+                is_multi_selected: true,
+            },
+        ],
+        total_project_cols: 8,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+    build_sequencer_batches(800.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+
+    assert_eq!(batch.layers[1].quads.len(), 2);
+    let q0 = batch.layers[1].quads[0].flags;
+    let q1 = batch.layers[1].quads[1].flags;
+    assert_ne!(q0 & quad_flags::RESIZE_HANDLE, 0);
+    assert_ne!(q0 & quad_flags::RESIZE_PRIMARY_SEL, 0);
+    assert_eq!(q0 & quad_flags::RESIZE_MULTI_SEL, 0);
+
+    assert_ne!(q1 & quad_flags::RESIZE_HANDLE, 0);
+    assert_eq!(q1 & quad_flags::RESIZE_PRIMARY_SEL, 0);
+    assert_ne!(q1 & quad_flags::RESIZE_MULTI_SEL, 0);
+}
+
+#[test]
+fn partially_scrolled_row_text_does_not_bleed_onto_header() {
+    // At row_height = 28, row 0's center is at hh + 14 - scroll_y_px.
+    // Scrolling by 9.0 places row 0's center at hh + 5.0 (< hh + 7.0) -> row 0 text must be hidden.
+    // Scrolling by 7.0 places row 0's center at hh + 7.0 (>= hh + 7.0) -> row 0 text shown without bleeding above hh.
+    let mut vp = SequencerViewportState {
+        scroll_y_px: 9.0,
+        show_gpu_hud: false,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+    let hh = vp.header_height;
+
+    let data = SequencerRenderData {
+        gmsu_events: vec![SequencerEventItem {
+            tick: 0,
+            duration_ticks: 120,
+            row_y: 0,
+            vol_pct: 100,
+            kind: RenderEventKind::from_note_id(1, 0),
+            is_primary_selected: false,
+            is_multi_selected: false,
+        }],
+        gmsf_total_cols: 4,
+        gmsf_cells: vec![SequencerGridCell {
+            col: 0,
+            row_y: 0,
+            kind: RenderEventKind::from_note_id(1, 0),
+            is_primary_selected: false,
+            is_multi_selected: false,
+        }],
+        total_project_cols: 4,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+
+    // GMSU mode at scroll_y_px = 9.0 (center = hh + 5.0): row 0 note text suppressed, sidebar row 0 hidden.
+    build_sequencer_batches(800.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert!(
+        batch.layers[1].texts.is_empty(),
+        "partially scrolled row 0 GMSU text should be gated off"
+    );
+    // Sidebar header text lives strictly in y < hh; no row text may cross hh from below.
+    for t in &batch.layers[3].texts {
+        assert!(
+            t.rect[3] <= hh || t.rect[1] >= hh,
+            "sidebar text straddles header boundary hh={hh}: {:?}",
+            t.rect
+        );
+    }
+
+    // GMSF mode at scroll_y_px = 9.0: row 0 cell text also suppressed.
+    vp.view_mode = SequencerViewMode::Gmsf;
+    build_sequencer_batches(800.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert!(
+        batch.layers[1].texts.is_empty(),
+        "partially scrolled row 0 GMSF text should be gated off"
+    );
+
+    // At scroll_y_px = 7.0 (center = hh + 7.0), row 0 text renders cleanly at or below hh.
+    vp.scroll_y_px = 7.0;
+    for mode in [SequencerViewMode::Gmsu, SequencerViewMode::Gmsf] {
+        vp.view_mode = mode;
+        build_sequencer_batches(800.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+        assert!(
+            !batch.layers[1].texts.is_empty(),
+            "expected row 0 text at threshold center_y == hh + 7.0"
+        );
+        for t in &batch.layers[1].texts {
+            assert!(
+                t.rect[1] >= hh,
+                "row 0 text bled into header (y0={} < hh={hh})",
+                t.rect[1]
+            );
+        }
+        for t in &batch.layers[3].texts {
+            assert!(
+                t.rect[3] <= hh || t.rect[1] >= hh,
+                "sidebar text straddles header boundary hh={hh}: {:?}",
+                t.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn viewport_zoom_one_is_noop_and_clamp_params_sanitizes_non_finite() {
+    let mut vp = SequencerViewportState {
+        square_grid: true,
+        row_height: 28.0,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+    let before = vp.clone();
+
+    vp.zoom(1.0);
+    assert_eq!(vp, before, "zoom(1.0) must be a no-op in square-grid mode");
+    vp.zoom(1.0 + 1e-7);
+    assert_eq!(vp, before, "zoom(~1.0) must be a no-op");
+
+    // Non-finite values in clamp_params must be replaced with finite defaults before clamping.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut dirty = SequencerViewportState {
+            row_height: bad,
+            pixels_per_col: bad,
+            pixels_per_tick: bad,
+            scroll_x_units: bad,
+            scroll_y_px: bad,
+            ..Default::default()
+        };
+        dirty.clamp_params();
+        assert!(dirty.row_height.is_finite());
+        assert_eq!(dirty.row_height, 28.0);
+        assert!(dirty.pixels_per_col.is_finite());
+        assert_eq!(dirty.pixels_per_col, 28.0);
+        assert!(dirty.pixels_per_tick.is_finite());
+        assert!((dirty.pixels_per_tick - 28.0 / 120.0).abs() < 1e-6);
+        assert_eq!(dirty.scroll_x_units, 0.0);
+        assert_eq!(dirty.scroll_y_px, 0.0);
+
+        dirty.scroll_y_px = bad;
+        dirty.clamp_scroll_y(520.0);
+        assert_eq!(dirty.scroll_y_px, 0.0);
+    }
+}
+
+#[test]
+fn viewport_pruning_evicts_stale_entries_and_preserves_current_frame() {
+    use std::collections::HashMap;
+
+    use super::gpu::{retain_active_viewports, VIEWPORT_PRUNE_AFTER_FRAMES};
+
+    let mut viewports: HashMap<u64, u64> = HashMap::from([
+        (1, 0),  // stale at frame 61 (age 61 > 60)
+        (2, 1),  // boundary at frame 61 (age 60 <= 60)
+        (3, 61), // current frame (age 0 <= 60)
+        (4, 10), // stale at frame 100, unless refreshed
+    ]);
+
+    let current_frame = VIEWPORT_PRUNE_AFTER_FRAMES + 1;
+    // Simulate viewport 4 being rendered in `current_frame` before pruning runs.
+    *viewports.get_mut(&4).unwrap() = current_frame;
+
+    retain_active_viewports(
+        &mut viewports,
+        current_frame,
+        VIEWPORT_PRUNE_AFTER_FRAMES,
+        |&last_used| last_used,
+    );
+
+    assert!(
+        !viewports.contains_key(&1),
+        "stale viewport 1 must be pruned"
+    );
+    assert!(
+        viewports.contains_key(&2),
+        "boundary viewport 2 (age == VIEWPORT_PRUNE_AFTER_FRAMES) must remain"
+    );
+    assert!(
+        viewports.contains_key(&3),
+        "current-frame viewport 3 must remain"
+    );
+    assert!(
+        viewports.contains_key(&4),
+        "refreshed viewport 4 rendered in current frame must not be evicted"
+    );
+}
+
+#[test]
+fn multi_viewport_sequence_exceeding_prune_window_does_not_evict_viewport_one() {
+    use std::collections::HashMap;
+
+    use super::gpu::{
+        advance_frame_for_viewport, retain_active_viewports, VIEWPORT_PRUNE_AFTER_FRAMES,
+    };
+
+    let mut frame_counter = 0u64;
+    let mut viewports: HashMap<u64, u64> = HashMap::new();
+    let total_viewports = VIEWPORT_PRUNE_AFTER_FRAMES + 5; // 65 > 61
+
+    fn simulate_prepare(
+        frame_counter: &mut u64,
+        viewports: &mut std::collections::HashMap<u64, u64>,
+        viewport_id: u64,
+    ) {
+        let current_frame = advance_frame_for_viewport(
+            frame_counter,
+            viewports,
+            viewport_id,
+            false,
+            |&last_used| last_used,
+        );
+        viewports.insert(viewport_id, current_frame);
+        retain_active_viewports(
+            viewports,
+            current_frame,
+            VIEWPORT_PRUNE_AFTER_FRAMES,
+            |&last_used| last_used,
+        );
+    }
+
+    // Frame 1: prepare >61 distinct viewports in sequence; viewport #1 must never be evicted.
+    for id in 1..=total_viewports {
+        simulate_prepare(&mut frame_counter, &mut viewports, id);
+    }
+    assert_eq!(frame_counter, 1);
+    assert_eq!(viewports.len(), total_viewports as usize);
+    assert!(
+        viewports.contains_key(&1),
+        "viewport #1 must not be evicted while preparing >61 viewports in the same frame"
+    );
+
+    // Frame 2 (reversed iteration order): repeating viewport #total_viewports starts frame 2 once,
+    // and all 65 viewports remain live without evicting each other.
+    for id in (1..=total_viewports).rev() {
+        simulate_prepare(&mut frame_counter, &mut viewports, id);
+    }
+    assert_eq!(frame_counter, 2);
+    assert_eq!(viewports.len(), total_viewports as usize);
+    assert!(viewports.contains_key(&1));
+
+    // Advance 60 frames with only viewports 2..=total_viewports active: viewport #1 stays until TTL.
+    for _ in 0..VIEWPORT_PRUNE_AFTER_FRAMES {
+        for id in 2..=total_viewports {
+            simulate_prepare(&mut frame_counter, &mut viewports, id);
+        }
+    }
+    assert_eq!(frame_counter, 2 + VIEWPORT_PRUNE_AFTER_FRAMES);
+    assert!(
+        viewports.contains_key(&1),
+        "viewport #1 at exact boundary age == VIEWPORT_PRUNE_AFTER_FRAMES must remain"
+    );
+
+    // On the 61st idle frame, viewport #1 is pruned while all active viewports remain.
+    for id in 2..=total_viewports {
+        simulate_prepare(&mut frame_counter, &mut viewports, id);
+    }
+    assert!(
+        !viewports.contains_key(&1),
+        "idle viewport #1 must be pruned after VIEWPORT_PRUNE_AFTER_FRAMES idle frames"
+    );
+    assert_eq!(viewports.len(), (total_viewports - 1) as usize);
+}
+
+#[test]
+fn non_repeating_transient_viewports_advance_on_paint_and_prune_after_ttl() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::gpu::{
+        advance_frame_for_viewport, retain_active_viewports, VIEWPORT_PRUNE_AFTER_FRAMES,
+    };
+
+    let mut frame_counter = 0u64;
+    let painted_since_advance = AtomicBool::new(false);
+    let mut viewports: HashMap<u64, u64> = HashMap::new();
+    let mut next_transient_id = 1u64;
+
+    fn run_frame(
+        frame_counter: &mut u64,
+        painted_since_advance: &AtomicBool,
+        viewports: &mut HashMap<u64, u64>,
+        next_transient_id: &mut u64,
+        count_in_frame: u64,
+    ) -> (u64, Vec<u64>) {
+        let mut ids = Vec::with_capacity(count_in_frame as usize);
+        for _ in 0..count_in_frame {
+            let id = *next_transient_id;
+            *next_transient_id += 1;
+            let painted = painted_since_advance.swap(false, Ordering::Relaxed);
+            let current_frame =
+                advance_frame_for_viewport(frame_counter, viewports, id, painted, |&last_used| {
+                    last_used
+                });
+            viewports.insert(id, current_frame);
+            retain_active_viewports(
+                viewports,
+                current_frame,
+                VIEWPORT_PRUNE_AFTER_FRAMES,
+                |&last_used| last_used,
+            );
+            ids.push(id);
+        }
+        // Paint runs once after all viewports in the frame have been prepared.
+        painted_since_advance.store(true, Ordering::Relaxed);
+        (*frame_counter, ids)
+    }
+
+    // Frame 1: two transient viewports share frame 1.
+    let (f1, f1_ids) = run_frame(
+        &mut frame_counter,
+        &painted_since_advance,
+        &mut viewports,
+        &mut next_transient_id,
+        2,
+    );
+    assert_eq!(f1, 1);
+    assert_eq!(f1_ids, vec![1, 2]);
+    assert_eq!(viewports.len(), 2);
+
+    // Frames 2..=61 (60 more frames): monotonic non-repeating IDs advance once per frame,
+    // and frame 1's viewports remain until exact boundary age == VIEWPORT_PRUNE_AFTER_FRAMES.
+    for expected_frame in 2..=(1 + VIEWPORT_PRUNE_AFTER_FRAMES) {
+        let (f, _) = run_frame(
+            &mut frame_counter,
+            &painted_since_advance,
+            &mut viewports,
+            &mut next_transient_id,
+            2,
+        );
+        assert_eq!(f, expected_frame);
+    }
+    assert_eq!(frame_counter, 1 + VIEWPORT_PRUNE_AFTER_FRAMES);
+    assert!(
+        viewports.contains_key(&1) && viewports.contains_key(&2),
+        "transient viewports at exact boundary age == VIEWPORT_PRUNE_AFTER_FRAMES must remain"
+    );
+
+    // Frame 62: frame 1's transient viewports exceed TTL and are pruned; newer ones remain.
+    let (f_prune, f_prune_ids) = run_frame(
+        &mut frame_counter,
+        &painted_since_advance,
+        &mut viewports,
+        &mut next_transient_id,
+        2,
+    );
+    assert_eq!(f_prune, 2 + VIEWPORT_PRUNE_AFTER_FRAMES);
+    assert!(!viewports.contains_key(&1));
+    assert!(!viewports.contains_key(&2));
+    assert!(viewports.contains_key(&3) && viewports.contains_key(&4));
+    for id in f_prune_ids {
+        assert!(viewports.contains_key(&id));
+    }
+    assert_eq!(
+        viewports.len(),
+        (2 * (VIEWPORT_PRUNE_AFTER_FRAMES + 1)) as usize
+    );
+}
+
+#[test]
+fn gmsf_hover_ignores_sidebar_ruler_and_right_overflow() {
+    // Narrow GMSF columns (6px wide, cell_w = 4px < min_char_w) so hovering triggers a Layer 2
+    // popout pill ONLY when the cursor is inside [lw..w, hh..].
+    let mut vp = SequencerViewportState {
+        view_mode: SequencerViewMode::Gmsf,
+        square_grid: false,
+        pixels_per_col: 6.0,
+        row_height: 28.0,
+        scroll_x_units: 0.25,
+        scroll_y_px: 4.0, // row 0 raw_y0 = hh - 3.0 < hh, center = hh + 10.0 >= hh + 7.0
+        ..Default::default()
+    };
+    let lw = vp.sidebar_width;
+    let hh = vp.header_height;
+    let w_clip = lw + 37.0;
+
+    let data = SequencerRenderData {
+        gmsf_total_cols: 16,
+        gmsf_cells: vec![
+            // Col 1: x0 = lw + 5.5, x1 = lw + 9.5, center = lw + 7.5 >= lw + 4.0
+            SequencerGridCell {
+                col: 1,
+                row_y: 0,
+                kind: RenderEventKind::from_note_id(1, 0),
+                is_primary_selected: false,
+                is_multi_selected: false,
+            },
+            // Col 6: x0 = lw + 35.5, x1 = lw + 39.5 (straddles w_clip = lw + 37.0)
+            SequencerGridCell {
+                col: 6,
+                row_y: 1,
+                kind: RenderEventKind::from_note_id(2, 0),
+                is_primary_selected: false,
+                is_multi_selected: false,
+            },
+        ],
+        total_project_cols: 16,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+
+    // Cursor over ruler (hy = hh - 0.5 < hh) -> must NOT hover.
+    vp.hover_local_pos = Some([lw + 7.5, hh - 0.5]);
+    build_sequencer_batches(w_clip, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert!(
+        batch.layers[2].quads.is_empty(),
+        "GMSF hover over ruler (hy < hh) must not emit Layer 2 popout pill"
+    );
+
+    // Cursor past right edge w_clip while still inside cell (col 6: [lw + 35.5, lw + 39.5]) -> must NOT hover.
+    vp.hover_local_pos = Some([w_clip + 1.0, vp.row_to_y(1) + 10.0]);
+    build_sequencer_batches(w_clip, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert!(
+        batch.layers[2].quads.is_empty(),
+        "GMSF hover past right edge w must not emit Layer 2 popout pill"
+    );
+
+    // Cursor inside [lw, w_clip] and >= hh on col 1 -> MUST hover and emit Layer 2 popout pill.
+    vp.hover_local_pos = Some([lw + 7.5, hh + 5.0]);
+    build_sequencer_batches(w_clip, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert_eq!(
+        batch.layers[2].quads.len(),
+        1,
+        "GMSF hover inside active grid must emit Layer 2 popout pill"
+    );
+
+    // AudioGear cell straddling sticky sidebar (col 0: x0 = lw - 0.8, x1 = lw + 9.2, center = lw + 4.2 >= lw + 4.0).
+    let mut vp_sidebar = SequencerViewportState {
+        view_mode: SequencerViewMode::Gmsf,
+        square_grid: false,
+        pixels_per_col: 12.0,
+        row_height: 28.0,
+        scroll_x_units: 0.15,
+        ..Default::default()
+    };
+    let data_gear = SequencerRenderData {
+        gmsf_total_cols: 4,
+        gmsf_cells: vec![SequencerGridCell {
+            col: 0,
+            row_y: 0,
+            kind: RenderEventKind::AudioGear { slot_count: 4 },
+            is_primary_selected: false,
+            is_multi_selected: false,
+        }],
+        total_project_cols: 4,
+        ..Default::default()
+    };
+    // Cursor over sticky sidebar (hx = lw - 0.5, inside [x0, x1]) -> must NOT hover.
+    vp_sidebar.hover_local_pos = Some([lw - 0.5, hh + 10.0]);
+    build_sequencer_batches(
+        800.0,
+        520.0,
+        &vp_sidebar,
+        &data_gear,
+        &mut atlas,
+        &mut batch,
+    );
+    assert!(
+        batch.layers[2].quads.is_empty(),
+        "GMSF hover inside sticky sidebar (hx < lw) must not emit Layer 2 popout pill"
+    );
+}
+
+#[test]
+fn playhead_primitives_reject_non_finite_positions() {
+    use super::batch::build_playhead_primitives;
+
+    for mode in [SequencerViewMode::Gmsu, SequencerViewMode::Gmsf] {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut vp = SequencerViewportState {
+                view_mode: mode,
+                playhead_unit: Some(bad),
+                ..Default::default()
+            };
+            vp.sync_square_grid();
+            assert!(
+                build_playhead_primitives(800.0, &vp).is_none(),
+                "non-finite playhead_unit ({bad:?}) in {mode:?} must return None"
+            );
+        }
+
+        let mut vp_ok = SequencerViewportState {
+            view_mode: mode,
+            playhead_unit: Some(1.0),
+            ..Default::default()
+        };
+        vp_ok.sync_square_grid();
+        let (line, tri) =
+            build_playhead_primitives(800.0, &vp_ok).expect("valid in-bounds playhead");
+        assert!(line.endpoints.iter().all(|v| v.is_finite()));
+        assert!(tri
+            .iter()
+            .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+    }
+}

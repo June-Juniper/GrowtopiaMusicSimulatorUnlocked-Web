@@ -90,19 +90,38 @@ impl Default for SequencerViewportState {
 }
 
 impl SequencerViewportState {
-    /// Clamps `row_height` (`14..=60`), `pixels_per_col` (`6..=96`), and `pixels_per_tick` (`0.01..=2.50`).
+    /// Clamps `row_height` (`14..=60`), `pixels_per_col` (`6..=96`), and `pixels_per_tick` (`0.01..=2.50`),
+    /// replacing non-finite values with defaults before clamping.
     pub fn clamp_params(&mut self) {
+        self.step_ticks = self.step_ticks.max(1);
+        self.page_size_cols = self.page_size_cols.max(1);
+        if !self.row_height.is_finite() {
+            self.row_height = 28.0;
+        }
+        if !self.pixels_per_col.is_finite() {
+            self.pixels_per_col = 28.0;
+        }
+        if !self.pixels_per_tick.is_finite() {
+            self.pixels_per_tick = 28.0 / 120.0;
+        }
+        if !self.scroll_x_units.is_finite() {
+            self.scroll_x_units = 0.0;
+        }
+        if !self.scroll_y_px.is_finite() {
+            self.scroll_y_px = 0.0;
+        }
         self.row_height = self.row_height.clamp(14.0, 60.0);
         self.pixels_per_col = self.pixels_per_col.clamp(6.0, 96.0);
         self.pixels_per_tick = self.pixels_per_tick.clamp(0.01, 2.50);
-        self.step_ticks = self.step_ticks.max(1);
-        self.page_size_cols = self.page_size_cols.max(1);
         self.scroll_x_units = self.scroll_x_units.max(0.0);
         self.scroll_y_px = self.scroll_y_px.max(0.0);
     }
 
     /// Clamps vertical scroll offset so the 14 staff rows stay within `viewport_height_pt`.
     pub fn clamp_scroll_y(&mut self, viewport_height_pt: f32) {
+        if !self.scroll_y_px.is_finite() {
+            self.scroll_y_px = 0.0;
+        }
         let total_grid_h = STAFF_ROWS as f32 * self.row_height;
         let visible_grid_h = (viewport_height_pt - self.header_height).max(0.0);
         let max_sy = (total_grid_h - visible_grid_h).max(0.0);
@@ -144,7 +163,7 @@ impl SequencerViewportState {
 
     /// Zooms by `factor` (> 1 zooms in, < 1 zooms out) matching `gui.py` zoom logic.
     pub fn zoom(&mut self, factor: f32) {
-        if !factor.is_finite() || factor <= 0.0 {
+        if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
             return;
         }
         let st = self.step_ticks.max(1) as f32;

@@ -213,6 +213,7 @@ impl AppSettings {
     /// Validates and clamps all fields in-place against schema bounds and enums.
     pub fn validate(&mut self) {
         let def = Self::default();
+        self.version = clamp_u32(self.version, "version");
 
         // UI
         if !schema_enum_values("ui.theme")

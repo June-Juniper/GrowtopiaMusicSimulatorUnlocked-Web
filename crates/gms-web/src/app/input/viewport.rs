@@ -5,7 +5,7 @@ use gms_core_public::models::gmsu::GMSUEvent;
 use gms_core_public::registry::{
     note_id_to_instrument_key, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS,
 };
-use gms_core_public::round_half_up_clamped;
+use gms_core_public::{round_half_up_clamped, vol_pct_to_midi_vel};
 use gms_renderer::sequencer::{SequencerViewMode, SequencerViewportState};
 
 use super::super::projection::GmsfColumnMap;
@@ -250,6 +250,40 @@ impl GmsWebStudioApp {
                     self.mark_project_mutated();
                 }
             }
+            DragOperation::DrawGmsfPaint {
+                start_idx,
+                prev_duration_ticks,
+                prev_selected_idx,
+                prev_multi_indices,
+                ..
+            } => {
+                if self.doc.project.events.len() > start_idx {
+                    self.doc.project.events.truncate(start_idx);
+                    self.doc.project.duration_ticks = prev_duration_ticks;
+                    self.sel.selected_idx = prev_selected_idx;
+                    self.sel.multi_indices = prev_multi_indices;
+                    self.mark_project_mutated();
+                } else {
+                    self.sel.selected_idx = prev_selected_idx;
+                    self.sel.multi_indices = prev_multi_indices;
+                }
+                self.sync_selected_inspector();
+            }
+            DragOperation::EraseNotes {
+                erased_any: true,
+                steps,
+                prev_selected_idx,
+                prev_multi_indices,
+            } => {
+                for (idx, ev) in steps.into_iter().rev() {
+                    let pos = idx.min(self.doc.project.events.len());
+                    self.doc.project.events.insert(pos, ev);
+                }
+                self.sel.selected_idx = prev_selected_idx;
+                self.sel.multi_indices = prev_multi_indices;
+                self.mark_project_mutated();
+                self.sync_selected_inspector();
+            }
             DragOperation::MoveNotes {
                 orig_positions,
                 moved: true,
@@ -306,6 +340,11 @@ impl GmsWebStudioApp {
         row: u8,
         defer_autosave: bool,
     ) -> bool {
+        if self.doc.project.events.len() >= MAX_CLIENT_EVENTS {
+            self.ui.status_text =
+                format!("Cannot draw note: {MAX_CLIENT_EVENTS} note limit reached.");
+            return false;
+        }
         let st = self.tools.vp.step_ticks.max(1);
         let col = tick / st;
         let nid = self.tools.active_note_id;
@@ -535,6 +574,7 @@ impl GmsWebStudioApp {
                         for idx in targets {
                             if let Some(ev) = self.doc.project.events.get_mut(idx) {
                                 ev.vol_pct = (ev.vol_pct as i32 + dv).clamp(1, 100) as u8;
+                                ev.raw_eff_vel = vol_pct_to_midi_vel(ev.vol_pct);
                             }
                         }
                         self.mark_project_mutated();
@@ -564,7 +604,9 @@ impl GmsWebStudioApp {
         }
 
         // Middle mouse drag pan
-        if response.drag_started_by(PointerButton::Middle) {
+        if matches!(self.sel.drag_op, DragOperation::None)
+            && response.drag_started_by(PointerButton::Middle)
+        {
             if let Some(pos) = response.interact_pointer_pos() {
                 self.sel.drag_op = DragOperation::Pan {
                     start_x: pos.x,
@@ -576,7 +618,7 @@ impl GmsWebStudioApp {
         }
 
         // Right click deletes note under pointer
-        if response.secondary_clicked() {
+        if matches!(self.sel.drag_op, DragOperation::None) && response.secondary_clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let local = pos - rect.min;
                 if let Some((idx, _)) = self.hit_test_event(Pos2::new(local.x, local.y), 2.0) {
@@ -598,8 +640,9 @@ impl GmsWebStudioApp {
         }
 
         // Primary pointer down
-        if response.drag_started_by(PointerButton::Primary)
-            || response.clicked_by(PointerButton::Primary)
+        if matches!(self.sel.drag_op, DragOperation::None)
+            && (response.drag_started_by(PointerButton::Primary)
+                || response.clicked_by(PointerButton::Primary))
         {
             if let Some(pos) = response.interact_pointer_pos() {
                 self.ui.last_primary_press_time = time_now;
@@ -658,7 +701,7 @@ impl GmsWebStudioApp {
                             ui.input(|i| i.modifiers),
                             touch_slop,
                         );
-                    } else if matches!(self.sel.drag_op, DragOperation::None) {
+                    } else {
                         // Single click / tap without drag
                         self.handle_primary_press(
                             pos,
@@ -839,27 +882,37 @@ impl GmsWebStudioApp {
             }
             StudioTool::Select => {
                 if let Some((idx, near_right)) = self.hit_test_event(local, touch_slop) {
+                    let mut start_drag = true;
                     if modifiers.shift {
                         match self.sel.multi_indices.binary_search(&idx) {
                             Ok(pos) => {
                                 self.sel.multi_indices.remove(pos);
+                                self.sel.selected_idx = self.sel.multi_indices.last().copied();
+                                start_drag = false;
                             }
                             Err(pos) => {
                                 self.sel.multi_indices.insert(pos, idx);
+                                self.sel.selected_idx = Some(idx);
                             }
                         }
-                        self.sel.selected_idx = Some(idx);
                     } else if self.sel.multi_indices.binary_search(&idx).is_err() {
                         self.sel.selected_idx = Some(idx);
                         self.sel.multi_indices = vec![idx];
                     } else {
                         self.sel.selected_idx = Some(idx);
                     }
-                    if let Some(ev) = self.doc.project.events.get(idx).cloned() {
-                        self.audition_event(&ev);
+                    if start_drag {
+                        if let Some(ev) = self.doc.project.events.get(idx).cloned() {
+                            self.audition_event(&ev);
+                        }
                     }
                     self.sync_selected_inspector();
                     self.tools.render_cache = None;
+                    self.sel.pending_drag_undo = None;
+
+                    if !start_drag {
+                        return;
+                    }
 
                     let cur_tick = match self.tools.vp.view_mode {
                         SequencerViewMode::Gmsu => self.tools.vp.x_to_tick(local.x),
@@ -876,7 +929,6 @@ impl GmsWebStudioApp {
                             src_col.saturating_mul(st) as i64
                         }
                     };
-                    self.sel.pending_drag_undo = None;
 
                     if near_right && self.tools.vp.view_mode == SequencerViewMode::Gmsu {
                         let orig_durs = self
@@ -920,10 +972,13 @@ impl GmsWebStudioApp {
                         };
                     }
                 } else {
-                    if !modifiers.shift {
+                    let base_indices = if modifiers.shift {
+                        self.sel.multi_indices.clone()
+                    } else {
                         self.sel.selected_idx = None;
                         self.sel.multi_indices.clear();
-                    }
+                        Vec::new()
+                    };
                     self.sel.selected_gmsf_cell = match self.tools.vp.view_mode {
                         SequencerViewMode::Gmsu => Some((row, tick / st)),
                         SequencerViewMode::Gmsf => {
@@ -934,6 +989,7 @@ impl GmsWebStudioApp {
                     self.sel.drag_op = DragOperation::Marquee {
                         origin_local: local,
                         current_local: local,
+                        base_indices,
                     };
                     self.tools.vp.marquee_rect = Some([local.x, local.y, local.x, local.y]);
                 }
@@ -1187,6 +1243,7 @@ impl GmsWebStudioApp {
             DragOperation::Marquee {
                 origin_local,
                 current_local,
+                base_indices,
             } => {
                 *current_local = local;
                 let r = [
@@ -1323,6 +1380,11 @@ impl GmsWebStudioApp {
                         }
                     }
                 }
+                if !base_indices.is_empty() {
+                    hits.extend_from_slice(base_indices);
+                    hits.sort_unstable();
+                    hits.dedup();
+                }
                 if hits != self.sel.multi_indices {
                     self.sel.multi_indices = hits;
                     self.sel.selected_idx = self.sel.multi_indices.first().copied();
@@ -1383,6 +1445,7 @@ impl GmsWebStudioApp {
             DragOperation::DrawNote { .. } => {
                 self.sel.pending_drag_undo = None;
                 self.ui.autosave_pending = true;
+                self.sync_selected_inspector();
                 true
             }
             DragOperation::DrawGmsfPaint {
@@ -1409,9 +1472,13 @@ impl GmsWebStudioApp {
                 }
             }
             DragOperation::RangeSelect { .. } => true,
+            DragOperation::Marquee { .. } => {
+                self.sel.pending_drag_undo = None;
+                self.sync_selected_inspector();
+                false
+            }
             DragOperation::Pan { .. }
             | DragOperation::None
-            | DragOperation::Marquee { .. }
             | DragOperation::MoveNotes { moved: false, .. }
             | DragOperation::ResizeNotes { resized: false, .. }
             | DragOperation::EraseNotes {

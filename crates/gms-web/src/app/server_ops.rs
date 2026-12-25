@@ -291,6 +291,7 @@ impl GmsWebStudioApp {
                     self.ui.busy_api = false;
                     match decode_gmsu_b64(&resp.gmsu_base64) {
                         Ok(proj) => {
+                            self.stop_playback();
                             if push_undo {
                                 self.push_undo();
                             }
@@ -311,6 +312,7 @@ impl GmsWebStudioApp {
                     self.ui.busy_api = false;
                     match decode_gmsu_b64(&resp.gmsu_base64) {
                         Ok(proj) => {
+                            self.stop_playback();
                             self.push_undo();
                             self.doc.project = proj;
                             self.sel.selected_idx = None;
@@ -434,15 +436,7 @@ impl GmsWebStudioApp {
                     return;
                 }
                 if let Ok(gmsf) = parse_gmsf_bytes(&bytes) {
-                    self.push_undo();
-                    self.doc.project =
-                        gmsf_to_gmsu(&gmsf, self.doc.project.ppqn, self.doc.project.legacy_drums);
-                    self.sel.selected_idx = None;
-                    self.sel.multi_indices.clear();
-                    self.mark_project_mutated();
-                    self.doc.gmsf_cache = Some(gmsf);
-                    self.doc.gmsf_dirty = false;
-                    self.sync_ui_from_project();
+                    self.apply_compacted_gmsf(gmsf);
                 }
                 self.ui.status_text = format!(
                     "Compressed & exported {out_name} ({} cols).",
@@ -455,10 +449,13 @@ impl GmsWebStudioApp {
         let gmsu_b64 = res.gmsu_base64.as_deref().unwrap_or(&res.output_base64);
         match decode_gmsu_b64(gmsu_b64) {
             Ok(proj) => {
+                self.stop_playback();
                 self.push_undo();
                 self.doc.project = proj;
                 self.sel.selected_idx = None;
                 self.sel.multi_indices.clear();
+                self.sel.selected_gmsf_cell = None;
+                self.sel.multi_gmsf_cells.clear();
                 self.mark_project_mutated();
                 self.sync_ui_from_project();
                 self.ui.status_text = format!(
@@ -468,6 +465,26 @@ impl GmsWebStudioApp {
             }
             Err(e) => self.ui.status_text = format!("Compact result decode error: {e}"),
         }
+    }
+
+    pub(super) fn apply_compacted_gmsf(
+        &mut self,
+        gmsf: gms_core_public::codecs::gmsf_io::GMSFProject,
+    ) {
+        self.stop_playback();
+        self.push_undo();
+        self.timing_panel.q_step_ticks = 0;
+        self.doc.project =
+            gmsf_to_gmsu(&gmsf, self.doc.project.ppqn, self.doc.project.legacy_drums);
+        self.sel.selected_idx = None;
+        self.sel.multi_indices.clear();
+        self.sel.selected_gmsf_cell = None;
+        self.sel.multi_gmsf_cells.clear();
+        self.compact5.c5_pinned_ranges.clear();
+        self.mark_project_mutated();
+        self.doc.gmsf_cache = Some(gmsf);
+        self.doc.gmsf_dirty = false;
+        self.sync_ui_from_project();
     }
 }
 

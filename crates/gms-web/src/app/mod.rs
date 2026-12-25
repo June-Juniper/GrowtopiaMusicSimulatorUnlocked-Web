@@ -176,6 +176,7 @@ enum DragOperation {
     Marquee {
         origin_local: Pos2,
         current_local: Pos2,
+        base_indices: Vec<usize>,
     },
     RangeSelect {
         anchor_tick: u32,
@@ -678,6 +679,37 @@ impl GmsWebStudioApp {
         app.sync_ui_from_project();
         app
     }
+
+    pub(super) fn apply_imported_midi_project(
+        &mut self,
+        fname: String,
+        imported_proj: GMSUProject,
+    ) {
+        self.stop_playback();
+        self.push_undo();
+        self.timing_panel.q_step_ticks = 0;
+        self.doc.project = imported_proj;
+        self.doc.current_path = replace_ext(&fname, "gmsu");
+        self.sel.selected_idx = None;
+        self.sel.multi_indices.clear();
+        self.sel.selected_gmsf_cell = None;
+        self.sel.multi_gmsf_cells.clear();
+        self.compact5.c5_leaderboard.clear();
+        self.compact5.c5_pinned_ranges.clear();
+        self.tools.vp.current_page = 0;
+        self.tools.vp.scroll_x_units = 0.0;
+        self.mark_project_mutated();
+        self.sync_ui_from_project();
+        let st = self.active_step_ticks().max(1);
+        self.sel.range_start_tick = 0;
+        self.sel.range_end_tick = self.doc.project.duration_ticks.min(st.saturating_mul(16));
+        self.ui.status_text = format!(
+            "Imported {} ({} events @ {} BPM).",
+            fname,
+            self.doc.project.events.len(),
+            self.doc.project.bpm
+        );
+    }
 }
 
 impl eframe::App for GmsWebStudioApp {
@@ -747,22 +779,7 @@ impl eframe::App for GmsWebStudioApp {
             if let Some((fname, imported_proj)) =
                 show_midi_import_dialog(ctx, imp_state, &self.api, &self.audio)
             {
-                self.stop_playback();
-                self.push_undo();
-                self.timing_panel.q_step_ticks = 0;
-                self.doc.project = imported_proj;
-                self.doc.current_path = replace_ext(&fname, "gmsu");
-                self.sel.selected_idx = None;
-                self.sel.multi_indices.clear();
-                self.compact5.c5_pinned_ranges.clear();
-                self.mark_project_mutated();
-                self.sync_ui_from_project();
-                self.ui.status_text = format!(
-                    "Imported {} ({} events @ {} BPM).",
-                    fname,
-                    self.doc.project.events.len(),
-                    self.doc.project.bpm
-                );
+                self.apply_imported_midi_project(fname, imported_proj);
             }
         }
         if self.midi_import.as_ref().is_some_and(|m| !m.open) {
@@ -787,6 +804,7 @@ impl eframe::App for GmsWebStudioApp {
             self.doc.project_epoch,
             &self.doc.current_path,
             self.doc.world_limit,
+            self.timing_panel.q_step_ticks,
             &sample_status_text,
             sample_has_error,
             &self.ui.adapter_name,

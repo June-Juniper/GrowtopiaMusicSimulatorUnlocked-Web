@@ -357,6 +357,11 @@ impl GmsWebStudioApp {
             self.dialogs.new_song = NewSongDialogState::from_settings(&s);
         }
 
+        let quantizer_changed = self.timing_panel.q_step_ticks != s.quantizer.step_ticks
+            || self.timing_panel.q_mode != s.quantizer.quant_mode
+            || self.timing_panel.q_sustain_roll != s.project_defaults.sustain_roll
+            || self.timing_panel.q_empty_repeats != s.quantizer.compress_empty_repeats;
+
         self.timing_panel.q_step_ticks = s.quantizer.step_ticks;
         self.timing_panel.q_groove = s.quantizer.groove_q;
         self.timing_panel.q_swing = s.quantizer.swing;
@@ -366,6 +371,13 @@ impl GmsWebStudioApp {
         self.timing_panel.q_sustain_roll = s.project_defaults.sustain_roll.clone();
         self.timing_panel.q_empty_repeats = s.quantizer.compress_empty_repeats;
         self.transpose_panel.unbundle_lock_inst = s.quantizer.unbundle_lock_instrument;
+
+        if quantizer_changed {
+            self.doc.gmsf_dirty = true;
+            self.doc.gmsf_col_map = None;
+            self.doc.cols_cache_valid = false;
+            self.note_panel.ui_total_cols = self.total_project_cols();
+        }
 
         self.compact5.c5_target_cols = s.compact5.target_cols;
         self.compact5.c5_max_passes = s.compact5.max_passes;
