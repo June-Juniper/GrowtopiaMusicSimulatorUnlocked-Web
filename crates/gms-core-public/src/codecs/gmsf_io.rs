@@ -115,6 +115,15 @@ pub struct ProbeInfo {
 /// Only checks for the `META` trailer after consuming the full `read_rows * total_cols` grid,
 /// ensuring `b"META"` inside `AudioGearCell.gear_data` is never misparsed as the trailer.
 pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
+    parse_gmsf_bytes_with_max_cols(data, usize::MAX)
+}
+
+/// Parses binary `.GMSF` v1 bytes into a `GMSFProject`, rejecting headers whose declared
+/// `columns` exceeds `max_cols` before allocating the 14-row grid.
+pub fn parse_gmsf_bytes_with_max_cols(
+    data: &[u8],
+    max_cols: usize,
+) -> Result<GMSFProject, CodecError> {
     let data_len = data.len();
     if data_len < 12 || &data[..4] != b"GMSF" {
         return Err(CodecError::InvalidFormat(
@@ -134,6 +143,11 @@ pub fn parse_gmsf_bytes(data: &[u8]) -> Result<GMSFProject, CodecError> {
         return Err(CodecError::InvalidData(
             "Invalid GMSF file: columns must be >= 1.".to_string(),
         ));
+    }
+    if total_cols > max_cols {
+        return Err(CodecError::InvalidData(format!(
+            "GMSF column count ({total_cols}) exceeds maximum allowed ({max_cols})."
+        )));
     }
     let file_rows = u16::from_le_bytes([data[10], data[11]]) as usize;
     let rows = STAFF_ROWS;

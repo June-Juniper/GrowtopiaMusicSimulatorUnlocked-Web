@@ -667,3 +667,102 @@ fn core_audit_fixes_unroll_smf_settings_and_sanitize() {
     zero_ppqn.sanitize();
     assert_eq!(zero_ppqn.ppqn, 1);
 }
+
+#[test]
+fn m01_m40_audiogear_repeat_isolation_and_gmsf_max_cols_parse() {
+    use gms_core_public::codecs::gmsf_io::{parse_gmsf_bytes_with_max_cols, serialize_gmsf_bytes};
+    use gms_core_public::models::cells::AudioGearCell;
+    use gms_core_public::models::lineage::LineageColumn;
+    use gms_core_public::registry::{ID_AUDIO_GEAR, ID_REPEAT_END};
+
+    // M-01: AudioGear cells whose gear_id happens to be 0, 12, or 13 are never empty or repeat markers.
+    let zero_gear = Cell::AudioGear(AudioGearCell::new(0, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 100));
+    let start_gear = Cell::AudioGear(AudioGearCell::new(
+        ID_REPEAT_START,
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        100,
+    ));
+    let end_gear = Cell::AudioGear(AudioGearCell::new(
+        ID_REPEAT_END,
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        100,
+    ));
+    assert!(!zero_gear.is_empty());
+    assert!(!start_gear.is_repeat());
+    assert!(!end_gear.is_repeat());
+    assert!(Cell::Note(0).is_empty());
+    assert!(Cell::Note(ID_REPEAT_START).is_repeat());
+    assert!(Cell::Note(ID_REPEAT_END).is_repeat());
+
+    // unroll_repeat_grid_columns must not jump on an AudioGear with gear_id == ID_REPEAT_END.
+    let mut grid = vec![vec![Cell::Note(0); 3]; STAFF_ROWS];
+    grid[0][0] = start_gear;
+    grid[0][2] = end_gear;
+    assert_eq!(
+        unroll_repeat_grid_columns(&grid, 3, STAFF_ROWS, 0, None, None),
+        vec![0, 1, 2]
+    );
+
+    // LineageColumn::sync_sub_events_with_cells must not emit repeat markers for AudioGear(12/13).
+    let mut col_cells = vec![Cell::Note(0); STAFF_ROWS];
+    col_cells[0] = end_gear;
+    let mut lcol = LineageColumn::new(col_cells, vec![0], false, None, Some(Vec::new()));
+    lcol.sync_sub_events_with_cells(STAFF_ROWS, 120);
+    let subs = lcol.sub_events.unwrap();
+    assert!(subs.iter().all(|(_, e)| !e.is_repeat()));
+
+    // GMSUEvent with cell_type == 1 and note_id == ID_REPEAT_END is NOT a repeat marker.
+    let gear_ev = GMSUEvent::new(
+        240,
+        120,
+        1,
+        ID_REPEAT_END as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("piano"),
+        Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    );
+    assert!(!gear_ev.is_repeat());
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.duration_ticks = 360;
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        1,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    proj.events.push(gear_ev);
+    let (evs, tl, _) = try_unroll_gmsu_events(&proj, 0, None, Some(120)).unwrap();
+    assert_eq!(tl, vec![0, 1, 2]);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].cell_type, 1);
+
+    // M-40: parse_gmsf_bytes_with_max_cols rejects oversized header before grid allocation.
+    let mut header_only = Vec::new();
+    header_only.extend_from_slice(b"GMSF");
+    header_only.push(1);
+    header_only.push(ID_AUDIO_GEAR);
+    header_only.extend_from_slice(&120u16.to_le_bytes());
+    header_only.extend_from_slice(&20_000u16.to_le_bytes()); // columns = 20_000
+    header_only.extend_from_slice(&(STAFF_ROWS as u16).to_le_bytes());
+    assert!(matches!(
+        parse_gmsf_bytes_with_max_cols(&header_only, 10_000),
+        Err(CodecError::InvalidData(msg)) if msg.contains("exceeds maximum allowed")
+    ));
+
+    let valid_grid = vec![vec![Cell::Note(0); 4]; STAFF_ROWS];
+    let valid_bytes = serialize_gmsf_bytes(120, 4, &valid_grid, ID_AUDIO_GEAR, "").unwrap();
+    assert!(parse_gmsf_bytes_with_max_cols(&valid_bytes, 4).is_ok());
+    assert!(matches!(
+        parse_gmsf_bytes_with_max_cols(&valid_bytes, 3),
+        Err(CodecError::InvalidData(_))
+    ));
+}

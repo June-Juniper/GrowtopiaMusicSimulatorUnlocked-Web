@@ -68,25 +68,27 @@ impl MidiImportState {
     }
 
     fn snapshot_deferred_stage_request(&self) -> DeferredStageRequest {
-        let track_configs: Vec<TrackImportConfigDto> =
-            if self.routing.prefer_sideband && !self.has_track_overrides() {
-                Vec::new()
-            } else {
-                let any_solo = self.tracks.iter().any(|t| t.solo);
-                self.tracks
-                    .iter()
-                    .map(|t| {
-                        let mut cfg = t.config.clone();
-                        cfg.enabled = t.is_effectively_enabled(any_solo);
-                        cfg.base_midi = if t.use_auto_base_midi {
-                            None
-                        } else {
-                            Some(t.fixed_base_midi)
-                        };
-                        cfg
-                    })
-                    .collect()
-            };
+        let track_configs: Vec<TrackImportConfigDto> = if !self.has_track_overrides() {
+            Vec::new()
+        } else {
+            let any_solo = self.tracks.iter().any(|t| t.solo);
+            self.tracks
+                .iter()
+                .map(|t| {
+                    let mut cfg = t.config.clone();
+                    if cfg.gt_instrument == t.analysis.suggested_gt_instrument {
+                        cfg.gt_instrument = String::new();
+                    }
+                    cfg.enabled = t.is_effectively_enabled(any_solo);
+                    cfg.base_midi = if t.use_auto_base_midi {
+                        None
+                    } else {
+                        Some(t.fixed_base_midi)
+                    };
+                    cfg
+                })
+                .collect()
+        };
 
         DeferredStageRequest {
             midi_b64: Rc::clone(&self.midi_b64),

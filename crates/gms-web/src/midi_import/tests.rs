@@ -46,14 +46,25 @@ fn sideband_sends_empty_track_configs_until_user_edits_track() {
 
     assert!(st.build_stage_request().track_configs.is_empty());
 
-    st.tracks[0].config.octave_shift = 1;
-    assert_eq!(st.build_stage_request().track_configs.len(), 1);
-
-    st.tracks[0].config.octave_shift = 0;
+    // H-06: !prefer_sideband alone must NOT force-emit track_configs when no track has overrides.
+    st.routing.prefer_sideband = false;
     assert!(st.build_stage_request().track_configs.is_empty());
 
-    st.routing.prefer_sideband = false;
-    assert_eq!(st.build_stage_request().track_configs.len(), 1);
+    // When a track override is active, unmodified gt_instrument is sent as "" so backend
+    // keeps per-channel / Ch 9 drum routing & Smart Synths.
+    st.tracks[0].config.octave_shift = 1;
+    let req = st.build_stage_request();
+    assert_eq!(req.track_configs.len(), 1);
+    assert_eq!(req.track_configs[0].gt_instrument, "");
+
+    // Explicit instrument override sends the chosen instrument key.
+    st.tracks[0].config.gt_instrument = "guitar".to_string();
+    let req2 = st.build_stage_request();
+    assert_eq!(req2.track_configs[0].gt_instrument, "guitar");
+
+    st.tracks[0].config.octave_shift = 0;
+    st.tracks[0].config.gt_instrument = "piano".to_string();
+    assert!(st.build_stage_request().track_configs.is_empty());
 }
 
 #[test]

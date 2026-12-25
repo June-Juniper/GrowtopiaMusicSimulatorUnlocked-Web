@@ -233,6 +233,12 @@ impl GmsWebStudioApp {
         }
     }
 
+    pub(crate) fn cancel_active_drag(&mut self) {
+        self.sel.drag_op = DragOperation::None;
+        self.sel.pending_drag_undo = None;
+        self.tools.vp.marquee_rect = None;
+    }
+
     pub(super) fn bump_project_epoch(&mut self) {
         self.doc.project_epoch = self.doc.project_epoch.wrapping_add(1);
         self.doc.gmsf_col_map = None;
@@ -427,6 +433,10 @@ impl GmsWebStudioApp {
             self.ui.status_text = "Nothing to undo.".to_string();
             return;
         };
+        self.cancel_active_drag();
+        if self.audio.borrow().is_playing() {
+            self.stop_playback();
+        }
         self.apply_undo_entry(&mut entry);
         self.sel.redo_stack.push_back(entry);
         self.mark_project_mutated();
@@ -439,6 +449,10 @@ impl GmsWebStudioApp {
             self.ui.status_text = "Nothing to redo.".to_string();
             return;
         };
+        self.cancel_active_drag();
+        if self.audio.borrow().is_playing() {
+            self.stop_playback();
+        }
         self.apply_undo_entry(&mut entry);
         self.sel.undo_stack.push_back(entry);
         self.mark_project_mutated();

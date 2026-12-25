@@ -6,6 +6,7 @@ use gms_core_public::codecs::gmsf_io::parse_gmsf_bytes;
 use gms_core_public::codecs::gmsu_io::parse_gmsu_bytes;
 use gms_core_public::codecs::unroll::gmsf_to_gmsu;
 use gms_core_public::models::gmsu::GMSUProject;
+use gms_renderer::sequencer::SequencerViewMode;
 
 use crate::api::{
     decode_gmsu_b64, encode_gmsu_b64, AutoSweepRequest, BundleAction, BundleRequest,
@@ -15,7 +16,7 @@ use crate::storage::trigger_file_download;
 use crate::web_audio::load_custom_notes_zip;
 
 use super::io::replace_ext;
-use super::{AppAsyncMsg, GmsWebStudioApp};
+use super::{AppAsyncMsg, GmsWebStudioApp, MAX_CLIENT_EVENTS};
 
 thread_local! {
     /// Memoizes `(project_epoch, base64_gmsu)` so repeated Compact/Auto-Sweep/Bundle/Groove
@@ -38,23 +39,9 @@ fn cached_encode_gmsu_b64(project_epoch: u64, project: &GMSUProject) -> String {
 }
 
 impl GmsWebStudioApp {
-    pub(super) fn dispatch_bundle(&mut self, action: BundleAction, push_undo: bool) {
-        if self.ui.busy_api {
-            return;
-        }
-        self.ui.busy_api = true;
-        self.ui.status_text = "Processing Audio Gear...".to_string();
-
-        let sel_indices = if self.sel.multi_indices.is_empty() {
-            self.sel.selected_idx.map(|i| vec![i])
-        } else {
-            Some(self.sel.multi_indices.clone())
-        };
-        let tick_range = if self.sel.range_end_tick > self.sel.range_start_tick {
-            Some((self.sel.range_start_tick, self.sel.range_end_tick))
-        } else {
-            None
-        };
+    pub(super) fn build_bundle_request(&self, action: BundleAction) -> BundleRequest {
+        let sel_vec = self.explicit_selected_note_indices();
+        let sel_indices = (!sel_vec.is_empty()).then_some(sel_vec);
         let collision_mode = if self.transpose_panel.unbundle_lock_inst {
             Some(if self.transpose_panel.unbundle_mode.contains("unsafe") {
                 "strict_unsafe".to_string()
@@ -65,12 +52,12 @@ impl GmsWebStudioApp {
             Some(self.transpose_panel.unbundle_mode.clone())
         };
 
-        let req = BundleRequest {
+        BundleRequest {
             gmsu_base64: cached_encode_gmsu_b64(self.doc.project_epoch, &self.doc.project),
             action,
             window_ticks: self.transpose_panel.bundle_win_ticks,
             selected_indices: sel_indices,
-            tick_range,
+            tick_range: None,
             normalize_volume: true,
             dedupe_same_row: true,
             step_ticks: (self.timing_panel.q_step_ticks > 0)
@@ -78,7 +65,17 @@ impl GmsWebStudioApp {
             quantize_mode: self.timing_panel.q_mode.clone(),
             collision_mode,
             allow_instrument_change: !self.transpose_panel.unbundle_lock_inst,
-        };
+        }
+    }
+
+    pub(super) fn dispatch_bundle(&mut self, action: BundleAction, push_undo: bool) {
+        if self.ui.busy_api {
+            return;
+        }
+        self.ui.busy_api = true;
+        self.ui.status_text = "Processing Audio Gear...".to_string();
+
+        let req = self.build_bundle_request(action);
 
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -90,6 +87,7 @@ impl GmsWebStudioApp {
             let msg = match api.bundle(&req).await {
                 Ok(resp) => AppAsyncMsg::BundleOk {
                     epoch,
+                    action,
                     resp,
                     push_undo,
                 },
@@ -104,7 +102,7 @@ impl GmsWebStudioApp {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (api, req, push_undo, ctx_c);
+            let _ = (api, req, action, push_undo, ctx_c);
             inbox.borrow_mut().push(AppAsyncMsg::ApiErr {
                 epoch,
                 err: "HTTP API calls require WASM browser build".to_string(),
@@ -282,6 +280,7 @@ impl GmsWebStudioApp {
             match msg {
                 AppAsyncMsg::BundleOk {
                     epoch,
+                    action,
                     resp,
                     push_undo,
                 } => {
@@ -292,14 +291,23 @@ impl GmsWebStudioApp {
                     match decode_gmsu_b64(&resp.gmsu_base64) {
                         Ok(proj) => {
                             self.stop_playback();
+                            self.cancel_active_drag();
                             if push_undo {
                                 self.push_undo();
                             }
                             self.doc.project = proj;
                             self.sel.selected_idx = None;
                             self.sel.multi_indices.clear();
+                            self.sel.selected_gmsf_cell = None;
+                            self.sel.multi_gmsf_cells.clear();
+                            if action == BundleAction::CompressEmptyRepeats {
+                                self.compact5.c5_pinned_ranges.clear();
+                            }
                             self.mark_project_mutated();
                             self.sync_ui_from_project();
+                            if action == BundleAction::CompressEmptyRepeats {
+                                self.clamp_range_and_viewport_after_shrink();
+                            }
                             self.ui.status_text = resp.message;
                         }
                         Err(e) => self.ui.status_text = format!("Bundle decode error: {e}"),
@@ -313,10 +321,13 @@ impl GmsWebStudioApp {
                     match decode_gmsu_b64(&resp.gmsu_base64) {
                         Ok(proj) => {
                             self.stop_playback();
+                            self.cancel_active_drag();
                             self.push_undo();
                             self.doc.project = proj;
                             self.sel.selected_idx = None;
                             self.sel.multi_indices.clear();
+                            self.sel.selected_gmsf_cell = None;
+                            self.sel.multi_gmsf_cells.clear();
                             self.mark_project_mutated();
                             self.sync_ui_from_project();
                             self.ui.status_text = format!(
@@ -381,6 +392,15 @@ impl GmsWebStudioApp {
                         && !self.doc.is_dirty
                     {
                         if let Ok(proj) = parse_gmsu_bytes(&rec.gmsu_bytes) {
+                            if proj.events.len() > MAX_CLIENT_EVENTS {
+                                self.ui.status_text = format!(
+                                    "Skipped restoring autosave {}: {} events exceeds maximum {MAX_CLIENT_EVENTS} events.",
+                                    rec.filename,
+                                    proj.events.len()
+                                );
+                                continue;
+                            }
+                            self.cancel_active_drag();
                             self.timing_panel.q_step_ticks = 0;
                             self.doc.project = proj;
                             self.doc.current_path = rec.filename;
@@ -389,6 +409,10 @@ impl GmsWebStudioApp {
                             self.doc.gmsf_dirty = true;
                             self.tools.render_cache = None;
                             self.sync_ui_from_project();
+                            let st = self.active_step_ticks().max(1);
+                            self.sel.range_start_tick = 0;
+                            self.sel.range_end_tick =
+                                self.doc.project.duration_ticks.min(st.saturating_mul(16));
                             self.ui.status_text = format!(
                                 "Restored autosaved session ({}) from IndexedDB.",
                                 self.doc.current_path
@@ -428,28 +452,38 @@ impl GmsWebStudioApp {
         );
 
         if download_gmsf && res.output_format.eq_ignore_ascii_case("gmsf") {
-            if let Ok(bytes) = crate::api::decode_bytes_b64(&res.output_base64) {
-                let out_name = replace_ext(&self.doc.current_path, "GMSF");
-                if let Err(e) = trigger_file_download(&out_name, &bytes, "application/octet-stream")
-                {
-                    self.ui.status_text = e;
+            let bytes = match crate::api::decode_bytes_b64(&res.output_base64) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.ui.status_text = format!("Compact GMSF decode error: {e}");
                     return;
                 }
-                if let Ok(gmsf) = parse_gmsf_bytes(&bytes) {
-                    self.apply_compacted_gmsf(gmsf);
+            };
+            let gmsf = match parse_gmsf_bytes(&bytes) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.ui.status_text = format!("Compact GMSF parse error: {e}");
+                    return;
                 }
-                self.ui.status_text = format!(
-                    "Compressed & exported {out_name} ({} cols).",
-                    res.final_cols
-                );
+            };
+            let out_name = replace_ext(&self.doc.current_path, "GMSF");
+            if let Err(e) = trigger_file_download(&out_name, &bytes, "application/octet-stream") {
+                self.ui.status_text = e;
                 return;
             }
+            self.apply_compacted_gmsf(gmsf);
+            self.ui.status_text = format!(
+                "Compressed & exported {out_name} ({} cols).",
+                res.final_cols
+            );
+            return;
         }
 
         let gmsu_b64 = res.gmsu_base64.as_deref().unwrap_or(&res.output_base64);
         match decode_gmsu_b64(gmsu_b64) {
             Ok(proj) => {
                 self.stop_playback();
+                self.cancel_active_drag();
                 self.push_undo();
                 self.timing_panel.q_step_ticks = 0;
                 self.doc.project = proj;
@@ -461,6 +495,7 @@ impl GmsWebStudioApp {
                 self.mark_project_mutated();
                 self.sync_ui_from_project();
                 self.sync_draw_duration_preset();
+                self.clamp_range_and_viewport_after_shrink();
                 self.ui.status_text = format!(
                     "Compact 5.1 complete: {} -> {} cols (payoff {:.2}).",
                     res.orig_cols, res.final_cols, res.payoff_score
@@ -475,6 +510,7 @@ impl GmsWebStudioApp {
         gmsf: gms_core_public::codecs::gmsf_io::GMSFProject,
     ) {
         self.stop_playback();
+        self.cancel_active_drag();
         self.push_undo();
         self.timing_panel.q_step_ticks = 0;
         self.doc.project =
@@ -488,6 +524,43 @@ impl GmsWebStudioApp {
         self.doc.gmsf_cache = Some(gmsf);
         self.doc.gmsf_dirty = false;
         self.sync_ui_from_project();
+        self.clamp_range_and_viewport_after_shrink();
+    }
+
+    fn clamp_range_and_viewport_after_shrink(&mut self) {
+        let st = self.active_step_ticks().max(1);
+        let max_tick = self.doc.project.duration_ticks.max(st);
+        if self.sel.range_start_tick >= max_tick {
+            self.sel.range_start_tick = 0;
+            self.sel.range_end_tick = max_tick.min(st.saturating_mul(16));
+        } else {
+            self.sel.range_end_tick = self.sel.range_end_tick.min(max_tick);
+            if self.sel.range_end_tick <= self.sel.range_start_tick {
+                self.sel.range_start_tick = 0;
+                self.sel.range_end_tick = max_tick.min(st.saturating_mul(16));
+            }
+        }
+
+        let total_cols = self.total_project_cols().max(1);
+        let page_size = self.tools.vp.page_size_cols.max(1);
+        let total_pages = total_cols.div_ceil(page_size).max(1);
+        self.tools.vp.current_page = self.tools.vp.current_page.min(total_pages - 1);
+
+        let max_scroll_units = match self.tools.vp.view_mode {
+            SequencerViewMode::Gmsu => total_cols.saturating_mul(st) as f32,
+            SequencerViewMode::Gmsf => total_cols as f32,
+        };
+        if self.tools.vp.scroll_x_units >= max_scroll_units {
+            self.tools.vp.scroll_x_units = if self.tools.vp.page_mode_100 {
+                let start_col = self.tools.vp.current_page.saturating_mul(page_size);
+                match self.tools.vp.view_mode {
+                    SequencerViewMode::Gmsu => start_col.saturating_mul(st) as f32,
+                    SequencerViewMode::Gmsf => start_col as f32,
+                }
+            } else {
+                0.0
+            };
+        }
     }
 }
 

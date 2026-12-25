@@ -5,8 +5,8 @@ pub mod smf;
 pub mod unroll;
 
 pub use gmsf_io::{
-    parse_duration, parse_gmsf_bytes, probe_gms_bytes, serialize_gmsf_bytes,
-    serialize_gmsf_project, GMSFData, GMSFProject, ProbeInfo,
+    parse_duration, parse_gmsf_bytes, parse_gmsf_bytes_with_max_cols, probe_gms_bytes,
+    serialize_gmsf_bytes, serialize_gmsf_project, GMSFData, GMSFProject, ProbeInfo,
 };
 pub use gmsu_io::{parse_gmsu_bytes, serialize_gmsu_bytes, MAX_EXT1_BYTES};
 pub use lift::{extract_base_midi_from_metadata, gmsf_to_gmsu, merge_base_midi_map};

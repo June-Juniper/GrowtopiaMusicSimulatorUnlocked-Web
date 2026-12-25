@@ -8,6 +8,7 @@ pub mod models;
 pub mod registry;
 pub mod settings;
 
+pub use codecs::parse_gmsf_bytes_with_max_cols;
 pub use error::CodecError;
 
 /// Rounds half-way values away from zero (e.g., `0.5 -> 1`, `1.5 -> 2`, `-0.5 -> -1`),

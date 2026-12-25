@@ -9,7 +9,7 @@ use super::mixer::{
     mix_gmsu_events_into, prefetch_waveforms, try_mono_to_stereo_interleaved,
 };
 use super::timing::unrolled_tick_timing;
-use super::{RenderedAudio, RenderedMonoAudio};
+use super::{RenderedAudio, RenderedMonoAudio, MAX_RENDER_SAMPLES, MAX_RENDER_SECONDS};
 
 /// Renders an unquantized `GMSUProject` (including repeat loops and `tempo_map`) to mono `f32`
 /// (in-place `tanh` soft-clipping + boundary fade, avoiding stereo buffer doubling),
@@ -30,12 +30,58 @@ pub fn try_render_gmsu_events_mono_with_timeline(
         try_unroll_gmsu_events(project, start_tick, end_tick, Some(st))
             .map_err(|e| AudioError::RenderLimitExceeded(e.to_string()))?;
     let timing = unrolled_tick_timing(project, &col_timeline, st);
+    let start_sec = timing.tick_to_sec(start_tick);
+
+    let unrolled_timeline_end = if !col_timeline.is_empty() {
+        let origin_tick = (col_timeline[0] as u64)
+            .saturating_mul(st as u64)
+            .min(u32::MAX as u64) as u32;
+        Some(
+            (origin_tick as u64)
+                .saturating_add((col_timeline.len() as u64).saturating_mul(st as u64))
+                .min(u32::MAX as u64) as u32,
+        )
+    } else {
+        None
+    };
+
+    let requested_end_tick = match end_tick {
+        Some(end_t) if end_t > start_tick => {
+            Some(unrolled_timeline_end.map_or(end_t, |tl_end| tl_end.max(end_t)))
+        }
+        Some(_) => None,
+        None => match unrolled_timeline_end {
+            Some(tl_end) if tl_end > start_tick => Some(tl_end),
+            Some(_) => None,
+            None if project.duration_ticks > start_tick => Some(project.duration_ticks),
+            None => None,
+        },
+    };
+    let requested_span_sec = requested_end_tick
+        .map(|et| {
+            let delta = timing.tick_to_sec(et) - start_sec;
+            if delta.is_finite() {
+                delta.max(0.0)
+            } else {
+                MAX_RENDER_SECONDS
+            }
+        })
+        .unwrap_or(0.0);
+    let max_sec_for_sr = MAX_RENDER_SECONDS
+        .min((MAX_RENDER_SAMPLES.saturating_sub(1) as f64) / sr_f)
+        .max(0.0);
+
     if active_evs.is_empty() {
-        let frames = checked_render_frames(0.25, sr)?;
+        let silent_sec = if requested_span_sec > 0.0 {
+            requested_span_sec.min(max_sec_for_sr)
+        } else {
+            0.25
+        };
+        let frames = checked_render_frames(silent_sec, sr)?.max(1);
         return Ok((
             RenderedMonoAudio {
                 mono: alloc_zeroed_f32(frames)?,
-                duration_seconds: 0.25,
+                duration_seconds: (frames as f64) / sr_f,
                 sample_rate: sr,
             },
             col_timeline,
@@ -43,7 +89,8 @@ pub fn try_render_gmsu_events_mono_with_timeline(
     }
 
     const MAX_NOTE_SUSTAIN_SEC: f64 = 12.0;
-    let start_sec = timing.tick_to_sec(start_tick);
+    let max_tail_sec = (max_sec_for_sr - 2.2).max(0.0);
+    let target_end_sec = start_sec + requested_span_sec.min(max_tail_sec);
     let max_end_sec = active_evs
         .iter()
         .map(|e| {
@@ -51,7 +98,7 @@ pub fn try_render_gmsu_events_mono_with_timeline(
             let raw_end = timing.tick_to_sec(e.tick.saturating_add(e.duration_ticks));
             onset + (raw_end - onset).clamp(0.0, MAX_NOTE_SUSTAIN_SEC)
         })
-        .fold(start_sec, f64::max);
+        .fold(target_end_sec.max(start_sec), f64::max);
     let span_sec = ((max_end_sec - start_sec) + 2.2).max(0.25);
     let total_frames = checked_render_frames(span_sec, sr)?;
 

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::cells::{get_cell_id, is_musical_note, is_musical_note_id, AudioGearCell, Cell};
+use crate::models::cells::{is_musical_note, is_musical_note_id, AudioGearCell, Cell};
 use crate::models::gmsu::GMSUEvent;
 use crate::registry::{
     compute_raw_midi_for_cell, note_id_to_instrument_key, ID_REPEAT_END, ID_REPEAT_START,
@@ -198,8 +198,7 @@ fn append_repeat_markers_from_cells(
 ) {
     let dur = step_ticks.max(1) as i64;
     for (r, cell) in cells.iter().take(num_rows.min(cells.len())).enumerate() {
-        let cid = get_cell_id(cell);
-        if cid == ID_REPEAT_START || cid == ID_REPEAT_END {
+        if let Cell::Note(cid @ (ID_REPEAT_START | ID_REPEAT_END)) = *cell {
             target_list.push((
                 0,
                 GMSUEvent::new(

@@ -231,14 +231,20 @@ pub(super) fn mix_gmsu_events_into<'a>(
     let mut shaped_cache_samples: usize = 0;
 
     for ev in events {
-        let onset_sec = timing.tick_to_sec(ev.tick) - origin_sec;
+        let abs_onset_sec = timing.tick_to_sec(ev.tick);
+        let onset_sec = abs_onset_sec - origin_sec;
         let onset_frame = (onset_sec * sr_f).round_ties_even() as isize;
         if onset_frame >= total_frames {
             continue;
         }
-        let ev_spt = timing.local_sec_per_tick(ev.tick);
-        let gain = (ev.vol_pct.clamp(1, 100) as f32 / 100.0) * 0.35;
         let ev_dur = ev.duration_ticks.max(1);
+        let span_sec = timing.tick_to_sec(ev.tick.saturating_add(ev_dur)) - abs_onset_sec;
+        let ev_spt = if ev_dur > 0 && span_sec.is_finite() && span_sec > 0.0 {
+            span_sec / (ev_dur as f64)
+        } else {
+            timing.local_sec_per_tick(ev.tick)
+        };
+        let gain = (ev.vol_pct.clamp(1, 100) as f32 / 100.0) * 0.35;
 
         let is_gear =
             (ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR) && ev.gear_data != [0u8; 10];

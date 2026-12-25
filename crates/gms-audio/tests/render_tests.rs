@@ -751,3 +751,149 @@ fn render_gmsu_caps_huge_note_duration_to_12s_sustain_limit() {
     );
     assert!(rendered.mono.iter().any(|&s| s.abs() > 1e-4));
 }
+
+#[test]
+fn h08_render_gmsu_preserves_trailing_silence_for_range_and_project_duration() {
+    let sr = 8_000_u32;
+    let bank = SampleBank::new(sr);
+
+    // 1 short note at tick 0 (0.5s at 120 BPM) inside an 8.0s (7680-tick) project.
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.duration_ticks = 7680;
+    proj.events.push(GMSUEvent::new(
+        0,
+        480,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+
+    // Full-song render preserves project.duration_ticks (8.0s) + 2.2s tail = 10.2s.
+    let (full, _) = try_render_gmsu_events_mono_with_timeline(&proj, &bank, 0, None, Some(120))
+        .expect("full song render");
+    assert!(
+        (full.duration_seconds - 10.2).abs() < 0.02,
+        "expected ~10.2s full duration, got {:.3}s",
+        full.duration_seconds
+    );
+
+    // Range render [0..3840] (4.0s) respects end_tick (4.0s + 2.2s = 6.2s), not truncated to 2.7s
+    // and not expanded to project.duration_ticks (10.2s).
+    let (range, _) =
+        try_render_gmsu_events_mono_with_timeline(&proj, &bank, 0, Some(3840), Some(120))
+            .expect("range render");
+    assert!(
+        (range.duration_seconds - 6.2).abs() < 0.02,
+        "expected ~6.2s range duration, got {:.3}s",
+        range.duration_seconds
+    );
+
+    // Empty range [3840..7680] (4.0s with no events) returns 4.0s of silence, not 0.25s.
+    let (empty_range, _) =
+        try_render_gmsu_events_mono_with_timeline(&proj, &bank, 3840, Some(7680), Some(120))
+            .expect("empty range render");
+    assert!(
+        (empty_range.duration_seconds - 4.0).abs() < 0.02,
+        "expected ~4.0s empty range silence, got {:.3}s",
+        empty_range.duration_seconds
+    );
+    assert!(empty_range.mono.iter().all(|&s| s == 0.0));
+
+    // Empty project with explicit duration_ticks (1920 = 2.0s) returns 2.0s of silence.
+    let mut silent_proj = GMSUProject::new(480, 120.0);
+    silent_proj.duration_ticks = 1920;
+    let (silent_full, _) =
+        try_render_gmsu_events_mono_with_timeline(&silent_proj, &bank, 0, None, Some(120))
+            .expect("silent project render");
+    assert!(
+        (silent_full.duration_seconds - 2.0).abs() < 0.02,
+        "expected ~2.0s silent project duration, got {:.3}s",
+        silent_full.duration_seconds
+    );
+    assert!(silent_full.mono.iter().all(|&s| s == 0.0));
+
+    // Empty project with duration_ticks == 0 still returns 0.25s fallback.
+    let zero_proj = GMSUProject::new(480, 120.0);
+    let (zero_full, _) =
+        try_render_gmsu_events_mono_with_timeline(&zero_proj, &bank, 0, None, Some(120))
+            .expect("zero-duration fallback render");
+    assert!((zero_full.duration_seconds - 0.25).abs() < 1e-3);
+}
+
+#[test]
+fn m06_sustained_note_crossing_tempo_change_uses_exact_timeline_span() {
+    let sr = 16_000_u32;
+    let mut bank = SampleBank::new(sr);
+    // 0.12s sine base sample so sustained notes require OLA shaping to reach their target duration.
+    let base: Vec<f32> = (0..(sr as usize * 12 / 100))
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.6)
+        .collect();
+    bank.insert_sample("piano", 12, base);
+
+    let window_peak = |mono: &[f32], lo_sec: f64, hi_sec: f64| -> f32 {
+        let lo = (lo_sec * (sr as f64)) as usize;
+        let hi = ((hi_sec * (sr as f64)) as usize).min(mono.len());
+        mono[lo..hi].iter().map(|s| s.abs()).fold(0.0_f32, f32::max)
+    };
+
+    // Case 1 (slowdown): 240 BPM (0..480 = 0.25s) -> 60 BPM (480..960 = 1.00s).
+    // Note at tick 0 with duration_ticks = 960 spans 1.25s (NOT 0.50s from onset tempo).
+    let mut slow_proj = GMSUProject::new(480, 240.0);
+    slow_proj.tempo_map = vec![(0, 250_000), (480, 1_000_000)];
+    slow_proj.events.push(GMSUEvent::new(
+        0,
+        960,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+    let slow_audio = try_render_gmsu_events_mono(&slow_proj, &bank, 0, None, Some(120)).unwrap();
+    let slow_mid_peak = window_peak(&slow_audio.mono, 0.95, 1.05);
+    assert!(
+        slow_mid_peak > 0.02,
+        "note crossing slowdown must still sustain at 1.0s (expected ~1.25s total), peak={slow_mid_peak}"
+    );
+    let slow_after_peak = window_peak(&slow_audio.mono, 1.45, 1.55);
+    assert!(
+        slow_after_peak < 1e-4,
+        "note crossing slowdown should be silent after 1.25s + 0.065s release, peak={slow_after_peak}"
+    );
+
+    // Case 2 (speedup): 60 BPM (0..480 = 1.00s) -> 240 BPM (480..960 = 0.25s).
+    // Note at tick 0 with duration_ticks = 960 spans 1.25s (NOT 2.00s from onset tempo).
+    let mut fast_proj = GMSUProject::new(480, 60.0);
+    fast_proj.tempo_map = vec![(0, 1_000_000), (480, 250_000)];
+    fast_proj.events.push(GMSUEvent::new(
+        0,
+        960,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+    let fast_audio = try_render_gmsu_events_mono(&fast_proj, &bank, 0, None, Some(120)).unwrap();
+    let fast_mid_peak = window_peak(&fast_audio.mono, 1.05, 1.15);
+    assert!(
+        fast_mid_peak > 0.02,
+        "note crossing speedup should still sustain at 1.1s (expected ~1.25s total), peak={fast_mid_peak}"
+    );
+    let fast_after_peak = window_peak(&fast_audio.mono, 1.45, 1.55);
+    assert!(
+        fast_after_peak < 1e-4,
+        "note crossing speedup must end after 1.25s + 0.065s release (not stretch to 2.0s), peak={fast_after_peak}"
+    );
+}

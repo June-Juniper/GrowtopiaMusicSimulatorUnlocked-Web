@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::CodecError;
-use crate::models::cells::{get_cell_id, Cell};
+use crate::models::cells::Cell;
 use crate::models::gmsu::{GMSUEvent, GMSUProject};
 use crate::registry::{ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS};
 use crate::{bpm_to_us_per_qn, round_half_up_clamped};
@@ -99,7 +99,7 @@ pub fn unroll_repeat_grid_columns(
         min_x < row_end
             && row[min_x..row_end]
                 .iter()
-                .any(|c| get_cell_id(c) == ID_REPEAT_END)
+                .any(|c| matches!(c, Cell::Note(ID_REPEAT_END)))
     });
     if !has_repeat_end {
         let count = limit_col.saturating_sub(min_x).min(max_s);
@@ -118,18 +118,19 @@ pub fn unroll_repeat_grid_columns(
         let mut repeat_row = None;
         for y in 0..eff_rows {
             let row_cells = &grid[y];
-            if x < row_cells.len() {
-                let cid = get_cell_id(&row_cells[x]);
-                if cid == ID_REPEAT_END && !visited_repeats[y][x] && repeat_row.is_none() {
-                    repeat_row = Some(y);
-                }
+            if x < row_cells.len()
+                && matches!(row_cells[x], Cell::Note(ID_REPEAT_END))
+                && !visited_repeats[y][x]
+                && repeat_row.is_none()
+            {
+                repeat_row = Some(y);
             }
         }
 
         if let Some(rep_y) = repeat_row {
             visited_repeats[rep_y][x] = true;
             let start_x = (min_x..x).rev().find(|&sx| {
-                sx < grid[rep_y].len() && get_cell_id(&grid[rep_y][sx]) == ID_REPEAT_START
+                sx < grid[rep_y].len() && matches!(grid[rep_y][sx], Cell::Note(ID_REPEAT_START))
             });
             if let Some(sx) = start_x {
                 for row_vis in visited_repeats.iter_mut().take(eff_rows) {
@@ -292,7 +293,7 @@ pub fn try_unroll_gmsu_events(
 
     let mut rep_grid = vec![0u8; rows * width];
     for e in &project.events {
-        if e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END {
+        if e.cell_type != 1 && (e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END) {
             let c = round_half_up_clamped(e.tick as f64 / st as f64).clamp(0, (width - 1) as i64)
                 as usize;
             let r = (e.row_y as usize).min(rows - 1);

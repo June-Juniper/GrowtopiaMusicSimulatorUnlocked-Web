@@ -32,7 +32,8 @@ use gms_renderer::sequencer::{
 use gms_renderer::theme::{apply_theme, ThemeMode};
 
 use crate::api::{
-    ApiClient, AutoSweepResponse, BundleResponse, CompactTrackResultDto, GrooveResponse,
+    ApiClient, AutoSweepResponse, BundleAction, BundleResponse, CompactTrackResultDto,
+    GrooveResponse,
 };
 use crate::dialogs::{
     show_dialogs, DialogAction, NewSongDialogState, StudioDialogs, TutorialLiveState,
@@ -144,6 +145,8 @@ enum DragOperation {
     DrawNote {
         event_idx: usize,
         anchor_tick: u32,
+        anchor_local_x: f32,
+        stretched: bool,
         last_dur: u32,
     },
     DrawGmsfPaint {
@@ -193,6 +196,7 @@ enum DragOperation {
 pub enum AppAsyncMsg {
     BundleOk {
         epoch: u64,
+        action: BundleAction,
         resp: BundleResponse,
         push_undo: bool,
     },
@@ -686,6 +690,7 @@ impl GmsWebStudioApp {
         imported_proj: GMSUProject,
     ) {
         self.stop_playback();
+        self.cancel_active_drag();
         self.push_undo();
         self.timing_panel.q_step_ticks = 0;
         self.doc.project = imported_proj;
@@ -729,7 +734,11 @@ impl eframe::App for GmsWebStudioApp {
 
         self.process_inbox(ctx);
         self.handle_dropped_files(ctx);
-        self.update_playhead(ctx);
+        if self.midi_import.is_some() {
+            self.tools.vp.playhead_unit = None;
+        } else {
+            self.update_playhead(ctx);
+        }
         self.handle_keyboard_shortcuts(ctx);
 
         // Periodic IndexedDB autosave (~2s debounce); skip while actively dragging
@@ -834,6 +843,7 @@ impl eframe::App for GmsWebStudioApp {
                 }
                 DialogAction::CreateNewSong { cols, bpm, ppqn } => {
                     self.stop_playback();
+                    self.cancel_active_drag();
                     self.doc.user_initialized_project = true;
                     self.bump_project_epoch();
                     self.sel.undo_stack.clear();

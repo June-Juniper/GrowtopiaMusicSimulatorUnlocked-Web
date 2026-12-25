@@ -2116,6 +2116,21 @@ fn keyboard_shortcuts_ignored_while_drag_operation_active() {
     );
 
     app.sel.drag_op = super::DragOperation::None;
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            app.handle_keyboard_shortcuts(ctx);
+        },
+    );
     let _ = ctx.run(del_input(), |ctx| {
         app.handle_keyboard_shortcuts(ctx);
     });
@@ -2609,4 +2624,489 @@ fn apply_compact_result_gmsu_resets_q_step_ticks_and_pinned_ranges() {
     assert_eq!(app.timing_panel.q_step_ticks, 0);
     assert!(app.compact5.c5_pinned_ranges.is_empty());
     assert_eq!(app.doc.project.bpm, 140);
+}
+
+#[test]
+fn draw_note_preserves_duration_on_slight_jitter_and_stretches_on_real_drag() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.tools.audition_on_click = false;
+    app.tools.tool = StudioTool::Draw;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.step_ticks = 120;
+    app.tools.vp.snap_step_ticks = 120;
+    app.tools.vp.draw_duration_ticks = 480;
+
+    let start = Pos2::new(
+        app.tools.vp.tick_to_x(240.0),
+        app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5,
+    );
+    app.handle_primary_press(start, start, 240, 6, Modifiers::NONE, 2.0);
+    assert_eq!(app.doc.project.events[0].duration_ticks, 480);
+
+    // Slight jitter within drag threshold / same step must preserve draw_duration_ticks (480).
+    let jitter = Pos2::new(start.x + 2.0, start.y);
+    app.handle_primary_drag(jitter, jitter, 500.0, 2.0);
+    assert_eq!(app.doc.project.events[0].duration_ticks, 480);
+
+    // Real horizontal drag into a later step stretches the note.
+    let stretched_pos = Pos2::new(app.tools.vp.tick_to_x(620.0), start.y);
+    app.handle_primary_drag(stretched_pos, stretched_pos, 500.0, 2.0);
+    assert_eq!(app.doc.project.events[0].duration_ticks, 480);
+    let stretched_further = Pos2::new(app.tools.vp.tick_to_x(740.0), start.y);
+    app.handle_primary_drag(stretched_further, stretched_further, 500.0, 2.0);
+    assert_eq!(app.doc.project.events[0].duration_ticks, 600);
+    app.finish_drag_op();
+}
+
+#[test]
+fn resize_notes_snaps_filters_non_plain_and_clamps_u32_max() {
+    use super::DragOperation;
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.tools.audition_on_click = false;
+    app.tools.tool = StudioTool::Select;
+    app.tools.snap_to_grid = true;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.tools.vp.step_ticks = 120;
+    app.tools.vp.snap_step_ticks = 120;
+    app.tools.vp.pixels_per_tick = 0.5;
+
+    // 0: plain note, 1: AudioGear, 2: Repeat start
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        240,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        5,
+        100,
+        60,
+        127,
+        Some("audio_gear"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        2,
+        ID_REPEAT_START as i32,
+        0,
+        100,
+        60,
+        127,
+        Some("other"),
+        None,
+    ));
+    app.sel.multi_indices = vec![0, 1, 2];
+    app.sel.selected_idx = Some(0);
+
+    // Press near right edge of plain note (tick 240)
+    let right_edge = Pos2::new(
+        app.tools.vp.tick_to_x(240.0) - 2.0,
+        app.tools.vp.row_to_y(6) + app.tools.vp.row_height * 0.5,
+    );
+    app.handle_primary_press(right_edge, right_edge, 0, 6, Modifiers::NONE, 2.0);
+    match &app.sel.drag_op {
+        DragOperation::ResizeNotes { orig_durs, .. } => {
+            assert_eq!(orig_durs, &vec![(0, 240)]);
+        }
+        other => panic!("expected ResizeNotes, got {other:?}"),
+    }
+
+    // Drag +90 ticks -> snaps to +120 ticks -> plain note becomes 360, AudioGear & Repeat untouched
+    let drag_pos = Pos2::new(right_edge.x + 90.0 * 0.5, right_edge.y);
+    app.handle_primary_drag(drag_pos, drag_pos, 500.0, 2.0);
+    assert_eq!(app.doc.project.events[0].duration_ticks, 360);
+    assert_eq!(app.doc.project.events[1].duration_ticks, 120);
+    assert_eq!(app.doc.project.events[2].duration_ticks, 120);
+    app.finish_drag_op();
+
+    // Upper-bound clamp to u32::MAX prevents wraparound
+    app.sel.drag_op = DragOperation::ResizeNotes {
+        orig_durs: vec![(0, u32::MAX - 10)],
+        start_tick: 240,
+        last_applied_dt: 0,
+        resized: false,
+    };
+    let overflow_drag = Pos2::new(app.tools.vp.tick_to_x(480.0), right_edge.y);
+    app.handle_primary_drag(overflow_drag, overflow_drag, 500.0, 2.0);
+    assert_eq!(app.doc.project.events[0].duration_ticks, u32::MAX);
+}
+
+#[test]
+fn shortcuts_ignore_repeat_on_toggles_and_alt_on_single_keys() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.tools.tool = StudioTool::Select;
+    app.tools.vp.view_mode = SequencerViewMode::Gmsu;
+    app.doc.project.events.push(GMSUEvent::new(
+        120,
+        120,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    app.sel.selected_idx = Some(0);
+    app.sel.multi_indices = vec![0];
+
+    let ctx = egui::Context::default();
+    let run_key = |app: &mut GmsWebStudioApp,
+                   key: egui::Key,
+                   modifiers: Modifiers,
+                   pressed: bool,
+                   repeat: bool| {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_keyboard_shortcuts(ctx);
+        });
+    };
+
+    // Repeat on Tab / L / G / Num2 must be ignored (prime keys_down with initial press,
+    // then send held repeat press; egui recomputes repeat=true from keys_down).
+    let orig_snap = app.tools.snap_to_grid;
+    let orig_loop = app.playback.loop_playback;
+
+    run_key(&mut app, egui::Key::Tab, Modifiers::NONE, true, false);
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsf);
+    run_key(&mut app, egui::Key::Tab, Modifiers::NONE, true, true);
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsf);
+    run_key(&mut app, egui::Key::Tab, Modifiers::NONE, false, false);
+    // Toggle back to Gmsu for subsequent checks
+    run_key(&mut app, egui::Key::Tab, Modifiers::NONE, true, false);
+    run_key(&mut app, egui::Key::Tab, Modifiers::NONE, false, false);
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsu);
+
+    run_key(&mut app, egui::Key::L, Modifiers::NONE, true, false);
+    assert_eq!(app.playback.loop_playback, !orig_loop);
+    run_key(&mut app, egui::Key::L, Modifiers::NONE, true, true);
+    assert_eq!(app.playback.loop_playback, !orig_loop);
+    run_key(&mut app, egui::Key::L, Modifiers::NONE, false, false);
+
+    run_key(&mut app, egui::Key::G, Modifiers::NONE, true, false);
+    assert_eq!(app.tools.snap_to_grid, !orig_snap);
+    run_key(&mut app, egui::Key::G, Modifiers::NONE, true, true);
+    assert_eq!(app.tools.snap_to_grid, !orig_snap);
+    run_key(&mut app, egui::Key::G, Modifiers::NONE, false, false);
+    app.tools.snap_to_grid = orig_snap;
+    app.sync_snap_division();
+
+    // Hold Num2 (Draw) repeat while already on Draw, then check Alt+Num2 doesn't switch back
+    run_key(&mut app, egui::Key::Num2, Modifiers::NONE, true, false);
+    assert_eq!(app.tools.tool, StudioTool::Draw);
+    run_key(&mut app, egui::Key::Num2, Modifiers::NONE, true, true);
+    assert_eq!(app.tools.tool, StudioTool::Draw);
+    run_key(&mut app, egui::Key::Num2, Modifiers::NONE, false, false);
+    app.tools.tool = StudioTool::Select;
+
+    // Alt + Tab / Alt + Num2 must be ignored
+    run_key(&mut app, egui::Key::Tab, Modifiers::ALT, true, false);
+    run_key(&mut app, egui::Key::Tab, Modifiers::ALT, false, false);
+    assert_eq!(app.tools.vp.view_mode, SequencerViewMode::Gmsu);
+    run_key(&mut app, egui::Key::Num2, Modifiers::ALT, true, false);
+    run_key(&mut app, egui::Key::Num2, Modifiers::ALT, false, false);
+    assert_eq!(app.tools.tool, StudioTool::Select);
+
+    // Repeat on ArrowRight nudge IS allowed
+    run_key(
+        &mut app,
+        egui::Key::ArrowRight,
+        Modifiers::NONE,
+        true,
+        false,
+    );
+    assert_eq!(app.doc.project.events[0].tick, 240);
+    run_key(&mut app, egui::Key::ArrowRight, Modifiers::NONE, true, true);
+    assert_eq!(app.doc.project.events[0].tick, 360);
+    run_key(
+        &mut app,
+        egui::Key::ArrowRight,
+        Modifiers::NONE,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn build_bundle_request_uses_explicit_selection_and_omits_default_range() {
+    use crate::api::BundleAction;
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        6,
+        100,
+        63,
+        127,
+        Some("audio_gear"),
+        None,
+    ));
+    app.doc.project.events.push(GMSUEvent::new(
+        4800,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        6,
+        100,
+        63,
+        127,
+        Some("audio_gear"),
+        None,
+    ));
+    // Default 1-bar range is populated on every project
+    assert!(app.sel.range_end_tick > app.sel.range_start_tick);
+
+    let req_all = app.build_bundle_request(BundleAction::Unbundle);
+    assert_eq!(req_all.selected_indices, None);
+    assert_eq!(req_all.tick_range, None);
+
+    app.sel.multi_indices = vec![0];
+    app.sel.selected_idx = Some(1);
+    let req_sel = app.build_bundle_request(BundleAction::Unbundle);
+    assert_eq!(req_sel.selected_indices, Some(vec![0, 1]));
+    assert_eq!(req_sel.tick_range, None);
+}
+
+#[test]
+fn build_gmsf_grid_scales_bpm_guards_gear_id_spills_full_gear_and_honors_force_gear() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    proj.audio_gear_id = 0; // should be guarded to ID_AUDIO_GEAR
+
+    // Pre-bundled AudioGear at col 0 (tick 0) with 5 slots on row 6
+    let gd = [1, 6, 4, 6, 5, 6, 6, 6, 9, 6];
+    proj.events.push(GMSUEvent::new(
+        0,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        6,
+        100,
+        63,
+        127,
+        Some("audio_gear"),
+        Some(&gd),
+    ));
+    // 6th note colliding at col 0, row 6 with ev.force_gear = true
+    let mut sixth = GMSUEvent::new(0, 120, 0, 10, 6, 100, 63, 127, Some("flute"), None);
+    sixth.force_gear = true;
+    proj.events.push(sixth);
+
+    // Long note starting at col 0? Wait: test a separate force_gear plain note at col 2
+    let mut fg_ev = GMSUEvent::new(120, 120, 0, 1, 4, 100, 67, 127, Some("piano"), None);
+    fg_ev.force_gear = true;
+    proj.events.push(fg_ev);
+
+    // step_ticks = 60 (1/32 vs std 120 = 1/16) -> eff_bpm should scale to 240
+    let gmsf = build_gmsf_grid_from_project(&proj, 60, 4).unwrap();
+    assert_eq!(gmsf.bpm, 240);
+    assert_eq!(gmsf.audio_gear_id, ID_AUDIO_GEAR);
+    // Row 6 col 0 stays full 5-slot AudioGear, 6th note spilled into row 0 col 0
+    assert!(matches!(gmsf.grid[6][0], Cell::AudioGear(g) if g.gear_data == gd));
+    assert!(
+        matches!(gmsf.grid[0][0], Cell::AudioGear(g) if g.gear_data[0] == 10 && g.gear_data[1] == 6)
+    );
+    // Col 2 row 4 has ev.force_gear = true -> packed as AudioGear despite vol=100 & empty force_gear_keys
+    assert!(
+        matches!(gmsf.grid[4][2], Cell::AudioGear(g) if g.gear_data[0] == 1 && g.gear_data[1] == 4)
+    );
+}
+
+#[test]
+fn build_gmsf_sustain_roll_skips_prebundled_audiogear_onsets() {
+    let mut proj = GMSUProject::new(480, 120.0);
+    let st = 120u32;
+    // Held piano note at col 0, row 6 spanning 3 steps (col 0..3)
+    proj.events.push(GMSUEvent::new(
+        0,
+        360,
+        0,
+        1,
+        6,
+        100,
+        63,
+        127,
+        Some("piano"),
+        None,
+    ));
+    // Pre-bundled AudioGear at col 1, row 0 containing sub-slot (note_id=1, row=6)
+    let gd = [1, 6, 0, 0, 0, 0, 0, 0, 0, 0];
+    proj.events.push(GMSUEvent::new(
+        120,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        0,
+        100,
+        63,
+        127,
+        Some("audio_gear"),
+        Some(&gd),
+    ));
+
+    let gmsf = build_gmsf_grid_from_project_with_opts(
+        &proj,
+        st,
+        4,
+        "round",
+        "Hold 1 (Flat Sustain)",
+        false,
+    )
+    .unwrap();
+    // Col 1 row 6 must remain empty because (col=1, note_id=1, row=6) is already in AudioGear at (0, 1)
+    assert_eq!(gmsf.grid[6][1], Cell::Note(0));
+    // Col 2 row 6 still receives the sustain roll
+    assert_eq!(gmsf.grid[6][2], Cell::Note(1));
+}
+
+#[test]
+fn cancel_active_drag_clears_drag_on_project_replacement_and_playhead_skips_midi_import() {
+    use super::DragOperation;
+    use crate::midi_import::MidiImportState;
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.sel.drag_op = DragOperation::RangeSelect { anchor_tick: 120 };
+    app.tools.vp.marquee_rect = Some([0.0, 0.0, 10.0, 10.0]);
+    app.apply_imported_midi_project("song.mid".to_string(), GMSUProject::new(480, 130.0));
+    assert!(matches!(app.sel.drag_op, DragOperation::None));
+    assert!(app.tools.vp.marquee_rect.is_none());
+
+    // M-15: update_playhead clears playhead_unit when midi_import is open
+    app.tools.vp.playhead_unit = Some(240.0);
+    app.midi_import = Some(MidiImportState::open_for_file(
+        "test.mid".to_string(),
+        Vec::new(),
+        &app.api,
+        &egui::Context::default(),
+    ));
+    app.update_playhead(&egui::Context::default());
+    assert_eq!(app.tools.vp.playhead_unit, None);
+}
+
+#[test]
+fn compact_and_inbox_edge_cases_surface_errors_clamp_viewport_and_enforce_cap() {
+    use crate::api::{encode_gmsu_b64, BundleAction, BundleResponse, CompactTrackResultDto};
+    use crate::storage::AutosaveRecord;
+    use gms_core_public::codecs::gmsu_io::serialize_gmsu_bytes;
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    // 1. Invalid GMSF download result surfaces error in status_text instead of reporting success
+    let bad_dto = CompactTrackResultDto {
+        tempo_mode: "uniform".to_string(),
+        gap_mode: "rhythm_safe".to_string(),
+        orig_cols: 100,
+        final_cols: 50,
+        orig_bpm: 120,
+        final_bpm: 120,
+        passes_executed: 1,
+        macro_loops: 0,
+        macro_saved: 0,
+        micro_loops: 0,
+        micro_saved: 0,
+        hcomp_saved: 0,
+        collisions: 0,
+        fits_target: true,
+        payoff_score: 50.0,
+        output_format: "gmsf".to_string(),
+        output_base64: "bm90X2FfdmFsaWRfZ21zZg==".to_string(),
+        gmsu_base64: None,
+    };
+    app.apply_compact_result(&bad_dto, true);
+    assert!(app.ui.status_text.contains("parse error"));
+
+    // 2. Shrinking project clamps range, current_page, and scroll_x_units
+    app.sel.range_start_tick = 24000;
+    app.sel.range_end_tick = 36000;
+    app.tools.vp.current_page = 4;
+    app.tools.vp.scroll_x_units = 24000.0;
+    let mut small = GMSUProject::new(480, 120.0);
+    small.duration_ticks = 480; // 4 cols
+    let ok_dto = CompactTrackResultDto {
+        output_format: "gmsu".to_string(),
+        output_base64: encode_gmsu_b64(&small),
+        ..bad_dto
+    };
+    app.apply_compact_result(&ok_dto, false);
+    assert_eq!(app.tools.vp.current_page, 0);
+    assert_eq!(app.tools.vp.scroll_x_units, 0.0);
+    assert_eq!(app.sel.range_start_tick, 0);
+    assert_eq!(app.sel.range_end_tick, 480);
+
+    // 3. BundleOk(CompressEmptyRepeats) clears GMSF cell selection & c5_pinned_ranges
+    app.sel.selected_gmsf_cell = Some((1, 2));
+    app.sel.multi_gmsf_cells = vec![(1, 2)];
+    app.compact5.c5_pinned_ranges = vec![(0, 240)];
+    let epoch = app.doc.project_epoch;
+    app.inbox.borrow_mut().push(super::AppAsyncMsg::BundleOk {
+        epoch,
+        action: BundleAction::CompressEmptyRepeats,
+        resp: BundleResponse {
+            gmsu_base64: encode_gmsu_b64(&small),
+            gears_created: 0,
+            racks_unpacked: 0,
+            notes_extracted: 0,
+            saved_cols: 2,
+            message: "Compressed 2 empty columns".to_string(),
+        },
+        push_undo: false,
+    });
+    app.process_inbox(&egui::Context::default());
+    assert_eq!(app.sel.selected_gmsf_cell, None);
+    assert!(app.sel.multi_gmsf_cells.is_empty());
+    assert!(app.compact5.c5_pinned_ranges.is_empty());
+
+    // 4. AutosaveRestored enforces MAX_CLIENT_EVENTS and resets range
+    let mut app_auto = GmsWebStudioApp::new_for_test();
+    let mut huge = GMSUProject::new(480, 120.0);
+    for _ in 0..=super::MAX_CLIENT_EVENTS {
+        huge.events.push(GMSUEvent::new(
+            0,
+            120,
+            0,
+            1,
+            6,
+            100,
+            63,
+            127,
+            Some("piano"),
+            None,
+        ));
+    }
+    app_auto
+        .inbox
+        .borrow_mut()
+        .push(super::AppAsyncMsg::AutosaveRestored(Some(AutosaveRecord {
+            filename: "huge.gmsu".to_string(),
+            gmsu_bytes: serialize_gmsu_bytes(&huge),
+        })));
+    app_auto.process_inbox(&egui::Context::default());
+    assert!(app_auto.doc.project.events.is_empty());
+    assert!(app_auto.ui.status_text.contains("exceeds maximum"));
 }

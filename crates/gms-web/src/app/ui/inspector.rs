@@ -772,9 +772,15 @@ impl GmsWebStudioApp {
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Target Steps:");
-                    ui.add(
-                        egui::DragValue::new(&mut self.compact5.c5_target_cols).range(1..=100_000),
-                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.compact5.c5_target_cols)
+                                .range(1..=100_000),
+                        )
+                        .changed()
+                    {
+                        self.tools.render_cache = None;
+                    }
                     if narrow_inspector {
                         ui.end_row();
                     }
@@ -870,7 +876,12 @@ impl GmsWebStudioApp {
                     ui.end_row();
 
                     ui.label("World Limit:");
-                    ui.add(egui::DragValue::new(&mut self.doc.world_limit).range(1..=100_000));
+                    if ui
+                        .add(egui::DragValue::new(&mut self.doc.world_limit).range(1..=100_000))
+                        .changed()
+                    {
+                        self.tools.render_cache = None;
+                    }
                     if !narrow_inspector {
                         ui.label("");
                         ui.label("");

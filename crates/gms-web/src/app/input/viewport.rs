@@ -63,6 +63,14 @@ struct HitTestCtx<'a> {
 }
 
 #[inline]
+fn is_plain_musical_note(ev: &GMSUEvent) -> bool {
+    ev.cell_type == 0
+        && ev.note_id != ID_REPEAT_START
+        && ev.note_id != ID_REPEAT_END
+        && ev.note_id != ID_AUDIO_GEAR
+}
+
+#[inline]
 fn eval_event_hit(ev: &GMSUEvent, ctx: &HitTestCtx<'_>) -> Option<bool> {
     let vp = ctx.vp;
     let (x0, x1) = match vp.view_mode {
@@ -80,10 +88,7 @@ fn eval_event_hit(ev: &GMSUEvent, ctx: &HitTestCtx<'_>) -> Option<bool> {
         }
     };
     if ctx.local_pos.x >= x0 - ctx.x_pad && ctx.local_pos.x <= x1 + ctx.x_pad + 2.0 {
-        let is_plain_note = ev.cell_type == 0
-            && ev.note_id != ID_REPEAT_START
-            && ev.note_id != ID_REPEAT_END
-            && ev.note_id != ID_AUDIO_GEAR;
+        let is_plain_note = is_plain_musical_note(ev);
         let resize_zone = 6.0 + ctx.touch_slop * 0.5;
         let near_right_edge =
             is_plain_note && (x1 - ctx.local_pos.x).abs() <= resize_zone && (x1 - x0) >= 14.0;
@@ -391,7 +396,8 @@ impl GmsWebStudioApp {
             .project
             .compute_raw_midi_for_cell(nid, row as usize);
         let dur = st;
-        let raw_vel = ((self.tools.draw_vol_pct as f64 * 127.0) / 100.0).round() as i32;
+        let raw_vel =
+            round_half_up_clamped((self.tools.draw_vol_pct as f64 * 127.0) / 100.0) as i32;
         let ev = GMSUEvent::new(
             (col * st) as i64,
             dur as i64,
@@ -639,6 +645,7 @@ impl GmsWebStudioApp {
         }
 
         // Primary pointer down
+        let mut started_primary_this_frame = false;
         if matches!(self.sel.drag_op, DragOperation::None)
             && (response.drag_started_by(PointerButton::Primary)
                 || response.clicked_by(PointerButton::Primary))
@@ -692,6 +699,7 @@ impl GmsWebStudioApp {
                     };
 
                     if response.drag_started_by(PointerButton::Primary) {
+                        started_primary_this_frame = true;
                         self.handle_primary_press(
                             pos,
                             local,
@@ -740,7 +748,7 @@ impl GmsWebStudioApp {
             }
         }
 
-        if response.dragged_by(PointerButton::Primary) {
+        if !started_primary_this_frame && response.dragged_by(PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let local = Pos2::new(pos.x - rect.min.x, pos.y - rect.min.y);
                 self.handle_primary_drag(pos, local, rect.height(), touch_slop);
@@ -832,7 +840,9 @@ impl GmsWebStudioApp {
                         .project
                         .compute_raw_midi_for_cell(nid, row as usize);
                     let dur = self.tools.vp.draw_duration_ticks.max(1);
-                    let raw_vel = ((self.tools.draw_vol_pct as f64 * 127.0) / 100.0).round() as i32;
+                    let raw_vel =
+                        round_half_up_clamped((self.tools.draw_vol_pct as f64 * 127.0) / 100.0)
+                            as i32;
                     let ev = GMSUEvent::new(
                         tick as i64,
                         dur as i64,
@@ -872,6 +882,8 @@ impl GmsWebStudioApp {
                     self.sel.drag_op = DragOperation::DrawNote {
                         event_idx: idx,
                         anchor_tick: tick,
+                        anchor_local_x: local.x,
+                        stretched: false,
                         last_dur: dur,
                     };
                 }
@@ -932,11 +944,9 @@ impl GmsWebStudioApp {
                             .multi_indices
                             .iter()
                             .filter_map(|&i| {
-                                self.doc
-                                    .project
-                                    .events
-                                    .get(i)
-                                    .map(|e| (i, e.duration_ticks))
+                                self.doc.project.events.get(i).and_then(|e| {
+                                    is_plain_musical_note(e).then_some((i, e.duration_ticks))
+                                })
                             })
                             .collect();
                         self.sel.drag_op = DragOperation::ResizeNotes {
@@ -1081,11 +1091,22 @@ impl GmsWebStudioApp {
             DragOperation::DrawNote {
                 event_idx,
                 anchor_tick,
+                anchor_local_x,
+                stretched,
                 last_dur,
             } => {
                 let Some(cur_snapped_tick) = cur_snapped_tick else {
                     return;
                 };
+                if !*stretched {
+                    let drag_thresh = touch_slop.max(4.0);
+                    if cur_snapped_tick == *anchor_tick
+                        || (local.x - *anchor_local_x).abs() < drag_thresh
+                    {
+                        return;
+                    }
+                    *stretched = true;
+                }
                 let end_t = if snap_div > 1 {
                     let step = snap_div as u32;
                     cur_snapped_tick
@@ -1121,7 +1142,7 @@ impl GmsWebStudioApp {
                 let dr = cur_row - *start_row;
                 let snapped_dt = if let Some(raw_t) = cur_raw_tick {
                     let dt = raw_t - *start_tick;
-                    ((dt as f64 / snap_div as f64).round() as i64) * snap_div
+                    round_half_up_clamped(dt as f64 / snap_div as f64) * snap_div
                 } else {
                     *last_applied_dt
                 };
@@ -1176,7 +1197,7 @@ impl GmsWebStudioApp {
                         self.doc.project.compute_raw_midi_for_cell(nid, ny as usize)
                     };
                     if let Some(ev) = self.doc.project.events.get_mut(idx) {
-                        ev.tick = (ot as i64 + snapped_dt).max(0) as u32;
+                        ev.tick = (ot as i64 + snapped_dt).clamp(0, u32::MAX as i64) as u32;
                         ev.row_y = ny;
                         ev.gear_data = new_gd;
                         ev.raw_midi = raw_midi;
@@ -1199,7 +1220,12 @@ impl GmsWebStudioApp {
                 let Some(raw_t) = cur_raw_tick else {
                     return;
                 };
-                let dt = raw_t - *start_tick;
+                let raw_dt = raw_t - *start_tick;
+                let dt = if snap_div > 1 {
+                    round_half_up_clamped(raw_dt as f64 / snap_div as f64) * snap_div
+                } else {
+                    raw_dt
+                };
                 if dt == *last_applied_dt {
                     return;
                 }
@@ -1225,7 +1251,7 @@ impl GmsWebStudioApp {
                 }
                 for &(idx, od) in orig_durs.iter() {
                     if let Some(ev) = self.doc.project.events.get_mut(idx) {
-                        ev.duration_ticks = (od as i64 + dt).max(1) as u32;
+                        ev.duration_ticks = (od as i64 + dt).clamp(1, u32::MAX as i64) as u32;
                     }
                 }
                 mark_project_mutated_fields(

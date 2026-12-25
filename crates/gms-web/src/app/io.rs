@@ -31,6 +31,7 @@ impl GmsWebStudioApp {
         let lower = filename.to_ascii_lowercase();
         if lower.ends_with(".mid") || lower.ends_with(".midi") {
             self.stop_playback();
+            self.cancel_active_drag();
             if let Err(e) = crate::midi_import::validate_midi_bytes(&bytes) {
                 self.ui.status_text = format!("Cannot open {filename}: {e}");
                 return;
@@ -86,6 +87,7 @@ impl GmsWebStudioApp {
                         return;
                     }
                     self.stop_playback();
+                    self.cancel_active_drag();
                     self.doc.user_initialized_project = true;
                     self.bump_project_epoch();
                     self.sel.undo_stack.clear();
@@ -136,6 +138,7 @@ impl GmsWebStudioApp {
                     return;
                 }
                 self.stop_playback();
+                self.cancel_active_drag();
                 self.doc.user_initialized_project = true;
                 self.bump_project_epoch();
                 self.sel.undo_stack.clear();

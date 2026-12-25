@@ -4,7 +4,10 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use super::{resample_stereo_channels, PlaybackSyncState, WebAudioEngine};
+use super::{
+    compute_loop_frames, prepare_looped_channel, prepare_looped_channel_in_place,
+    resample_stereo_channels, PlaybackSyncState, WebAudioEngine,
+};
 
 const CLICK_WORKLET_JS: &str = r#"
 class GmsClickProcessor extends AudioWorkletProcessor {
@@ -143,6 +146,18 @@ type VisListenerSlot = Option<(
     wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
 )>;
 
+fn is_keepalive_playing(doc: &web_sys::Document, el: &web_sys::Element) -> bool {
+    let doc_hidden = js_sys::Reflect::get(doc, &wasm_bindgen::JsValue::from_str("hidden"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let el_paused = js_sys::Reflect::get(el, &wasm_bindgen::JsValue::from_str("paused"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    !doc_hidden && !el_paused
+}
+
 fn start_ios_keepalive_html_audio(
     el_slot: &mut Option<web_sys::Element>,
     blob_url_slot: &mut Option<String>,
@@ -231,17 +246,19 @@ fn start_ios_keepalive_html_audio(
                     let in_flight_c = in_flight_slot.clone();
                     let my_gen = ctx_generation.get();
                     let ctx_gen_c = ctx_generation.clone();
+                    let doc_c = document.clone();
+                    let el_c = el.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let res = wasm_bindgen_futures::JsFuture::from(promise).await;
                         if ctx_gen_c.get() != my_gen {
                             return;
                         }
                         *in_flight_c.borrow_mut() = false;
-                        if res.is_ok() {
+                        if res.is_ok() && is_keepalive_playing(&doc_c, &el_c) {
                             *unlocked_c.borrow_mut() = true;
                         }
                     });
-                } else {
+                } else if is_keepalive_playing(&document, el) {
                     *unlocked_slot.borrow_mut() = true;
                 }
             }
@@ -330,11 +347,6 @@ impl WasmAudioBackend {
                 }
             }
             let _ = el.remove_attribute("src");
-            let _ = js_sys::Reflect::set(
-                &el,
-                &wasm_bindgen::JsValue::from_str("src"),
-                &wasm_bindgen::JsValue::from_str(""),
-            );
             if let Ok(load_fn) = js_sys::Reflect::get(&el, &wasm_bindgen::JsValue::from_str("load"))
             {
                 if load_fn.is_function() {
@@ -603,16 +615,26 @@ impl WasmAudioBackend {
         let ctx = self.ensure_context(ctx_sr)?;
         self.stop_active_source();
 
+        let sr = buffer_sr.max(1);
+        let (buf_slice, eff_loop_end_sec): (Cow<'_, [f32]>, f64) = if loop_enabled {
+            let loop_frames = compute_loop_frames(mono.len(), sr, loop_end_sec);
+            let prepared = prepare_looped_channel(mono, loop_frames, sr);
+            let dur = prepared.len() as f64 / sr as f64;
+            (Cow::Owned(prepared), dur)
+        } else {
+            (Cow::Borrowed(mono), loop_end_sec)
+        };
+
         let audio_buf = ctx
-            .create_buffer(2, mono.len() as u32, buffer_sr.max(1) as f32)
+            .create_buffer(2, buf_slice.len() as u32, sr as f32)
             .map_err(|e| format!("create_buffer failed: {e:?}"))?;
         audio_buf
-            .copy_to_channel(mono, 0)
+            .copy_to_channel(&buf_slice, 0)
             .map_err(|e| format!("copy_to_channel(0) failed: {e:?}"))?;
         audio_buf
-            .copy_to_channel(mono, 1)
+            .copy_to_channel(&buf_slice, 1)
             .map_err(|e| format!("copy_to_channel(1) failed: {e:?}"))?;
-        self.start_audio_buffer(ctx, &audio_buf, loop_enabled, loop_end_sec)
+        self.start_audio_buffer(ctx, &audio_buf, loop_enabled, eff_loop_end_sec)
     }
 
     pub(super) fn play_stereo_buffer(
@@ -627,9 +649,20 @@ impl WasmAudioBackend {
         let ctx = self.ensure_context(ctx_sr)?;
         self.stop_active_source();
 
+        let sr = buffer_sr.max(1);
         let frames = stereo_interleaved.len() / 2;
+        let out_frames = if loop_enabled {
+            compute_loop_frames(frames, sr, loop_end_sec)
+        } else {
+            frames
+        };
+        let eff_loop_end_sec = if loop_enabled {
+            out_frames as f64 / sr as f64
+        } else {
+            loop_end_sec
+        };
         let audio_buf = ctx
-            .create_buffer(2, frames as u32, buffer_sr.max(1) as f32)
+            .create_buffer(2, out_frames as u32, sr as f32)
             .map_err(|e| format!("create_buffer failed: {e:?}"))?;
 
         // Reuse a single channel scratch Vec sequentially for L then R (-50% peak scratch RAM).
@@ -638,6 +671,9 @@ impl WasmAudioBackend {
         for &[l, _] in pairs {
             scratch.push(l);
         }
+        if loop_enabled {
+            prepare_looped_channel_in_place(&mut scratch, out_frames, sr);
+        }
         audio_buf
             .copy_to_channel(&scratch, 0)
             .map_err(|e| format!("copy_to_channel(0) failed: {e:?}"))?;
@@ -645,11 +681,14 @@ impl WasmAudioBackend {
         for &[_, r] in pairs {
             scratch.push(r);
         }
+        if loop_enabled {
+            prepare_looped_channel_in_place(&mut scratch, out_frames, sr);
+        }
         audio_buf
             .copy_to_channel(&scratch, 1)
             .map_err(|e| format!("copy_to_channel(1) failed: {e:?}"))?;
 
-        self.start_audio_buffer(ctx, &audio_buf, loop_enabled, loop_end_sec)
+        self.start_audio_buffer(ctx, &audio_buf, loop_enabled, eff_loop_end_sec)
     }
 
     pub(super) fn play_click_samples(

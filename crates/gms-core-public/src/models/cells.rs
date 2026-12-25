@@ -81,12 +81,12 @@ impl Cell {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.id() == 0
+        matches!(self, Cell::Note(0))
     }
 
     #[inline]
     pub fn is_repeat(&self) -> bool {
-        matches!(self.id(), ID_REPEAT_START | ID_REPEAT_END)
+        matches!(self, Cell::Note(ID_REPEAT_START | ID_REPEAT_END))
     }
 
     #[inline]

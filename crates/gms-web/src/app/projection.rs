@@ -32,6 +32,65 @@ pub(super) fn is_repeat_cell(cell: Cell) -> bool {
     )
 }
 
+fn spill_note_into_column(
+    grid: &mut [Vec<Cell>],
+    audio_gear_id: u8,
+    col: usize,
+    target_row: usize,
+    note_id: u8,
+    vol_pct: u8,
+) {
+    // Pass 1: Prefer an empty cell or a non-full AudioGear on another row.
+    for alt_row in grid.iter_mut().take(STAFF_ROWS) {
+        if is_repeat_cell(alt_row[col]) {
+            continue;
+        }
+        match alt_row[col] {
+            Cell::Note(0) => {
+                let mut gd = [0u8; 10];
+                gd[0] = note_id;
+                gd[1] = target_row as u8;
+                alt_row[col] =
+                    Cell::AudioGear(AudioGearCell::new(audio_gear_id, &gd, vol_pct as i32));
+                return;
+            }
+            Cell::AudioGear(mut g) => {
+                for slot in 0..MAX_GEAR_SLOTS {
+                    if g.gear_data[slot * 2] == 0 {
+                        g.gear_data[slot * 2] = note_id;
+                        g.gear_data[slot * 2 + 1] = target_row as u8;
+                        alt_row[col] = Cell::AudioGear(AudioGearCell::new(
+                            audio_gear_id,
+                            &g.gear_data,
+                            g.volume.max(vol_pct) as i32,
+                        ));
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Pass 2: If every non-repeat row is occupied and all AudioGears are full, convert a plain
+    // musical note on another row into a 2-slot AudioGear preserving both notes' pitches.
+    for (alt_r, alt_row) in grid.iter_mut().enumerate().take(STAFF_ROWS) {
+        if alt_r == target_row || is_repeat_cell(alt_row[col]) {
+            continue;
+        }
+        if let Cell::Note(prev_id) = alt_row[col] {
+            if is_musical_note_id(prev_id) {
+                let mut gd = [0u8; 10];
+                gd[0] = prev_id;
+                gd[1] = alt_r as u8;
+                gd[2] = note_id;
+                gd[3] = target_row as u8;
+                alt_row[col] = Cell::AudioGear(AudioGearCell::new(audio_gear_id, &gd, 100));
+                return;
+            }
+        }
+    }
+}
+
 pub(super) fn place_note_into_grid_column(
     grid: &mut [Vec<Cell>],
     audio_gear_id: u8,
@@ -43,36 +102,7 @@ pub(super) fn place_note_into_grid_column(
 ) {
     if is_repeat_cell(grid[row][col]) {
         // Never overwrite or pack repeat markers into AudioGear; place into an available row's AudioGear.
-        for alt_row in grid.iter_mut().take(STAFF_ROWS) {
-            if is_repeat_cell(alt_row[col]) {
-                continue;
-            }
-            match alt_row[col] {
-                Cell::Note(0) => {
-                    let mut gd = [0u8; 10];
-                    gd[0] = note_id;
-                    gd[1] = row as u8;
-                    alt_row[col] =
-                        Cell::AudioGear(AudioGearCell::new(audio_gear_id, &gd, vol_pct as i32));
-                    return;
-                }
-                Cell::AudioGear(mut g) => {
-                    for slot in 0..MAX_GEAR_SLOTS {
-                        if g.gear_data[slot * 2] == 0 {
-                            g.gear_data[slot * 2] = note_id;
-                            g.gear_data[slot * 2 + 1] = row as u8;
-                            alt_row[col] = Cell::AudioGear(AudioGearCell::new(
-                                audio_gear_id,
-                                &g.gear_data,
-                                g.volume.max(vol_pct) as i32,
-                            ));
-                            return;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        spill_note_into_column(grid, audio_gear_id, col, row, note_id, vol_pct);
         return;
     }
 
@@ -114,6 +144,8 @@ pub(super) fn place_note_into_grid_column(
                 &existing_gd,
                 existing_vol.max(vol_pct) as i32,
             ));
+        } else {
+            spill_note_into_column(grid, audio_gear_id, col, row, note_id, vol_pct);
         }
     }
 }
@@ -351,6 +383,11 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
             "Project has {cols} step columns, exceeding maximum {MAX_GMSF_CACHE_COLS} columns for 14-row GMSF grid"
         ));
     }
+    let audio_gear_id = if project.audio_gear_id == 0 {
+        ID_AUDIO_GEAR
+    } else {
+        project.audio_gear_id
+    };
     let mut grid = vec![vec![Cell::Note(0); cols]; STAFF_ROWS];
     let use_floor = quant_mode.trim().eq_ignore_ascii_case("floor");
     let quantize_col = |tick: u32| -> usize {
@@ -381,9 +418,16 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
         let c = quantize_col(ev.tick);
         let r = (ev.row_y as usize).min(STAFF_ROWS - 1);
         if ev.cell_type == 1 || ev.note_id == ID_AUDIO_GEAR {
+            for slot in 0..MAX_GEAR_SLOTS {
+                let sub_id = ev.gear_data[slot * 2];
+                let sub_r = (ev.gear_data[slot * 2 + 1] as usize).min(STAFF_ROWS - 1);
+                if sub_id != 0 && is_musical_note_id(sub_id) {
+                    onset_cells.insert((c, sub_id, sub_r as u8));
+                }
+            }
             if matches!(grid[r][c], Cell::Note(0)) {
                 grid[r][c] = Cell::AudioGear(AudioGearCell::new(
-                    project.audio_gear_id,
+                    audio_gear_id,
                     &ev.gear_data,
                     ev.vol_pct as i32,
                 ));
@@ -394,7 +438,7 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
                     if sub_id != 0 && is_musical_note_id(sub_id) {
                         place_note_into_grid_column(
                             &mut grid,
-                            project.audio_gear_id,
+                            audio_gear_id,
                             c,
                             sub_r,
                             sub_id,
@@ -406,10 +450,10 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
             }
         } else if is_musical_note_id(ev.note_id) {
             onset_cells.insert((c, ev.note_id, r as u8));
-            let force_gear = project.force_gear_keys.contains(ev.key.as_ref());
+            let force_gear = ev.force_gear || project.force_gear_keys.contains(ev.key.as_ref());
             place_note_into_grid_column(
                 &mut grid,
-                project.audio_gear_id,
+                audio_gear_id,
                 c,
                 r,
                 ev.note_id,
@@ -458,7 +502,7 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
                 continue;
             }
             let row_y = (ev.row_y as usize).min(STAFF_ROWS - 1) as u8;
-            let force_gear = project.force_gear_keys.contains(ev.key.as_ref());
+            let force_gear = ev.force_gear || project.force_gear_keys.contains(ev.key.as_ref());
             let key = (onset_col, ev.note_id, row_y);
             if let Some(&slot_idx) = dedup_idx.get(&key) {
                 if span_steps > deduped[slot_idx].span_steps {
@@ -523,7 +567,7 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
                     };
                     place_note_into_grid_column(
                         &mut grid,
-                        project.audio_gear_id,
+                        audio_gear_id,
                         roll_col,
                         cand.row_y as usize,
                         cand.note_id,
@@ -547,12 +591,20 @@ pub(super) fn build_gmsf_grid_with_col_map_opts(
         (grid, cols, None)
     };
 
+    let std_step_ticks = (project.ppqn as u32 / 4).max(1);
+    let eff_bpm = if st != std_step_ticks {
+        let bpm_ratio = std_step_ticks as f64 / st as f64;
+        round_half_up_clamped(project.bpm as f64 * bpm_ratio).clamp(1, 1000) as u16
+    } else {
+        project.bpm.clamp(1, 1000)
+    };
+
     Ok((
         GMSFProject {
             ver: 1,
             magic: 0x0500,
-            audio_gear_id: project.audio_gear_id,
-            bpm: project.bpm,
+            audio_gear_id,
+            bpm: eff_bpm,
             columns: final_cols,
             rows: STAFF_ROWS,
             grid: final_grid,

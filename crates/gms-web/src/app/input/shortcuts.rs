@@ -80,6 +80,7 @@ impl GmsWebStudioApp {
                 key,
                 pressed: true,
                 modifiers,
+                repeat,
                 ..
             } = ev
             else {
@@ -87,10 +88,12 @@ impl GmsWebStudioApp {
             };
 
             let ctrl = modifiers.ctrl || modifiers.command;
+            let alt = modifiers.alt;
+            let plain = !ctrl && !alt;
             match key {
-                Key::Tab if !ctrl => self.toggle_view_mode(),
-                Key::Space if !ctrl => self.toggle_playback(),
-                Key::L if !ctrl => {
+                Key::Tab if plain && !repeat => self.toggle_view_mode(),
+                Key::Space if plain && !repeat => self.toggle_playback(),
+                Key::L if plain && !repeat => {
                     self.playback.loop_playback = !self.playback.loop_playback;
                     self.ui.status_text = format!(
                         "Loop playback: {}",
@@ -101,7 +104,7 @@ impl GmsWebStudioApp {
                         }
                     );
                 }
-                Key::G if !ctrl => {
+                Key::G if plain && !repeat => {
                     self.tools.snap_to_grid = !self.tools.snap_to_grid;
                     self.sync_snap_division();
                     self.ui.status_text = format!(
@@ -109,60 +112,66 @@ impl GmsWebStudioApp {
                         if self.tools.snap_to_grid { "ON" } else { "OFF" }
                     );
                 }
-                Key::Num1 if !ctrl => self.set_tool(StudioTool::Select),
-                Key::Num2 if !ctrl => self.set_tool(StudioTool::Draw),
-                Key::Num3 if !ctrl => self.set_tool(StudioTool::Range),
-                Key::Num4 if !ctrl => self.set_tool(StudioTool::Erase),
-                Key::Num5 if !ctrl => self.set_tool(StudioTool::Pan),
-                Key::Z if ctrl && !modifiers.shift => self.undo(),
-                Key::Z if ctrl && modifiers.shift => self.redo(),
-                Key::Y if ctrl => self.redo(),
-                Key::X if ctrl => self.action_cut(),
-                Key::C if ctrl => self.action_copy(),
-                Key::V if ctrl => self.action_paste(),
-                Key::D if ctrl => self.action_duplicate(),
-                Key::A if ctrl => self.action_select_all(),
-                Key::S if ctrl && modifiers.shift => self.action_save_gmsu(),
-                Key::S if ctrl => self.action_save_gmsu(),
-                Key::O if ctrl => self.trigger_open_file_dialog(ctx),
-                Key::N if ctrl => {
+                Key::Num1 if plain && !repeat => self.set_tool(StudioTool::Select),
+                Key::Num2 if plain && !repeat => self.set_tool(StudioTool::Draw),
+                Key::Num3 if plain && !repeat => self.set_tool(StudioTool::Range),
+                Key::Num4 if plain && !repeat => self.set_tool(StudioTool::Erase),
+                Key::Num5 if plain && !repeat => self.set_tool(StudioTool::Pan),
+                Key::Z if ctrl && !alt && !modifiers.shift => self.undo(),
+                Key::Z if ctrl && !alt && modifiers.shift => self.redo(),
+                Key::Y if ctrl && !alt => self.redo(),
+                Key::X if ctrl && !alt && !repeat => self.action_cut(),
+                Key::C if ctrl && !alt && !repeat => self.action_copy(),
+                Key::V if ctrl && !alt && !repeat => self.action_paste(),
+                Key::D if ctrl && !alt && !repeat => self.action_duplicate(),
+                Key::A if ctrl && !alt && !repeat => self.action_select_all(),
+                Key::S if ctrl && !alt && modifiers.shift && !repeat => self.action_save_gmsu(),
+                Key::S if ctrl && !alt && !repeat => self.action_save_gmsu(),
+                Key::O if ctrl && !alt && !repeat => self.trigger_open_file_dialog(ctx),
+                Key::N if ctrl && !alt && !repeat => {
                     self.dialogs.new_song.open_with(&self.settings);
                 }
-                Key::Comma if ctrl => {
+                Key::Comma if ctrl && !alt && !repeat => {
                     self.dialogs.prefs.open_with(&self.settings);
                 }
-                Key::B if ctrl && modifiers.shift => self.action_append_columns(16),
-                Key::W if ctrl && modifiers.shift => self.action_append_columns(100),
-                Key::I if ctrl && modifiers.shift => self.action_insert_col_at_cursor(),
-                Key::Delete | Key::Backspace => {
-                    if ctrl {
+                Key::B if ctrl && !alt && modifiers.shift && !repeat => {
+                    self.action_append_columns(16);
+                }
+                Key::W if ctrl && !alt && modifiers.shift && !repeat => {
+                    self.action_append_columns(100);
+                }
+                Key::I if ctrl && !alt && modifiers.shift && !repeat => {
+                    self.action_insert_col_at_cursor();
+                }
+                Key::Delete | Key::Backspace if !repeat => {
+                    if ctrl && !alt {
                         self.action_ripple_delete_range();
-                    } else if modifiers.shift {
+                    } else if modifiers.shift && !alt {
                         self.action_delete_range();
-                    } else {
+                    } else if plain {
                         self.action_smart_delete();
                     }
                 }
-                Key::Insert if ctrl => self.action_insert_silence_range(),
-                Key::ArrowLeft if modifiers.alt => {
+                Key::Insert if ctrl && !alt && !repeat => self.action_insert_silence_range(),
+                Key::ArrowLeft if alt && !ctrl => {
                     self.action_adjust_duration(-1, modifiers.shift);
                 }
-                Key::ArrowRight if modifiers.alt => {
+                Key::ArrowRight if alt && !ctrl => {
                     self.action_adjust_duration(1, modifiers.shift);
                 }
-                Key::ArrowLeft => self.action_nudge_horizontal(-1, modifiers.shift),
-                Key::ArrowRight => self.action_nudge_horizontal(1, modifiers.shift),
-                Key::ArrowUp => self.action_nudge_vertical(-1),
-                Key::ArrowDown => self.action_nudge_vertical(1),
-                Key::OpenBracket | Key::PageUp => self.action_switch_page(-1),
-                Key::CloseBracket | Key::PageDown => self.action_switch_page(1),
-                Key::Plus | Key::Equals => {
+                Key::ArrowLeft if plain => self.action_nudge_horizontal(-1, modifiers.shift),
+                Key::ArrowRight if plain => self.action_nudge_horizontal(1, modifiers.shift),
+                Key::ArrowUp if plain => self.action_nudge_vertical(-1),
+                Key::ArrowDown if plain => self.action_nudge_vertical(1),
+                Key::OpenBracket | Key::PageUp if plain && !repeat => self.action_switch_page(-1),
+                Key::CloseBracket | Key::PageDown if plain && !repeat => self.action_switch_page(1),
+                Key::Plus | Key::Equals if !alt => {
                     self.tools.vp.zoom(1.25);
                 }
-                Key::Minus => {
+                Key::Minus if !alt => {
                     self.tools.vp.zoom(0.80);
                 }
-                Key::F1 | Key::Questionmark => {
+                Key::F1 | Key::Questionmark if plain && !repeat => {
                     self.dialogs.shortcuts_open = true;
                 }
                 _ => {}

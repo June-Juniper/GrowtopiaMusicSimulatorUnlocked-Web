@@ -369,6 +369,162 @@ fn compute_eff_loop_span(loop_span_sec: f64, total_duration_sec: f64) -> f64 {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(super) fn compute_loop_frames(
+    total_frames: usize,
+    sample_rate: u32,
+    loop_end_sec: f64,
+) -> usize {
+    if total_frames <= 1 {
+        return total_frames;
+    }
+    let sr_f = sample_rate.max(1) as f64;
+    let buf_dur = total_frames as f64 / sr_f;
+    let eff_end = if loop_end_sec.is_finite() && loop_end_sec > 0.0 {
+        loop_end_sec.clamp(0.05_f64.min(buf_dur), buf_dur)
+    } else {
+        buf_dur
+    };
+    ((eff_end * sr_f).round() as usize).clamp(1, total_frames)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn apply_cosine_fade_in(slice: &mut [f32]) {
+    let n = slice.len();
+    if n <= 1 {
+        return;
+    }
+    let denom = (n - 1) as f32;
+    for (i, s) in slice.iter_mut().enumerate() {
+        let t = (i as f32) / denom;
+        let gain = 0.5_f32 * (1.0_f32 - (std::f32::consts::PI * t).cos());
+        *s *= gain;
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn apply_cosine_fade_out(slice: &mut [f32]) {
+    let n = slice.len();
+    if n <= 1 {
+        return;
+    }
+    let denom = (n - 1) as f32;
+    for (i, s) in slice.iter_mut().enumerate() {
+        let t = (i as f32) / denom;
+        let gain = 0.5_f32 * (1.0_f32 + (std::f32::consts::PI * t).cos());
+        *s *= gain;
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline]
+fn soft_limit_loop_sample(s: f32) -> f32 {
+    let a = s.abs();
+    if a > 0.85 {
+        s.signum() * (0.85 + 0.15 * ((a - 0.85) / 0.15).tanh())
+    } else {
+        s
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn fold_tail_into_loop(head: &mut [f32], tail: &[f32], sample_rate: u32) {
+    let n = head.len();
+    if n == 0 {
+        return;
+    }
+    if tail.is_empty() {
+        if n >= 8 {
+            let fade = 32usize.min(n / 4);
+            if head[0].abs() > 1e-4 {
+                apply_cosine_fade_in(&mut head[..fade]);
+            }
+            if head[n - 1].abs() > 1e-4 {
+                apply_cosine_fade_out(&mut head[n - fade..]);
+            }
+        }
+        return;
+    }
+
+    if n >= 8 && head[0].abs() > 1e-4 {
+        let fade = 32usize.min(n / 4);
+        apply_cosine_fade_in(&mut head[..fade]);
+    }
+
+    let copy_len = tail.len().min(n);
+    let truncated = tail.len() > n;
+    let tail_end_nonzero = tail[copy_len - 1].abs() > 1e-4;
+    let tail_fade = if (truncated || tail_end_nonzero) && copy_len >= 3 {
+        let target = if truncated {
+            ((0.015 * sample_rate.max(1) as f64) as usize).max(32)
+        } else {
+            32
+        };
+        target.clamp(2, (copy_len / 2).max(2))
+    } else {
+        0
+    };
+    let fade_start = copy_len - tail_fade;
+    let fade_denom = if tail_fade > 1 {
+        (tail_fade - 1) as f32
+    } else {
+        1.0
+    };
+
+    for (i, (h, &t_raw)) in head[..copy_len]
+        .iter_mut()
+        .zip(&tail[..copy_len])
+        .enumerate()
+    {
+        let t_sample = if tail_fade > 0 && i >= fade_start {
+            let t = ((i - fade_start) as f32) / fade_denom;
+            let gain = 0.5_f32 * (1.0_f32 + (std::f32::consts::PI * t).cos());
+            t_raw * gain
+        } else {
+            t_raw
+        };
+        *h = soft_limit_loop_sample(*h + t_sample);
+    }
+    for s in &mut head[copy_len..] {
+        *s = soft_limit_loop_sample(*s);
+    }
+}
+
+/// Prepares a mono channel slice for seamless looping over `loop_frames` samples by
+/// overlap-adding any post-`loop_frames` decay tail (capped at `loop_frames`) into `[0..]`
+/// with smooth boundary fades and C1 soft-limiting.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(super) fn prepare_looped_channel(
+    samples: &[f32],
+    loop_frames: usize,
+    sample_rate: u32,
+) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let n = loop_frames.clamp(1, samples.len());
+    let mut head = samples[..n].to_vec();
+    fold_tail_into_loop(&mut head, &samples[n..], sample_rate);
+    head
+}
+
+/// In-place variant of [`prepare_looped_channel`] that folds `buf[loop_frames..]` into
+/// `buf[..loop_frames]` and truncates to `loop_frames` without allocating a second buffer.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(super) fn prepare_looped_channel_in_place(
+    buf: &mut Vec<f32>,
+    loop_frames: usize,
+    sample_rate: u32,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let n = loop_frames.clamp(1, buf.len());
+    let (head, tail) = buf.split_at_mut(n);
+    fold_tail_into_loop(head, tail, sample_rate);
+    buf.truncate(n);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(super) fn resample_stereo_channels(
     left: &[f32],
     right: &[f32],
@@ -441,5 +597,63 @@ mod tests {
         assert_eq!(eng.borrow().bank_generation, gen0);
         eng.borrow_mut().set_sample_rate(48_000);
         assert!(eng.borrow().bank_generation > gen0);
+    }
+
+    #[test]
+    fn h07_prepare_looped_channel_eliminates_loop_wrap_discontinuity() {
+        let sr = 44_100u32;
+        let loop_frames = 44_100usize; // 1.0s loop
+        let tail_frames = 22_050usize; // 0.5s tail (< loop_frames)
+        let total_frames = loop_frames + tail_frames;
+        let mut samples = vec![0.0_f32; total_frames];
+        // Continuous decaying sine wave ringing at peak amplitude across the loop boundary.
+        for (i, s) in samples.iter_mut().enumerate().skip(loop_frames / 2) {
+            let t = (i - loop_frames / 2) as f32 / sr as f32;
+            let env = (1.0
+                - (i - loop_frames / 2) as f32 / (total_frames - loop_frames / 2) as f32)
+                .max(0.0);
+            *s = (2.0 * std::f32::consts::PI * 220.5 * t).sin() * 0.6 * env;
+        }
+        // Raw seam without loop prep has a large jump from samples[loop_frames - 1] to samples[0] == 0.
+        assert!(samples[loop_frames - 1].abs() > 0.25 && samples[loop_frames].abs() > 0.25);
+
+        let prepared = prepare_looped_channel(&samples, loop_frames, sr);
+        assert_eq!(prepared.len(), loop_frames);
+        let seam_jump = (prepared[0] - prepared[loop_frames - 1]).abs();
+        let natural_step = (samples[loop_frames] - samples[loop_frames - 1]).abs();
+        assert!(
+            seam_jump <= natural_step + 1e-4,
+            "loop seam jump {seam_jump} exceeded natural 1-sample step {natural_step}"
+        );
+        assert!(prepared.iter().all(|&s| s.is_finite() && s.abs() < 1.0));
+
+        let mut in_place = samples.clone();
+        prepare_looped_channel_in_place(&mut in_place, loop_frames, sr);
+        assert_eq!(in_place, prepared);
+
+        // Short loop where tail_frames > loop_frames (e.g. 0.25s loop with 2.2s tail):
+        let short_loop = 11_025usize;
+        let long_total = short_loop + 97_020;
+        let mut short_samples = vec![0.0_f32; long_total];
+        for (i, s) in short_samples.iter_mut().enumerate().skip(short_loop / 2) {
+            let t = i as f32 / sr as f32;
+            *s = (2.0 * std::f32::consts::PI * 111.0 * t).sin() * 0.7;
+        }
+        assert!(short_samples[short_loop - 1].abs() > 0.6 && short_samples[short_loop].abs() > 0.6);
+        let short_prep = prepare_looped_channel(&short_samples, short_loop, sr);
+        assert_eq!(short_prep.len(), short_loop);
+        let short_seam = (short_prep[0] - short_prep[short_loop - 1]).abs();
+        let short_natural = (short_samples[short_loop] - short_samples[short_loop - 1]).abs();
+        assert!(
+            short_seam <= short_natural + 1e-4,
+            "short-loop seam jump {short_seam} exceeded natural step {short_natural}"
+        );
+        assert!(short_prep.iter().all(|&s| s.is_finite() && s.abs() < 1.0));
+
+        // No-tail loop (loop_frames == total_frames) with non-zero endpoints fades cleanly to 0.
+        let flat = vec![0.5_f32; 256];
+        let no_tail_prep = prepare_looped_channel(&flat, 256, sr);
+        assert_eq!(no_tail_prep[0], 0.0);
+        assert_eq!(no_tail_prep[255], 0.0);
     }
 }

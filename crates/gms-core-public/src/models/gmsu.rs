@@ -127,7 +127,8 @@ impl GMSUEvent {
     /// Returns `true` if this event is a repeat marker (`|:` or `:|`).
     #[inline]
     pub fn is_repeat(&self) -> bool {
-        self.cell_type == 2 || self.note_id == ID_REPEAT_START || self.note_id == ID_REPEAT_END
+        self.cell_type == 2
+            || (self.cell_type == 0 && matches!(self.note_id, ID_REPEAT_START | ID_REPEAT_END))
     }
 }
 

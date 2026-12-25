@@ -174,6 +174,10 @@ impl GmsWebStudioApp {
     }
 
     pub(super) fn update_playhead(&mut self, ctx: &egui::Context) {
+        if self.midi_import.is_some() {
+            self.tools.vp.playhead_unit = None;
+            return;
+        }
         let song_sec_opt = self.audio.borrow_mut().poll_song_seconds();
         if let Some(sec) = song_sec_opt {
             let playhead_unit = match self.tools.vp.view_mode {
