@@ -265,16 +265,15 @@ impl LineageColumn {
             if ev.is_repeat() {
                 continue;
             }
-            if event_matches_cells(&ev, &valid_musical_rows, &gear_slot_pairs) {
-                if ev.cell_type == 1 {
-                    if let Some(matched_row) = sync_event_with_gear(&mut ev, &gears_by_row) {
-                        if matched_row < STAFF_ROWS {
-                            covered_gears |= 1u16 << matched_row;
-                        }
+            if ev.cell_type == 1 {
+                if let Some(matched_row) = sync_event_with_gear(&mut ev, &gears_by_row) {
+                    if matched_row < STAFF_ROWS {
+                        covered_gears |= 1u16 << matched_row;
                     }
-                } else {
-                    covered_plain.insert((ev.row_y, ev.note_id));
+                    filtered.push((dt, ev));
                 }
+            } else if event_matches_cells(&ev, &valid_musical_rows, &gear_slot_pairs) {
+                covered_plain.insert((ev.row_y, ev.note_id));
                 filtered.push((dt, ev));
             }
         }
@@ -382,9 +381,17 @@ pub fn merge_window_sub_events(
             if ev.is_repeat() {
                 continue;
             }
-            if !event_matches_cells(ev, &valid_rows, &gear_slot_pairs) {
-                continue;
-            }
+            let matched_gear = if ev.cell_type == 1 {
+                let Some(found) = find_matching_gear(ev, &gears_by_row) else {
+                    continue;
+                };
+                Some(found)
+            } else {
+                if !event_matches_cells(ev, &valid_rows, &gear_slot_pairs) {
+                    continue;
+                }
+                None
+            };
             let raw_scaled =
                 (((w_idx as i64) * step_i + dt) as f64 / span as f64).round_ties_even() as i64;
             let min_dt = if w_idx == 0 && *dt < 0 { -step_i } else { 0 };
@@ -394,11 +401,6 @@ pub fn merge_window_sub_events(
                 raw_scaled.clamp(min_dt, max_dt)
             };
 
-            let matched_gear = if ev.cell_type == 1 {
-                find_matching_gear(ev, &gears_by_row)
-            } else {
-                None
-            };
             let resolved_row_y = matched_gear.map_or(ev.row_y, |(r, _)| r as u8);
 
             if span > 1 {
@@ -694,5 +696,50 @@ mod tests {
         assert_eq!(sub_b.1.row_y, 3);
         assert_eq!(sub_b.1.vol_pct, 75);
         assert_eq!(sub_b.1.raw_eff_vel, vol_pct_to_midi_vel(75));
+    }
+
+    #[test]
+    fn test_sync_sub_events_does_not_duplicate_when_gear_split_across_rows() {
+        let combined_data = [1, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+        let split_a = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let split_b = [2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let stale_ev = GMSUEvent::new(
+            0,
+            120,
+            1,
+            15,
+            0,
+            100,
+            60,
+            127,
+            Some("piano"),
+            Some(&combined_data),
+        );
+
+        let mut cells = vec![Cell::Note(0); STAFF_ROWS];
+        cells[0] = Cell::AudioGear(AudioGearCell {
+            gear_id: 15,
+            volume: 60,
+            gear_data: split_a,
+        });
+        cells[1] = Cell::AudioGear(AudioGearCell {
+            gear_id: 15,
+            volume: 80,
+            gear_data: split_b,
+        });
+
+        let mut col = LineageColumn::new(cells, vec![0], false, None, Some(vec![(5, stale_ev)]));
+        col.sync_sub_events_with_cells(STAFF_ROWS, 120);
+
+        let subs = col.sub_events.expect("sub_events");
+        // Must synthesize the 2 split gears without retaining the stale combined event.
+        assert_eq!(subs.len(), 2);
+        assert!(subs
+            .iter()
+            .any(|(_, e)| e.gear_data == split_a && e.vol_pct == 60));
+        assert!(subs
+            .iter()
+            .any(|(_, e)| e.gear_data == split_b && e.vol_pct == 80));
     }
 }

@@ -358,7 +358,23 @@ fn c3_render_unrolls_tempo_map_on_repeats() {
     )
     .unwrap();
     assert!((slice.duration_seconds - 1.0).abs() < 1e-3);
+    assert!((slice.start_seconds - 1.5).abs() < 1e-3);
     assert_eq!(slice.events_count, 1);
+
+    // Slice starting at tick 2880 (pass 2 second half): unrolled start is 2.5s (NOT raw 2.0s).
+    let slice2 = try_render_gmsu_slice_pcm(
+        &proj,
+        &bank,
+        SliceRenderOptions {
+            start_tick: 2880,
+            duration_ticks: Some(480),
+            step_ticks: Some(120),
+            inclusive_end: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((slice2.start_seconds - 2.5).abs() < 1e-3);
 }
 
 #[test]
@@ -707,4 +723,31 @@ fn render_gmsf_huge_columns_on_empty_grid_does_not_oom() {
         .expect("empty grid with huge columns should not OOM");
     assert!(rendered.col_timeline.is_empty());
     assert!(!rendered.mono.is_empty());
+}
+
+#[test]
+fn render_gmsu_caps_huge_note_duration_to_12s_sustain_limit() {
+    let bank = SampleBank::new(8_000);
+    let mut proj = GMSUProject::new(480, 120.0);
+    // Single note with u32::MAX duration_ticks (would be millions of seconds uncapped).
+    proj.events.push(GMSUEvent::new(
+        0,
+        u32::MAX as i64,
+        0,
+        1,
+        5,
+        100,
+        60,
+        100,
+        Some("piano"),
+        None,
+    ));
+    let rendered = try_render_gmsu_events_mono(&proj, &bank, 0, None, Some(120))
+        .expect("huge single-note duration_ticks should be capped to 12s sustain + 2.2s tail");
+    assert!(
+        (rendered.duration_seconds - 14.2).abs() < 0.05,
+        "expected ~14.2s, got {:.3}s",
+        rendered.duration_seconds
+    );
+    assert!(rendered.mono.iter().any(|&s| s.abs() > 1e-4));
 }

@@ -50,12 +50,19 @@ pub(crate) fn write_mtrk_slices_into<T, FKey, FBytes>(
     out.extend_from_slice(&[0u8; 4]);
     let body_start = out.len();
 
+    const MAX_VLQ: u32 = 0x0FFF_FFFF;
     let mut last_t = 0u32;
     for idx in indices {
         let ev = &events[idx];
         let tick = key_fn(ev).0;
-        let dt = tick.saturating_sub(last_t);
+        let mut dt = tick.saturating_sub(last_t);
         last_t = tick;
+        while dt > MAX_VLQ {
+            push_vlq(out, MAX_VLQ);
+            // Emit a zero-length Text Meta no-op to carry excess delta ticks without clamping.
+            out.extend_from_slice(&[0xFF, 0x01, 0x00]);
+            dt -= MAX_VLQ;
+        }
         push_vlq(out, dt);
         out.extend_from_slice(bytes_fn(ev));
     }

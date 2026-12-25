@@ -233,16 +233,22 @@ fn linear_resample_interp_guards_invalid_step_and_single_sample() {
 }
 
 #[test]
-fn downmix_multichannel_ieee_float_accumulates_in_f64_without_overflow() {
-    // 4 channels each at f32::MAX / 2.0: f32 sum overflows to +Inf, f64 sum averages cleanly.
-    let val = f32::MAX * 0.5;
+fn downmix_multichannel_ieee_float_clamps_extreme_values_without_overflow() {
+    // Extreme finite/non-finite IEEE float values must be clamped to [-1.0, 1.0] / 0.0
+    // so downstream mixing cannot overflow to Inf/NaN.
     let mut data = Vec::new();
-    for _ in 0..4 {
-        data.extend_from_slice(&val.to_le_bytes());
+    for v in [f32::MAX * 0.5, f32::MAX, f32::INFINITY, 2.5_f32] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [-f32::MAX, f32::NEG_INFINITY, f32::NAN, -3.0_f32] {
+        data.extend_from_slice(&v.to_le_bytes());
     }
     let wav = build_wav(3, 4, 44100, 32, &data, &[], &[]);
     let mono = decode_riff_wav_bytes(&wav, 44100).unwrap();
-    assert_eq!(mono.len(), 1);
-    assert!(mono[0].is_finite(), "f64 downmix should not overflow f32");
-    assert!((mono[0] - val).abs() / val < 1e-6);
+    assert_eq!(mono.len(), 2);
+    assert!(mono
+        .iter()
+        .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    assert!((mono[0] - 1.0).abs() < 1e-6);
+    assert!((mono[1] - (-0.75)).abs() < 1e-6);
 }

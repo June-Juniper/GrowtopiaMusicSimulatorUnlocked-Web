@@ -151,6 +151,7 @@ pub(super) fn prefetch_waveforms<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mix_shaped_note(
     mix_buffer: &mut [f32],
+    bank: &SampleBank,
     wav_cache: &[Option<Cow<'_, [f32]>>],
     shaped_cache: &mut HashMap<(u8, u8, isize, bool), Vec<f32>>,
     shaped_cache_samples: &mut usize,
@@ -163,11 +164,15 @@ pub(super) fn mix_shaped_note(
     sec_per_tick: f64,
     sample_rate: u32,
 ) {
-    let Some(base_wav) = waveform_slot(note_id, row_y)
+    let cached_wav = waveform_slot(note_id, row_y)
         .and_then(|s| wav_cache.get(s))
-        .and_then(|o| o.as_deref())
-    else {
-        return;
+        .and_then(|o| o.as_deref());
+    let fallback_wav;
+    let base_wav: &[f32] = if let Some(w) = cached_wav {
+        w
+    } else {
+        fallback_wav = bank.get_note_waveform(note_id, row_y);
+        &fallback_wav
     };
     let st = step_ticks.max(1) as i64;
     let dt = ev_dur.max(1) as i64;
@@ -217,6 +222,7 @@ pub(super) fn mix_gmsu_events_into<'a>(
     origin_sec: f64,
     step_ticks: u32,
     sample_rate: u32,
+    bank: &SampleBank,
     wav_cache: &[Option<Cow<'_, [f32]>>],
 ) {
     let sr_f = sample_rate as f64;
@@ -243,6 +249,7 @@ pub(super) fn mix_gmsu_events_into<'a>(
                 if sub_id != 0 && is_musical_note_id(sub_id) {
                     mix_shaped_note(
                         mix_buffer,
+                        bank,
                         wav_cache,
                         &mut shaped_cache,
                         &mut shaped_cache_samples,
@@ -260,6 +267,7 @@ pub(super) fn mix_gmsu_events_into<'a>(
         } else if is_musical_note_id(ev.note_id) {
             mix_shaped_note(
                 mix_buffer,
+                bank,
                 wav_cache,
                 &mut shaped_cache,
                 &mut shaped_cache_samples,
@@ -297,6 +305,7 @@ mod tests {
         // 15s and 30s durations both exceed 12s DSP cap -> must share 1 clamped dur_key (sr * 12)
         mix_shaped_note(
             &mut mix_buffer,
+            &bank,
             &wav_cache,
             &mut shaped_cache,
             &mut shaped_cache_samples,
@@ -311,6 +320,7 @@ mod tests {
         );
         mix_shaped_note(
             &mut mix_buffer,
+            &bank,
             &wav_cache,
             &mut shaped_cache,
             &mut shaped_cache_samples,
@@ -333,6 +343,7 @@ mod tests {
         let mut mix_budget_full = vec![0.0_f32; sr as usize];
         mix_shaped_note(
             &mut mix_budget_full,
+            &bank,
             &wav_cache,
             &mut shaped_cache,
             &mut shaped_cache_samples,
@@ -347,5 +358,36 @@ mod tests {
         );
         assert_eq!(shaped_cache.len(), 1);
         assert!(mix_budget_full.iter().any(|&s| s.abs() > 0.0));
+    }
+
+    #[test]
+    fn mix_shaped_note_falls_back_to_bank_on_wav_cache_miss() {
+        let sr = 8_000u32;
+        let bank = SampleBank::new(sr);
+        let empty_cache: Box<[Option<Cow<'_, [f32]>>]> =
+            vec![None; WAVEFORM_SLOTS].into_boxed_slice();
+        let mut mix_buffer = vec![0.0_f32; sr as usize];
+        let mut shaped_cache = HashMap::new();
+        let mut shaped_cache_samples = 0usize;
+
+        mix_shaped_note(
+            &mut mix_buffer,
+            &bank,
+            &empty_cache,
+            &mut shaped_cache,
+            &mut shaped_cache_samples,
+            1,
+            7,
+            0,
+            0.35,
+            120,
+            120,
+            1.0 / 480.0,
+            sr,
+        );
+        assert!(
+            mix_buffer.iter().any(|&s| s.abs() > 1e-4),
+            "cache miss must fall back to bank.get_note_waveform instead of dropping note"
+        );
     }
 }

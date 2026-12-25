@@ -194,6 +194,26 @@ fn show_fatal_gpu_error(doc: &web_sys::Document, win: &web_sys::Window, msg: &st
 }
 
 #[cfg(target_arch = "wasm32")]
+fn replace_canvas_with_fresh(
+    document: &web_sys::Document,
+    old_canvas: &web_sys::HtmlCanvasElement,
+) -> Option<web_sys::HtmlCanvasElement> {
+    use wasm_bindgen::JsCast as _;
+
+    let new_el = document.create_element("canvas").ok()?;
+    let new_canvas = new_el.dyn_into::<web_sys::HtmlCanvasElement>().ok()?;
+    new_canvas.set_id("gmsu_canvas");
+    if old_canvas.replace_with_with_node_1(&new_canvas).is_err() {
+        if let Some(root) = document.get_element_by_id("gmsu_root") {
+            let _ = root.append_child(&new_canvas);
+        } else if let Some(body) = document.body() {
+            let _ = body.append_child(&new_canvas);
+        }
+    }
+    Some(new_canvas)
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn start_with_webgl_fallback(
     document: &web_sys::Document,
     window: &web_sys::Window,
@@ -215,6 +235,14 @@ async fn start_with_webgl_fallback(
     );
     settings.gpu.preferred_gpu = fallback_pref.to_string();
     let _ = storage::save_settings(&settings);
+    let Some(fresh_canvas) = replace_canvas_with_fresh(document, &canvas) else {
+        show_fatal_gpu_error(
+            document,
+            window,
+            "Failed to create fresh fallback <canvas> element for WebGL2.",
+        );
+        return;
+    };
     let fallback_options = eframe::WebOptions {
         wgpu_options: build_wgpu_options(fallback_pref),
         ..Default::default()
@@ -222,7 +250,7 @@ async fn start_with_webgl_fallback(
     let fallback_runner = eframe::WebRunner::new();
     match fallback_runner
         .start(
-            canvas,
+            fresh_canvas,
             fallback_options,
             Box::new(|cc| {
                 let mut app = GmsWebStudioApp::new(cc);

@@ -101,6 +101,7 @@ pub struct AudioSliceBuffer {
     pub sample_rate: u32,
     pub channels: u16,
     pub bit_depth: u16,
+    pub start_seconds: f64,
     pub duration_seconds: f64,
     pub start_tick: u32,
     pub duration_ticks: u32,

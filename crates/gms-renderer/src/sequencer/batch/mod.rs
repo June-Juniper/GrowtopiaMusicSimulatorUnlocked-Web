@@ -379,12 +379,16 @@ pub(super) fn draw_ruler_background(
 }
 
 pub(super) fn draw_range_highlight(
-    rx0: f32,
-    rx1: f32,
+    raw_rx0: f32,
+    raw_rx1: f32,
+    lw: f32,
+    w: f32,
     hh: f32,
     grid_bottom: f32,
     out: &mut SequencerBatch,
 ) {
+    let rx0 = raw_rx0.max(lw);
+    let rx1 = raw_rx1.min(w);
     if rx1 > rx0 {
         out.push_stipple(
             0,
@@ -396,8 +400,30 @@ pub(super) fn draw_range_highlight(
             false,
         );
         let cyan = color32_to_rgba(hex("#00ffff"), 1.0);
-        out.push_line(0, rx0, hh, rx0, grid_bottom, cyan, 1.0, Some((4.0, 2.0)));
-        out.push_line(0, rx1, hh, rx1, grid_bottom, cyan, 1.0, Some((4.0, 2.0)));
+        if raw_rx0 >= lw && raw_rx0 <= w {
+            out.push_line(
+                0,
+                raw_rx0,
+                hh,
+                raw_rx0,
+                grid_bottom,
+                cyan,
+                1.0,
+                Some((4.0, 2.0)),
+            );
+        }
+        if raw_rx1 >= lw && raw_rx1 <= w {
+            out.push_line(
+                0,
+                raw_rx1,
+                hh,
+                raw_rx1,
+                grid_bottom,
+                cyan,
+                1.0,
+                Some((4.0, 2.0)),
+            );
+        }
     }
 }
 

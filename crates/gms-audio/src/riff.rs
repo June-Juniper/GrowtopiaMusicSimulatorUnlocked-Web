@@ -224,14 +224,8 @@ fn decode_pcm_samples(
                 let v = f32::from_le_bytes(b);
                 if v.is_nan() {
                     0.0
-                } else if v.is_infinite() {
-                    if v.is_sign_positive() {
-                        1.0
-                    } else {
-                        -1.0
-                    }
                 } else {
-                    v
+                    v.clamp(-1.0, 1.0)
                 }
             })
             .collect()

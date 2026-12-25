@@ -3,10 +3,8 @@
 use egui::{RichText, Vec2};
 use gms_core_public::models::cells::is_musical_note_id;
 use gms_core_public::registry::{
-    default_base_midi_map, note_id_to_instrument_key, GT_REGISTRY, ID_AUDIO_GEAR, ID_REPEAT_END,
-    ID_REPEAT_START, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
+    default_base_midi_map, GT_REGISTRY, ID_BLANK, INSTRUMENT_KEYS, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
-use gms_core_public::vol_pct_to_midi_vel;
 use gms_renderer::theme::ThemeMode;
 
 use crate::api::BundleAction;
@@ -209,7 +207,18 @@ impl GmsWebStudioApp {
                     ui.end_row();
 
                     ui.label("Inst ID (1..34):");
-                    ui.add(egui::DragValue::new(&mut self.note_panel.ev_nid).range(1..=34));
+                    let prev_nid = self.note_panel.ev_nid;
+                    if ui
+                        .add(egui::DragValue::new(&mut self.note_panel.ev_nid).range(1..=34))
+                        .changed()
+                        && self.note_panel.ev_nid == ID_BLANK
+                    {
+                        self.note_panel.ev_nid = if prev_nid < ID_BLANK {
+                            ID_BLANK + 1
+                        } else {
+                            ID_BLANK - 1
+                        };
+                    }
                     if narrow_inspector {
                         ui.end_row();
                     }
@@ -238,37 +247,7 @@ impl GmsWebStudioApp {
                     )
                     .clicked()
                 {
-                    if let Some(idx) = self.sel.selected_idx {
-                        self.push_undo();
-                        let nid = self.note_panel.ev_nid.clamp(1, 34);
-                        let row = self.note_panel.ev_row.min(13);
-                        let raw_midi = self
-                            .doc
-                            .project
-                            .compute_raw_midi_for_cell(nid, row as usize);
-                        self.note_panel.ev_midi = raw_midi;
-                        if let Some(ev) = self.doc.project.events.get_mut(idx) {
-                            ev.tick = self.note_panel.ev_tick;
-                            ev.duration_ticks = self.note_panel.ev_dur.max(1);
-                            ev.note_id = nid;
-                            ev.row_y = row;
-                            ev.vol_pct = self.note_panel.ev_vol.clamp(1, 100);
-                            ev.raw_eff_vel = vol_pct_to_midi_vel(ev.vol_pct);
-                            ev.raw_midi = raw_midi;
-                            ev.cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
-                                2
-                            } else if nid == ID_AUDIO_GEAR {
-                                1
-                            } else {
-                                0
-                            };
-                            ev.key = std::borrow::Cow::Borrowed(
-                                note_id_to_instrument_key(nid).unwrap_or("other"),
-                            );
-                        }
-                        self.mark_project_mutated();
-                        self.ui.status_text = "Updated selected event.".to_string();
-                    }
+                    self.apply_selected_note_panel_edits();
                 }
                 if ui
                     .add_enabled(
@@ -289,6 +268,7 @@ impl GmsWebStudioApp {
                 .num_columns(if narrow_inspector { 2 } else { 3 })
                 .spacing([6.0, 4.0])
                 .show(ui, |ui| {
+                    let legacy_drums = self.doc.project.legacy_drums;
                     for (s, slot) in self
                         .note_panel
                         .gear_slots
@@ -320,14 +300,14 @@ impl GmsWebStudioApp {
                         let slot_active = slot.0 != 0 && is_musical_note_id(slot.0);
                         ui.add_enabled_ui(slot_active, |ui| {
                             egui::ComboBox::from_id_salt(format!("gear_slot_row_cb_{s}"))
-                                .selected_text(format_gear_row_label(slot.0, slot.1))
+                                .selected_text(format_gear_row_label(slot.0, slot.1, legacy_drums))
                                 .width(82.0)
                                 .show_ui(ui, |ui| {
                                     for r in 0u8..(STAFF_ROWS as u8) {
                                         ui.selectable_value(
                                             &mut slot.1,
                                             r,
-                                            format_gear_row_label(slot.0, r),
+                                            format_gear_row_label(slot.0, r, legacy_drums),
                                         );
                                     }
                                 });
@@ -369,6 +349,7 @@ impl GmsWebStudioApp {
                 self.doc.project_epoch = self.doc.project_epoch.wrapping_add(1);
                 self.ui.busy_api = false;
                 self.doc.is_dirty = true;
+                self.doc.gmsf_dirty = true;
                 self.ui.autosave_pending = true;
             }
         });
@@ -631,24 +612,7 @@ impl GmsWebStudioApp {
             if ui.button("Keep Selected Range (Trim Outside)").clicked()
                 && self.sel.range_end_tick > self.sel.range_start_tick
             {
-                let (r0, r1) = (self.sel.range_start_tick, self.sel.range_end_tick);
-                self.push_undo();
-                self.doc
-                    .project
-                    .events
-                    .retain(|e| e.tick >= r0 && e.tick < r1);
-                for ev in &mut self.doc.project.events {
-                    ev.tick -= r0;
-                }
-                self.doc.project.duration_ticks = (r1 - r0).max(1);
-                self.sel.range_start_tick = 0;
-                self.sel.range_end_tick = self.doc.project.duration_ticks;
-                self.compact5.c5_pinned_ranges.clear();
-                self.sel.selected_idx = None;
-                self.sel.multi_indices.clear();
-                self.mark_project_mutated();
-                self.sync_ui_from_project();
-                self.ui.status_text = format!("Trimmed song to range [{r0}..{r1}].");
+                self.action_trim_to_selected_range();
             }
         });
     }
@@ -669,8 +633,11 @@ impl GmsWebStudioApp {
                         .changed()
                     {
                         self.doc.gmsf_dirty = true;
+                        self.doc.cols_cache_valid = false;
                         self.tools.render_cache = None;
+                        self.note_panel.ui_total_cols = self.total_project_cols();
                         self.sync_snap_division();
+                        self.sync_draw_duration_preset();
                     }
                     ui.end_row();
 
@@ -714,8 +681,11 @@ impl GmsWebStudioApp {
                         self.timing_panel.q_step_ticks =
                             (self.doc.project.ppqn as u32 / div).max(1);
                         self.doc.gmsf_dirty = true;
+                        self.doc.cols_cache_valid = false;
                         self.tools.render_cache = None;
+                        self.note_panel.ui_total_cols = self.total_project_cols();
                         self.sync_snap_division();
+                        self.sync_draw_duration_preset();
                     }
                 }
             });

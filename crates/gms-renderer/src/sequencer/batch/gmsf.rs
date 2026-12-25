@@ -111,9 +111,9 @@ fn draw_gmsf_ruler(
     } else {
         (data.range_end_col, data.range_start_col)
     };
-    let rx0 = vp.col_to_x(st_c as f32).max(lw);
-    let rx1 = vp.col_to_x(en_c as f32).min(w);
-    draw_range_highlight(rx0, rx1, hh, grid_bottom, out);
+    let raw_rx0 = vp.col_to_x(st_c as f32);
+    let raw_rx1 = vp.col_to_x(en_c as f32);
+    draw_range_highlight(raw_rx0, raw_rx1, lw, w, hh, grid_bottom, out);
 
     draw_ruler_background(w, lw, hh, p, out);
 

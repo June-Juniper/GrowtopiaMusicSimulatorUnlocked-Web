@@ -93,3 +93,30 @@ fn parse_settings_json_bytes_enforces_256kib_cap_before_utf8() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn preferences_sync_draft_and_validate_preserves_base_midi_edits() {
+    use super::preferences::PreferencesDialogState;
+    use gms_core_public::settings::BaseMidiSetting;
+
+    let mut st = PreferencesDialogState {
+        base_midi_auto: false,
+        base_midi_num: 64,
+        ..Default::default()
+    };
+    st.draft.gpu.preferred_gpu = "webgl:high_performance".to_string();
+    st.sync_draft_and_validate();
+
+    assert_eq!(
+        st.draft.project_defaults.base_midi,
+        BaseMidiSetting::Fixed(64)
+    );
+    assert_eq!(st.draft.gpu.preferred_gpu, "webgl:high_performance");
+
+    st.base_midi_auto = true;
+    st.sync_draft_and_validate();
+    assert_eq!(
+        st.draft.project_defaults.base_midi,
+        BaseMidiSetting::Mode("auto".to_string())
+    );
+}

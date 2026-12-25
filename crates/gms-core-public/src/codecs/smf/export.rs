@@ -92,11 +92,13 @@ fn emit_resolved_notes(spans: Vec<ResolvedNoteSpan>, out: &mut Vec<ExportSmfEven
     let mut by_pitch: BTreeMap<(u8, u8), Vec<PitchNoteWindow>> = BTreeMap::new();
     for (ch, mn, t_on, t_off, vel) in spans {
         let clamped_mn = mn.min(127);
-        let end = t_off.max(t_on.saturating_add(1));
-        by_pitch
-            .entry((ch & 0x0F, clamped_mn))
-            .or_default()
-            .push((t_on, end, vel.clamp(1, 127)));
+        let safe_on = t_on.min(u32::MAX - 1);
+        let end = t_off.max(safe_on + 1);
+        by_pitch.entry((ch & 0x0F, clamped_mn)).or_default().push((
+            safe_on,
+            end,
+            vel.clamp(1, 127),
+        ));
     }
     for ((ch, mn), mut notes) in by_pitch {
         notes.sort_by_key(|&(t_on, t_off, _)| (t_on, t_off));
@@ -553,5 +555,65 @@ mod tests {
             ],
             "AudioGear cells with gear_id == 0 or mismatched gear_id must export their gear sub-notes and volumes"
         );
+    }
+
+    #[test]
+    fn test_smf_writer_preserves_delta_exceeding_max_vlq_and_avoids_stuck_note_at_u32_max() {
+        use crate::codecs::smf::writer::{write_smf_bytes, SmfWriteEvent};
+        use crate::models::gmsu::GMSUEvent;
+
+        let large_tick = 300_000_000u32;
+        let smf_bytes = write_smf_bytes(
+            480,
+            &[vec![
+                SmfWriteEvent {
+                    tick: 0,
+                    prio: 0,
+                    bytes: vec![0x90, 60, 100],
+                },
+                SmfWriteEvent {
+                    tick: large_tick,
+                    prio: 0,
+                    bytes: vec![0x80, 60, 0],
+                },
+            ]],
+        );
+        let parsed = parse_smf_bytes(&smf_bytes).expect("parse large-delta smf");
+        let off_tick = parsed.tracks[0]
+            .events
+            .iter()
+            .find_map(|e| matches!(e.kind, SmfEventKind::NoteOff { .. }).then_some(e.tick))
+            .expect("NoteOff present");
+        assert_eq!(off_tick, large_tick);
+
+        // Verify note starting at u32::MAX has NoteOn strictly before NoteOff.
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.events.push(GMSUEvent::new(
+            u32::MAX as i64,
+            120,
+            0,
+            1,
+            0,
+            100,
+            60,
+            100,
+            Some("piano"),
+            None,
+        ));
+        let midi = gmsu_to_midi_bytes(&proj, None, false, None).expect("export u32::MAX note");
+        let parsed_max = parse_smf_bytes(&midi).expect("parse u32::MAX midi");
+        let mut on_tick = None;
+        let mut off_tick_max = None;
+        for trk in &parsed_max.tracks {
+            for ev in &trk.events {
+                match ev.kind {
+                    SmfEventKind::NoteOn { .. } => on_tick = Some(ev.tick),
+                    SmfEventKind::NoteOff { .. } => off_tick_max = Some(ev.tick),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(on_tick, Some(u32::MAX - 1));
+        assert_eq!(off_tick_max, Some(u32::MAX));
     }
 }

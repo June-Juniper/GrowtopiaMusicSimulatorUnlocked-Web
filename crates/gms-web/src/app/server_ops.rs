@@ -451,13 +451,16 @@ impl GmsWebStudioApp {
             Ok(proj) => {
                 self.stop_playback();
                 self.push_undo();
+                self.timing_panel.q_step_ticks = 0;
                 self.doc.project = proj;
                 self.sel.selected_idx = None;
                 self.sel.multi_indices.clear();
                 self.sel.selected_gmsf_cell = None;
                 self.sel.multi_gmsf_cells.clear();
+                self.compact5.c5_pinned_ranges.clear();
                 self.mark_project_mutated();
                 self.sync_ui_from_project();
+                self.sync_draw_duration_preset();
                 self.ui.status_text = format!(
                     "Compact 5.1 complete: {} -> {} cols (payoff {:.2}).",
                     res.orig_cols, res.final_cols, res.payoff_score

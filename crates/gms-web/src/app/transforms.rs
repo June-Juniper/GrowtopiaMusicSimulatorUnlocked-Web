@@ -6,10 +6,145 @@ use gms_core_public::models::gmsu::GMSUProject;
 use gms_core_public::registry::{
     choose_pitch_candidate, compute_raw_midi_for_cell, default_base_midi_for_key, get_note_info,
     instrument_key_to_default_note_id, instrument_pitch_lookup, note_id_to_instrument_key,
-    DRUM_MIDI_NOTES, DRUM_NAMES, DRUM_PITCHES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY,
-    GT_ROW_NOTE_LETTERS, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS, STAFF_ROWS,
+    DRUM_MIDI_NOTES, DRUM_NAMES, DRUM_ROWS_FIXED, DRUM_ROWS_LEGACY_BUGGY, GT_ROW_NOTE_LETTERS,
+    ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
 use gms_renderer::sequencer::{SequencerViewMode, SequencerViewportState};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TimelineShiftOp {
+    TrimKeepRange { start: u32, end: u32 },
+    RippleDelete { start: u32, end: u32 },
+    InsertSilence { at: u32, span: u32 },
+}
+
+/// Shifts/clamps `project.tempo_map` and `pinned_ranges` consistently for timeline edits.
+pub(super) fn apply_timeline_shift_to_metadata(
+    project: &mut GMSUProject,
+    pinned_ranges: &mut Vec<(u32, u32)>,
+    op: TimelineShiftOp,
+) {
+    match op {
+        TimelineShiftOp::TrimKeepRange { start, end } => {
+            if !project.tempo_map.is_empty() {
+                let segs = project.build_tempo_segments();
+                let idx_at_start = segs
+                    .partition_point(|s| s.start_tick <= start)
+                    .saturating_sub(1);
+                let us_at_start = segs[idx_at_start].us_per_qn;
+                let mut new_map = vec![(0u32, us_at_start)];
+                for seg in segs {
+                    if seg.start_tick > start && seg.start_tick < end {
+                        let shifted = seg.start_tick - start;
+                        if new_map.last().is_none_or(|&(_, u)| u != seg.us_per_qn) {
+                            new_map.push((shifted, seg.us_per_qn));
+                        }
+                    }
+                }
+                project.tempo_map = new_map;
+            }
+            pinned_ranges.retain_mut(|(p0, p1)| {
+                let np0 = (*p0).max(start).min(end) - start;
+                let np1 = (*p1).max(start).min(end) - start;
+                if np1 > np0 {
+                    *p0 = np0;
+                    *p1 = np1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        TimelineShiftOp::RippleDelete { start, end } => {
+            let span = end.saturating_sub(start);
+            if span == 0 {
+                return;
+            }
+            if !project.tempo_map.is_empty() {
+                let segs = project.build_tempo_segments();
+                let mut new_map: Vec<(u32, u32)> = Vec::with_capacity(segs.len());
+                for seg in &segs {
+                    if seg.start_tick < start {
+                        new_map.push((seg.start_tick, seg.us_per_qn));
+                    }
+                }
+                let idx_at_end = segs
+                    .partition_point(|s| s.start_tick <= end)
+                    .saturating_sub(1);
+                let us_at_end = segs[idx_at_end].us_per_qn;
+                if start == 0 || new_map.last().is_none_or(|&(_, u)| u != us_at_end) {
+                    new_map.push((start, us_at_end));
+                }
+                for seg in &segs {
+                    if seg.start_tick > end {
+                        let shifted = seg.start_tick - span;
+                        if new_map.last().is_none_or(|&(_, u)| u != seg.us_per_qn) {
+                            new_map.push((shifted, seg.us_per_qn));
+                        }
+                    }
+                }
+                project.tempo_map = new_map;
+            }
+            let collapse_tick = |t: u32| -> u32 {
+                if t <= start {
+                    t
+                } else if t < end {
+                    start
+                } else {
+                    t - span
+                }
+            };
+            pinned_ranges.retain_mut(|(p0, p1)| {
+                let np0 = collapse_tick(*p0);
+                let np1 = collapse_tick(*p1);
+                if np1 > np0 {
+                    *p0 = np0;
+                    *p1 = np1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        TimelineShiftOp::InsertSilence { at, span } => {
+            if span == 0 {
+                return;
+            }
+            if !project.tempo_map.is_empty() {
+                let segs = project.build_tempo_segments();
+                let mut new_map: Vec<(u32, u32)> = Vec::with_capacity(segs.len());
+                for seg in segs {
+                    if seg.start_tick < at || (at == 0 && seg.start_tick == 0) {
+                        new_map.push((seg.start_tick, seg.us_per_qn));
+                    } else {
+                        new_map.push((seg.start_tick.saturating_add(span), seg.us_per_qn));
+                    }
+                }
+                project.tempo_map = new_map;
+            }
+            for (p0, p1) in pinned_ranges.iter_mut() {
+                if *p0 >= at {
+                    *p0 = p0.saturating_add(span);
+                }
+                if *p1 > at {
+                    *p1 = p1.saturating_add(span);
+                }
+            }
+        }
+    }
+    pinned_ranges.dedup();
+}
+
+#[inline]
+pub(super) fn cell_type_and_key_for_note_id(nid: u8) -> (u8, &'static str) {
+    if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
+        (2, "other")
+    } else if nid == ID_AUDIO_GEAR {
+        (1, "audio_gear")
+    } else {
+        (0, note_id_to_instrument_key(nid).unwrap_or("other"))
+    }
+}
 
 pub(super) fn shift_gear_data_rows(orig_gd: &[u8; 10], delta_row: i32) -> [u8; 10] {
     let mut gd = *orig_gd;
@@ -426,13 +561,35 @@ pub(super) fn format_gear_slot_label(nid: u8) -> String {
         .unwrap_or_else(|| "Empty".to_string())
 }
 
-pub(super) fn format_gear_row_label(nid: u8, row: u8) -> String {
+pub(super) fn format_cursor_drum_label(row: u8, legacy_drums: bool) -> &'static str {
+    let drum_order = if legacy_drums {
+        DRUM_ROWS_LEGACY_BUGGY
+    } else {
+        DRUM_ROWS_FIXED
+    };
+    drum_order
+        .iter()
+        .position(|&dr| dr == row as usize)
+        .map(|d_idx| DRUM_NAMES[d_idx])
+        .unwrap_or("-")
+}
+
+pub(super) fn format_gear_row_label(nid: u8, row: u8, legacy_drums: bool) -> String {
     let r = (row as usize).min(STAFF_ROWS - 1);
     if nid == 0 || !is_musical_note_id(nid) {
         return "—".to_string();
     }
     if note_id_to_instrument_key(nid) == Some("drum") {
-        return format!("{r}: {}", DRUM_NAMES[DRUM_PITCHES[r] as usize]);
+        let drum_order = if legacy_drums {
+            DRUM_ROWS_LEGACY_BUGGY
+        } else {
+            DRUM_ROWS_FIXED
+        };
+        let d_idx = drum_order
+            .iter()
+            .position(|&dr| dr == r)
+            .unwrap_or(r % DRUM_NAMES.len());
+        return format!("{r}: {}", DRUM_NAMES[d_idx]);
     }
     let acc = match get_note_info(nid).and_then(|i| i.accidental) {
         Some('#') => "#",

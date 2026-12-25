@@ -190,13 +190,17 @@ impl SequencerViewportState {
         }
     }
 
-    /// Fits all `page_size_cols` horizontally inside `viewport_width_pt`.
+    /// Fits all `page_size_cols` horizontally inside `viewport_width_pt` and clears
+    /// `square_grid` so a subsequent `sync_square_grid()` call does not revert the fit.
     pub fn fit_100_page_width(&mut self, viewport_width_pt: f32) {
+        self.clamp_params();
         let avail_w = (viewport_width_pt - self.sidebar_width - 4.0).max(200.0);
         let st = self.step_ticks.max(1) as f32;
         let cols = self.page_size_cols.max(1) as f32;
-        self.pixels_per_col = (avail_w / cols).clamp(6.0, 96.0);
-        self.pixels_per_tick = (self.pixels_per_col / st).clamp(0.01, 2.50);
+        let raw_ppc = (avail_w / cols).clamp(6.0, 96.0);
+        self.pixels_per_tick = (raw_ppc / st).clamp(0.01, 2.50);
+        self.pixels_per_col = (self.pixels_per_tick * st).clamp(6.0, 96.0);
+        self.square_grid = false;
     }
 
     #[inline]

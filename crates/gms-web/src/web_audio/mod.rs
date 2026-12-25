@@ -227,7 +227,7 @@ impl WebAudioEngine {
         origin_song_sec: f64,
         loop_enabled: bool,
     ) -> Result<(), String> {
-        let span = slice.duration_seconds.max(0.1);
+        let span = slice.duration_seconds;
         let mono = slice.mono_f32();
         if !mono.is_empty() {
             return self.play_mono_f32(
@@ -259,7 +259,7 @@ impl WebAudioEngine {
     ) -> Result<AudioSliceBuffer, String> {
         let slice = try_render_gmsu_slice_pcm(project, &self.bank, opts)
             .map_err(|e| format!("Audio slice render error: {e}"))?;
-        let origin_sec = project.tick_to_seconds(slice.start_tick as f64);
+        let origin_sec = slice.start_seconds;
         self.play_slice_buffer(&slice, origin_sec, loop_enabled)?;
         Ok(slice)
     }
@@ -317,7 +317,7 @@ impl WebAudioEngine {
         }
         let elapsed = (now - clk.start_ctx_time).max(0.0);
         if clk.loop_enabled {
-            let span = clk.loop_span_sec.max(0.05);
+            let span = clk.loop_span_sec.max(f64::EPSILON);
             let pos = elapsed % span;
             Some(clk.origin_song_sec + pos)
         } else if elapsed >= clk.total_duration_sec {
@@ -359,10 +359,12 @@ impl WebAudioEngine {
 }
 
 fn compute_eff_loop_span(loop_span_sec: f64, total_duration_sec: f64) -> f64 {
+    let max_span = total_duration_sec.max(f64::EPSILON);
+    let min_span = 0.05_f64.min(max_span);
     if loop_span_sec > 0.0 {
-        loop_span_sec.clamp(0.05, total_duration_sec.max(0.05))
+        loop_span_sec.clamp(min_span, max_span)
     } else {
-        total_duration_sec.max(0.05)
+        max_span
     }
 }
 
@@ -394,6 +396,10 @@ mod tests {
         assert!((compute_eff_loop_span(1.5, 2.0) - 1.5).abs() < 1e-9);
         assert!((compute_eff_loop_span(5.0, 2.0) - 2.0).abs() < 1e-9);
         assert!((compute_eff_loop_span(0.0, 2.0) - 2.0).abs() < 1e-9);
+        // Short buffers (< 50 ms) must not inflate loop_span above total_duration_sec.
+        assert!((compute_eff_loop_span(0.02, 0.02) - 0.02).abs() < 1e-9);
+        assert!((compute_eff_loop_span(0.0, 0.02) - 0.02).abs() < 1e-9);
+        assert!((compute_eff_loop_span(0.1, 0.02) - 0.02).abs() < 1e-9);
     }
 
     #[test]

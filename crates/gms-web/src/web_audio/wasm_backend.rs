@@ -527,9 +527,15 @@ impl WasmAudioBackend {
             .map_err(|e| format!("create_buffer_source failed: {e:?}"))?;
         src.set_buffer(Some(audio_buf));
         if loop_enabled {
+            let buf_dur = audio_buf.duration();
+            let eff_end = if buf_dur > 0.0 {
+                loop_end_sec.clamp(0.05_f64.min(buf_dur), buf_dur)
+            } else {
+                loop_end_sec.max(0.05)
+            };
             src.set_loop(true);
             src.set_loop_start(0.0);
-            src.set_loop_end(loop_end_sec.max(0.05));
+            src.set_loop_end(eff_end);
         }
 
         if let Some(ref gain) = self.master_gain {

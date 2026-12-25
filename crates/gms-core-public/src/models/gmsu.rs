@@ -111,6 +111,11 @@ impl GMSUEvent {
             for s in 0..MAX_GEAR_SLOTS {
                 self.gear_data[s * 2 + 1] = self.gear_data[s * 2 + 1].min((STAFF_ROWS - 1) as u8);
             }
+        } else if self.cell_type == 2
+            && self.note_id != ID_REPEAT_START
+            && self.note_id != ID_REPEAT_END
+        {
+            self.cell_type = 0;
         }
         if let Cow::Owned(ref s) = self.key {
             if let Some(static_k) = static_instrument_key(s) {

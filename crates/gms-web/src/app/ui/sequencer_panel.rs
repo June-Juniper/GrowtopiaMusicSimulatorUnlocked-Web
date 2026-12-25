@@ -1,14 +1,14 @@
 //! Central GPU sequencer panel: palette strip, quick-edit bar, WGPU canvas, and scrub slider.
 
 use egui::{Color32, CornerRadius, RichText, Sense, Vec2};
-use gms_core_public::registry::{DRUM_NAMES, GT_ROW_NOTE_LETTERS, ID_BLANK, ID_EMPTY};
+use gms_core_public::registry::{GT_ROW_NOTE_LETTERS, ID_BLANK, ID_EMPTY};
 use gms_core_public::vol_pct_to_midi_vel;
 use gms_renderer::sequencer::{note_instrument_key, SequencerViewMode, SequencerWgpuCallback};
 use gms_renderer::theme::{instrument_color, ThemeMode};
 
 use crate::ui_widgets::dropdown_menu_button;
 
-use super::super::transforms::format_note_label;
+use super::super::transforms::{format_cursor_drum_label, format_note_label};
 use super::super::GmsWebStudioApp;
 
 impl GmsWebStudioApp {
@@ -478,11 +478,7 @@ impl GmsWebStudioApp {
                         (Some(r), Some(c)) => {
                             let note_l =
                                 GT_ROW_NOTE_LETTERS.get(r as usize).copied().unwrap_or("?");
-                            let drum_l = if r >= 7 {
-                                DRUM_NAMES[(r - 7) as usize]
-                            } else {
-                                "-"
-                            };
+                            let drum_l = format_cursor_drum_label(r, self.doc.project.legacy_drums);
                             format!("Cursor: Step {} | Row {r} ({note_l}/{drum_l})", c + 1)
                         }
                         _ => "Cursor: ---".to_string(),

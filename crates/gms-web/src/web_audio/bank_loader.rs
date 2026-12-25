@@ -366,7 +366,7 @@ pub fn spawn_load_default_sample_bank(
         }
 
         // 2. Check IndexedDB for raw notes.zip bytes (e.g. sample rate changed after previous download)
-        let (zip_bytes, fetched_fresh) =
+        let (mut zip_bytes, mut fetched_fresh) =
             match idb_get_bytes(IDB_STORE_SAMPLES, NOTES_ZIP_RAW_KEY).await {
                 Ok(Some(cached_zip)) if !cached_zip.is_empty() => (cached_zip, false),
                 _ => {
@@ -404,7 +404,7 @@ pub fn spawn_load_default_sample_bank(
         notify();
         gloo_timers::future::TimeoutFuture::new(0).await;
 
-        let load_res = {
+        let mut load_res = {
             let mut eng = engine.borrow_mut();
             if is_stale(&eng, my_gen) {
                 return;
@@ -415,12 +415,67 @@ pub fn spawn_load_default_sample_bank(
                         .loaded_zip_sha256
                         .clone()
                         .unwrap_or_else(|| sha256_hex(&zip_bytes));
-                    Some((key, sha, eng.bank_generation))
+                    Ok((key, sha, eng.bank_generation))
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        // If cached NOTES_ZIP_RAW_KEY failed to decode (corrupted/incompatible), fall back to a
+        // fresh fetch of assets/notes.zip and overwrite the bad IndexedDB entry.
+        if load_res.is_err() && !fetched_fresh {
+            {
+                let mut eng = engine.borrow_mut();
+                if is_stale(&eng, my_gen) {
+                    return;
+                }
+                eng.status =
+                    SampleBankStatus::Loading("Refreshing cached assets/notes.zip...".to_string());
+            }
+            notify();
+            match fetch_notes_zip().await {
+                Ok(fresh_bytes) => {
+                    zip_bytes = fresh_bytes;
+                    fetched_fresh = true;
+                    {
+                        let mut eng = engine.borrow_mut();
+                        if is_stale(&eng, my_gen) {
+                            return;
+                        }
+                        eng.status =
+                            SampleBankStatus::Loading("Decoding WAV samples...".to_string());
+                    }
+                    notify();
+                    gloo_timers::future::TimeoutFuture::new(0).await;
+                    let mut eng = engine.borrow_mut();
+                    if is_stale(&eng, my_gen) {
+                        return;
+                    }
+                    load_res = match eng.load_zip_bytes_sync(&zip_bytes, "assets/notes.zip") {
+                        Ok((_, key)) => {
+                            let sha = eng
+                                .loaded_zip_sha256
+                                .clone()
+                                .unwrap_or_else(|| sha256_hex(&zip_bytes));
+                            Ok((key, sha, eng.bank_generation))
+                        }
+                        Err(err) => Err(err),
+                    };
                 }
                 Err(err) => {
-                    eng.status = SampleBankStatus::Error(err);
-                    None
+                    load_res = Err(err);
                 }
+            }
+        }
+
+        let load_res = match load_res {
+            Ok(ok) => Some(ok),
+            Err(err) => {
+                let mut eng = engine.borrow_mut();
+                if !is_stale(&eng, my_gen) {
+                    eng.status = SampleBankStatus::Error(err);
+                }
+                None
             }
         };
         notify();

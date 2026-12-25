@@ -55,6 +55,7 @@ pub struct GMSFProject {
 impl GMSFProject {
     /// Clamps header fields and normalizes jagged grid rows into safe invariants.
     pub fn sanitize(&mut self) {
+        self.ver = 1;
         self.bpm = self.bpm.clamp(1, 1000);
         if self.audio_gear_id == 0 {
             self.audio_gear_id = ID_AUDIO_GEAR;
@@ -79,6 +80,8 @@ impl GMSFProject {
         for row in self.grid.iter_mut().take(self.rows) {
             if row.len() < self.columns {
                 row.resize(self.columns, Cell::Note(0));
+            } else if row.len() > self.columns {
+                row.truncate(self.columns);
             }
             for cell in row.iter_mut().take(self.columns) {
                 if let Cell::AudioGear(gear) = cell {
@@ -244,6 +247,16 @@ pub fn serialize_gmsf_bytes(
     audio_gear_id: u8,
     metadata: &str,
 ) -> Result<Vec<u8>, CodecError> {
+    if cols == 0 {
+        return Err(CodecError::InvalidData(
+            "Invalid GMSF grid: columns must be >= 1.".to_string(),
+        ));
+    }
+    if grid.is_empty() {
+        return Err(CodecError::InvalidData(
+            "Invalid GMSF grid: rows must be >= 1.".to_string(),
+        ));
+    }
     let rows = grid.len();
     let cols_i = cols.min(65535);
     let rows_i = rows.min(65535);
@@ -278,7 +291,7 @@ pub fn serialize_gmsf_bytes(
                     // Force header audio_gear_id so parser always reads the 12-byte payload.
                     out.push(gear_id_i);
                     out.extend_from_slice(&gear.gear_data);
-                    out.push(gear.volume);
+                    out.push(gear.volume.clamp(1, 100));
                 }
                 Cell::Note(id) if id == gear_id_i => {
                     let blank = AudioGearCell::new(gear_id_i, &[0u8; 10], 100);
@@ -434,5 +447,60 @@ mod tests {
         assert!(
             matches!(proj.grid[0][1], Cell::AudioGear(g) if g.gear_id == ID_AUDIO_GEAR && g.volume == 100)
         );
+    }
+
+    #[test]
+    fn test_serialize_gmsf_rejects_empty_dims_and_clamps_gear_volume() {
+        let grid = vec![vec![Cell::Note(0); 2]; STAFF_ROWS];
+        assert!(matches!(
+            serialize_gmsf_bytes(120, 0, &grid, ID_AUDIO_GEAR, ""),
+            Err(CodecError::InvalidData(_))
+        ));
+        assert!(matches!(
+            serialize_gmsf_bytes(120, 2, &[], ID_AUDIO_GEAR, ""),
+            Err(CodecError::InvalidData(_))
+        ));
+
+        let mut vol_grid = vec![vec![Cell::Note(0); 1]; STAFF_ROWS];
+        vol_grid[0][0] = Cell::AudioGear(AudioGearCell {
+            gear_id: ID_AUDIO_GEAR,
+            gear_data: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            volume: 250,
+        });
+        let bytes = serialize_gmsf_bytes(120, 1, &vol_grid, ID_AUDIO_GEAR, "").unwrap();
+        // Header is 12 bytes; row 0 col 0 is gear_id (1B) + gear_data (10B) + volume (1B)
+        assert_eq!(bytes[12 + 11], 100);
+        let parsed = parse_gmsf_bytes(&bytes).unwrap();
+        assert!(matches!(parsed.grid[0][0], Cell::AudioGear(g) if g.volume == 100));
+    }
+
+    #[test]
+    fn test_gmsf_sanitize_truncates_rows_and_normalizes_ver_and_gear_volume() {
+        let mut grid = vec![vec![Cell::Note(0); 4]; STAFF_ROWS];
+        grid[0][0] = Cell::AudioGear(AudioGearCell {
+            gear_id: ID_AUDIO_GEAR,
+            gear_data: [1, 3, 2, 5, 0, 0, 0, 0, 0, 0],
+            volume: 0,
+        });
+        let mut proj = GMSFProject {
+            ver: 9,
+            magic: 0x4D47,
+            audio_gear_id: ID_AUDIO_GEAR,
+            bpm: 120,
+            columns: 2,
+            rows: STAFF_ROWS,
+            grid,
+            metadata: String::new(),
+        };
+        proj.sanitize();
+        assert_eq!(proj.ver, 1);
+        assert!(proj.grid.iter().all(|r| r.len() == 2));
+        match proj.grid[0][0] {
+            Cell::AudioGear(g) => {
+                assert_eq!(g.volume, 1);
+                assert_eq!(g.gear_data, [1, 3, 2, 5, 0, 0, 0, 0, 0, 0]);
+            }
+            _ => panic!("expected AudioGear"),
+        }
     }
 }

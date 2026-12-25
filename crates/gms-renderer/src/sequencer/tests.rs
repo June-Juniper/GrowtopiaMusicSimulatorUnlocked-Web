@@ -1483,3 +1483,180 @@ fn playhead_primitives_reject_non_finite_positions() {
             .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
     }
 }
+
+#[test]
+fn page_100_culls_offscreen_gmsu_events_and_early_returns_before_page_start() {
+    let mut vp = SequencerViewportState {
+        page_mode_100: true,
+        page_size_cols: 100,
+        current_page: 1, // ticks 12_000..24_000 at step_ticks = 120
+        step_ticks: 120,
+        scroll_x_units: 12_000.0,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+
+    let data = SequencerRenderData {
+        gmsu_events: vec![
+            // Visible at start of page 1 (tick 12_000)
+            SequencerEventItem {
+                tick: 12_000,
+                duration_ticks: 120,
+                row_y: 1,
+                vol_pct: 100,
+                kind: RenderEventKind::from_note_id(1, 0),
+                is_primary_selected: false,
+                is_multi_selected: false,
+            },
+            // On page 1 (tick 20_000) but off-screen right of 400pt viewport (end_t ~ 13_062)
+            SequencerEventItem {
+                tick: 20_000,
+                duration_ticks: 120,
+                row_y: 2,
+                vol_pct: 100,
+                kind: RenderEventKind::from_note_id(2, 0),
+                is_primary_selected: false,
+                is_multi_selected: false,
+            },
+        ],
+        total_project_cols: 200,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+    build_sequencer_batches(400.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert_eq!(
+        batch.layers[1].quads.len(),
+        1,
+        "off-screen event at tick 20_000 must be culled even in page_mode_100"
+    );
+
+    // Scrolled completely before page 1 (end_t < page_start_t): must emit 0 events.
+    vp.scroll_x_units = 0.0;
+    build_sequencer_batches(400.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert!(
+        batch.layers[1].quads.is_empty(),
+        "viewport entirely before page_start_t must cull all page events"
+    );
+}
+
+#[test]
+fn range_highlight_omits_phantom_boundary_lines_when_clipped_at_edges() {
+    // Viewport width 500, sidebar lw = 152, ppt = 28/120.
+    // Range [0, 3600] spans off-screen left (scroll = 600 -> raw_rx0 < lw) and off-screen right (raw_rx1 > 500).
+    let mut vp = SequencerViewportState {
+        scroll_x_units: 600.0,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+    let lw = vp.sidebar_width;
+    let w = 500.0;
+
+    let mut data = SequencerRenderData {
+        range_start_tick: 0,
+        range_end_tick: 3600,
+        total_project_cols: 64,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+    build_sequencer_batches(w, 520.0, &vp, &data, &mut atlas, &mut batch);
+
+    // Stipple spans [lw, w], and NO dashed cyan lines (params.y == 4.0) should be drawn at lw or w.
+    assert_eq!(batch.layers[0].stipples.len(), 1);
+    assert_eq!(batch.layers[0].stipples[0].rect[0], lw);
+    assert_eq!(batch.layers[0].stipples[0].rect[2], w);
+    let range_lines: Vec<_> = batch.layers[0]
+        .lines
+        .iter()
+        .filter(|l| l.params[1] == 4.0 && l.params[2] == 2.0)
+        .collect();
+    assert!(
+        range_lines.is_empty(),
+        "expected no phantom range boundary lines when both bounds are off-screen: {range_lines:?}"
+    );
+
+    // Now test GMSF mode with left bound off-screen and right bound visible inside (lw, w).
+    vp.view_mode = SequencerViewMode::Gmsf;
+    vp.scroll_x_units = 4.0;
+    data.gmsf_total_cols = 32;
+    data.range_start_col = 0;
+    data.range_end_col = 8;
+    build_sequencer_batches(w, 520.0, &vp, &data, &mut atlas, &mut batch);
+    let gmsf_range_lines: Vec<_> = batch.layers[0]
+        .lines
+        .iter()
+        .filter(|l| l.params[1] == 4.0 && l.params[2] == 2.0)
+        .collect();
+    assert_eq!(
+        gmsf_range_lines.len(),
+        1,
+        "only the visible right boundary line should be drawn"
+    );
+    assert!((gmsf_range_lines[0].endpoints[0] - vp.col_to_x(8.0)).abs() < 1e-4);
+}
+
+#[test]
+fn repeat_marker_with_min_visual_width_stays_visible_past_tick_end() {
+    // RepeatStart at tick 100 with duration_ticks = 1 (ev_end_t = 101).
+    // Scroll to tick 110 so ev_end_t < render_start_t (110), while x1 = x0 + 16.0 > lw.
+    let mut vp = SequencerViewportState {
+        step_ticks: 120,
+        scroll_x_units: 110.0,
+        ..Default::default()
+    };
+    vp.sync_square_grid();
+
+    let data = SequencerRenderData {
+        gmsu_events: vec![SequencerEventItem {
+            tick: 100,
+            duration_ticks: 1,
+            row_y: 0,
+            vol_pct: 100,
+            kind: RenderEventKind::RepeatStart,
+            is_primary_selected: false,
+            is_multi_selected: false,
+        }],
+        total_project_cols: 8,
+        ..Default::default()
+    };
+
+    let mut atlas = GlyphAtlas::new();
+    let mut batch = SequencerBatch::default();
+    build_sequencer_batches(800.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert_eq!(
+        batch.layers[1].quads.len(),
+        1,
+        "RepeatStart extending into viewport via 16pt min width must not prematurely pop out"
+    );
+    assert!(batch.layers[1].quads[0].rect[2] > vp.sidebar_width);
+
+    // Scroll far enough left that x1 <= lw: now it must cull cleanly.
+    vp.scroll_x_units = 200.0;
+    build_sequencer_batches(800.0, 520.0, &vp, &data, &mut atlas, &mut batch);
+    assert!(batch.layers[1].quads.is_empty());
+}
+
+#[test]
+fn fit_100_page_width_reconciles_scales_and_clears_square_grid() {
+    let mut vp = SequencerViewportState {
+        square_grid: true,
+        step_ticks: 1920,
+        row_height: 28.0,
+        ..Default::default()
+    };
+    vp.fit_100_page_width(1200.0);
+
+    assert!(!vp.square_grid);
+    assert!((vp.pixels_per_tick - 0.01).abs() < 1e-6);
+    assert!((vp.pixels_per_col - vp.pixels_per_tick * 1920.0).abs() < 1e-4);
+
+    let after_fit = vp.clone();
+    vp.sync_square_grid();
+    assert_eq!(
+        vp, after_fit,
+        "sync_square_grid() must not revert fit_100_page_width()"
+    );
+}

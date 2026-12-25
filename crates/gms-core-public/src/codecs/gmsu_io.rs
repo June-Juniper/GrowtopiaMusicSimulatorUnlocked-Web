@@ -501,12 +501,13 @@ pub fn parse_gmsu_bytes(data: &[u8]) -> Result<GMSUProject, CodecError> {
 
     let (mapping_stats, imp_params) = decode_ext1_trailer(data, p, &mut events)?;
 
-    let us_default = bpm_to_us_per_qn(bpm.max(1) as f64);
+    let bpm_clamped = bpm.clamp(1, 1000);
+    let us_default = bpm_to_us_per_qn(bpm_clamped as f64);
 
     let mut proj = GMSUProject {
         ver: 1,
         ppqn: ppqn.max(1),
-        bpm: bpm.clamp(1, 1000),
+        bpm: bpm_clamped,
         audio_gear_id: if audio_gear_id != 0 {
             audio_gear_id
         } else {
@@ -557,5 +558,18 @@ mod tests {
             parsed.audio_gear_id, ID_AUDIO_GEAR,
             "parse_gmsu_bytes must map audio_gear_id == 0 to ID_AUDIO_GEAR"
         );
+    }
+
+    #[test]
+    fn test_parse_gmsu_clamps_bpm_before_default_tempo_map() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.tempo_map.clear();
+        let mut bytes = serialize_gmsu_bytes(&proj);
+        // Header bytes 8..10 hold u16 LE bpm; set to 5000 (out of 1..=1000 range)
+        bytes[8..10].copy_from_slice(&5000u16.to_le_bytes());
+
+        let parsed = parse_gmsu_bytes(&bytes).expect("parse gmsu with unclamped bpm");
+        assert_eq!(parsed.bpm, 1000);
+        assert_eq!(parsed.tempo_map, vec![(0, bpm_to_us_per_qn(1000.0))]);
     }
 }

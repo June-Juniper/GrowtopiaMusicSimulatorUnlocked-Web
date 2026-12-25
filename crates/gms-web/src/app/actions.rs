@@ -6,13 +6,14 @@ use gms_core_public::models::cells::is_musical_note_id;
 use gms_core_public::models::gmsu::GMSUEvent;
 use gms_core_public::registry::{
     choose_pitch_candidate, default_base_midi_for_key, instrument_pitch_lookup, ID_AUDIO_GEAR,
-    MAX_GEAR_SLOTS, STAFF_ROWS,
+    ID_BLANK, MAX_GEAR_SLOTS, STAFF_ROWS,
 };
+use gms_core_public::vol_pct_to_midi_vel;
 use gms_renderer::sequencer::SequencerViewMode;
 
 use super::transforms::{
-    compute_gear_raw_midi, reassign_project_instrument, shift_gear_data_rows,
-    transpose_project_events,
+    apply_timeline_shift_to_metadata, cell_type_and_key_for_note_id, compute_gear_raw_midi,
+    reassign_project_instrument, shift_gear_data_rows, transpose_project_events, TimelineShiftOp,
 };
 use super::{
     ActiveCompactTickRanges, EventDurDelta, EventPosDelta, GmsWebStudioApp, UndoEntry,
@@ -177,6 +178,11 @@ impl GmsWebStudioApp {
         }
         self.doc.project.duration_ticks =
             self.doc.project.duration_ticks.saturating_sub(span).max(1);
+        apply_timeline_shift_to_metadata(
+            &mut self.doc.project,
+            &mut self.compact5.c5_pinned_ranges,
+            TimelineShiftOp::RippleDelete { start: r0, end: r1 },
+        );
         self.sel.selected_idx = None;
         self.sel.multi_indices.clear();
         self.mark_project_mutated();
@@ -197,6 +203,11 @@ impl GmsWebStudioApp {
             }
         }
         self.doc.project.duration_ticks = self.doc.project.duration_ticks.saturating_add(span);
+        apply_timeline_shift_to_metadata(
+            &mut self.doc.project,
+            &mut self.compact5.c5_pinned_ranges,
+            TimelineShiftOp::InsertSilence { at: r0, span },
+        );
         self.mark_project_mutated();
         self.ui.status_text = format!("Inserted {span} ticks of space at {r0}.");
     }
@@ -594,6 +605,14 @@ impl GmsWebStudioApp {
             }
         }
         self.doc.project.duration_ticks = self.doc.project.duration_ticks.saturating_add(st);
+        apply_timeline_shift_to_metadata(
+            &mut self.doc.project,
+            &mut self.compact5.c5_pinned_ranges,
+            TimelineShiftOp::InsertSilence {
+                at: at_tick,
+                span: st,
+            },
+        );
         self.mark_project_mutated();
         self.ui.status_text = format!("Inserted 1 step at tick {at_tick}.");
     }
@@ -614,10 +633,89 @@ impl GmsWebStudioApp {
         }
         self.doc.project.duration_ticks =
             self.doc.project.duration_ticks.saturating_sub(st).max(st);
+        apply_timeline_shift_to_metadata(
+            &mut self.doc.project,
+            &mut self.compact5.c5_pinned_ranges,
+            TimelineShiftOp::RippleDelete {
+                start: at_tick,
+                end: end_tick,
+            },
+        );
         self.sel.selected_idx = None;
         self.sel.multi_indices.clear();
         self.mark_project_mutated();
         self.ui.status_text = format!("Removed step at tick {at_tick}.");
+    }
+
+    pub(super) fn action_trim_to_selected_range(&mut self) {
+        if self.sel.range_end_tick <= self.sel.range_start_tick {
+            return;
+        }
+        let (r0, r1) = (self.sel.range_start_tick, self.sel.range_end_tick);
+        self.push_undo();
+        self.doc
+            .project
+            .events
+            .retain(|e| e.tick >= r0 && e.tick < r1);
+        for ev in &mut self.doc.project.events {
+            ev.tick -= r0;
+        }
+        self.doc.project.duration_ticks = (r1 - r0).max(1);
+        apply_timeline_shift_to_metadata(
+            &mut self.doc.project,
+            &mut self.compact5.c5_pinned_ranges,
+            TimelineShiftOp::TrimKeepRange { start: r0, end: r1 },
+        );
+        self.sel.range_start_tick = 0;
+        self.sel.range_end_tick = self.doc.project.duration_ticks;
+        self.sel.selected_idx = None;
+        self.sel.multi_indices.clear();
+        self.mark_project_mutated();
+        self.sync_ui_from_project();
+        self.ui.status_text = format!("Trimmed song to range [{r0}..{r1}].");
+    }
+
+    pub(super) fn apply_selected_note_panel_edits(&mut self) {
+        let Some(idx) = self.sel.selected_idx else {
+            return;
+        };
+        if idx >= self.doc.project.events.len() {
+            return;
+        }
+        self.push_undo();
+        let mut nid = self.note_panel.ev_nid.clamp(1, 34);
+        if nid == ID_BLANK {
+            nid = 7;
+            self.note_panel.ev_nid = nid;
+        }
+        let row = self.note_panel.ev_row.min((STAFF_ROWS - 1) as u8);
+        let (cell_type, key) = cell_type_and_key_for_note_id(nid);
+        let is_gear = cell_type == 1;
+        let raw_midi = if is_gear {
+            let gd = self.doc.project.events[idx].gear_data;
+            compute_gear_raw_midi(&self.doc.project, nid, row, &gd)
+        } else {
+            self.doc
+                .project
+                .compute_raw_midi_for_cell(nid, row as usize)
+        };
+        if let Some(ev) = self.doc.project.events.get_mut(idx) {
+            ev.tick = self.note_panel.ev_tick;
+            ev.duration_ticks = self.note_panel.ev_dur.max(1);
+            ev.note_id = nid;
+            ev.row_y = row;
+            ev.vol_pct = self.note_panel.ev_vol.clamp(1, 100);
+            ev.raw_eff_vel = vol_pct_to_midi_vel(ev.vol_pct);
+            ev.raw_midi = raw_midi;
+            ev.cell_type = cell_type;
+            if !is_gear {
+                ev.gear_data = [0u8; 10];
+            }
+            ev.key = std::borrow::Cow::Borrowed(key);
+        }
+        self.mark_project_mutated();
+        self.sync_selected_inspector();
+        self.ui.status_text = "Updated selected event.".to_string();
     }
 
     pub(super) fn action_trim_empty_end(&mut self) {

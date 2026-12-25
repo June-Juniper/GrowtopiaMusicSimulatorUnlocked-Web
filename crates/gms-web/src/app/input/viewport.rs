@@ -3,7 +3,7 @@
 use egui::{Modifiers, PointerButton, Pos2, Rect};
 use gms_core_public::models::gmsu::GMSUEvent;
 use gms_core_public::registry::{
-    note_id_to_instrument_key, ID_AUDIO_GEAR, ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS,
+    ID_AUDIO_GEAR, ID_BLANK, ID_REPEAT_END, ID_REPEAT_START, STAFF_ROWS,
 };
 use gms_core_public::{round_half_up_clamped, vol_pct_to_midi_vel};
 use gms_renderer::sequencer::{SequencerViewMode, SequencerViewportState};
@@ -13,7 +13,9 @@ use super::super::state::{
     ensure_gmsf_cache_for, ensure_spatial_index_for, mark_project_mutated_fields,
     SPATIAL_INDEX_THRESHOLD,
 };
-use super::super::transforms::{compute_gear_raw_midi, shift_gear_data_rows};
+use super::super::transforms::{
+    cell_type_and_key_for_note_id, compute_gear_raw_midi, shift_gear_data_rows,
+};
 use super::super::{
     DragOperation, EventDurDelta, EventPosDelta, GmsWebStudioApp, StudioTool, UndoEntry,
     MAX_CLIENT_EVENTS,
@@ -347,7 +349,11 @@ impl GmsWebStudioApp {
         }
         let st = self.tools.vp.step_ticks.max(1);
         let col = tick / st;
-        let nid = self.tools.active_note_id;
+        let nid = if self.tools.active_note_id == ID_BLANK {
+            1
+        } else {
+            self.tools.active_note_id
+        };
         let use_floor = self.gmsf_use_floor();
         let already_exists = if self.doc.project.events.len() > SPATIAL_INDEX_THRESHOLD
             && (row as usize) < STAFF_ROWS
@@ -379,14 +385,7 @@ impl GmsWebStudioApp {
         if already_exists {
             return false;
         }
-        let cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
-            2
-        } else if nid == ID_AUDIO_GEAR {
-            1
-        } else {
-            0
-        };
-        let ikey = note_id_to_instrument_key(nid).unwrap_or("other");
+        let (cell_type, ikey) = cell_type_and_key_for_note_id(nid);
         let raw_midi = self
             .doc
             .project
@@ -396,7 +395,7 @@ impl GmsWebStudioApp {
         let ev = GMSUEvent::new(
             (col * st) as i64,
             dur as i64,
-            cell_type,
+            cell_type as i32,
             nid as i32,
             row as i32,
             self.tools.draw_vol_pct as i32,
@@ -822,15 +821,12 @@ impl GmsWebStudioApp {
                     let prev_duration_ticks = self.doc.project.duration_ticks;
                     let prev_selected_idx = self.sel.selected_idx;
                     let prev_multi_indices = self.sel.multi_indices.clone();
-                    let nid = self.tools.active_note_id;
-                    let cell_type = if nid == ID_REPEAT_START || nid == ID_REPEAT_END {
-                        2
-                    } else if nid == ID_AUDIO_GEAR {
+                    let nid = if self.tools.active_note_id == ID_BLANK {
                         1
                     } else {
-                        0
+                        self.tools.active_note_id
                     };
-                    let ikey = note_id_to_instrument_key(nid).unwrap_or("other");
+                    let (cell_type, ikey) = cell_type_and_key_for_note_id(nid);
                     let raw_midi = self
                         .doc
                         .project
@@ -840,7 +836,7 @@ impl GmsWebStudioApp {
                     let ev = GMSUEvent::new(
                         tick as i64,
                         dur as i64,
-                        cell_type,
+                        cell_type as i32,
                         nid as i32,
                         row as i32,
                         self.tools.draw_vol_pct as i32,

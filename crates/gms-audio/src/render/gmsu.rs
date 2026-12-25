@@ -42,13 +42,17 @@ pub fn try_render_gmsu_events_mono_with_timeline(
         ));
     }
 
+    const MAX_NOTE_SUSTAIN_SEC: f64 = 12.0;
     let start_sec = timing.tick_to_sec(start_tick);
-    let max_t = active_evs
+    let max_end_sec = active_evs
         .iter()
-        .map(|e| e.tick.saturating_add(e.duration_ticks))
-        .max()
-        .unwrap_or(0);
-    let span_sec = ((timing.tick_to_sec(max_t) - start_sec) + 2.2).max(0.25);
+        .map(|e| {
+            let onset = timing.tick_to_sec(e.tick);
+            let raw_end = timing.tick_to_sec(e.tick.saturating_add(e.duration_ticks));
+            onset + (raw_end - onset).clamp(0.0, MAX_NOTE_SUSTAIN_SEC)
+        })
+        .fold(start_sec, f64::max);
+    let span_sec = ((max_end_sec - start_sec) + 2.2).max(0.25);
     let total_frames = checked_render_frames(span_sec, sr)?;
 
     let mut mix_buffer = alloc_zeroed_f32(total_frames)?;
@@ -61,6 +65,7 @@ pub fn try_render_gmsu_events_mono_with_timeline(
         start_sec,
         st,
         sr,
+        bank,
         &wav_cache,
     );
 

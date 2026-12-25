@@ -104,21 +104,27 @@ pub fn try_render_gmsf_grid_mono(
                         let sub_id = gear.gear_data[s * 2];
                         let sub_y = gear.gear_data[s * 2 + 1];
                         if sub_id != 0 && is_musical_note_id(sub_id) {
-                            if let Some(wav) = waveform_slot(sub_id, sub_y)
+                            let cached = waveform_slot(sub_id, sub_y)
                                 .and_then(|slot| wav_cache.get(slot))
-                                .and_then(|o| o.as_deref())
-                            {
+                                .and_then(|o| o.as_deref());
+                            if let Some(wav) = cached {
                                 mix_add_waveform(&mut mix_buffer, wav, onset_f, gain);
+                            } else {
+                                let wav = bank.get_note_waveform(sub_id, sub_y);
+                                mix_add_waveform(&mut mix_buffer, &wav, onset_f, gain);
                             }
                         }
                     }
                 }
                 Cell::Note(id) if is_musical_note_id(*id) => {
-                    if let Some(wav) = waveform_slot(*id, y as u8)
+                    let cached = waveform_slot(*id, y as u8)
                         .and_then(|slot| wav_cache.get(slot))
-                        .and_then(|o| o.as_deref())
-                    {
+                        .and_then(|o| o.as_deref());
+                    if let Some(wav) = cached {
                         mix_add_waveform(&mut mix_buffer, wav, onset_f, 0.35);
+                    } else {
+                        let wav = bank.get_note_waveform(*id, y as u8);
+                        mix_add_waveform(&mut mix_buffer, &wav, onset_f, 0.35);
                     }
                 }
                 _ => {}

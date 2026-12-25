@@ -292,7 +292,7 @@ pub fn try_unroll_gmsu_events(
 
     let mut rep_grid = vec![0u8; rows * width];
     for e in &project.events {
-        if e.is_repeat() {
+        if e.note_id == ID_REPEAT_START || e.note_id == ID_REPEAT_END {
             let c = round_half_up_clamped(e.tick as f64 / st as f64).clamp(0, (width - 1) as i64)
                 as usize;
             let r = (e.row_y as usize).min(rows - 1);
@@ -301,6 +301,12 @@ pub fn try_unroll_gmsu_events(
                 *slot = e.note_id;
             }
         }
+    }
+
+    if end_tick.is_some_and(|et| et < start_tick)
+        || (start_tick as u64) >= (width as u64).saturating_mul(st as u64)
+    {
+        return Ok((Vec::new(), Vec::new(), 0));
     }
 
     let start_c = (start_tick / st).min((width - 1) as u32) as usize;
@@ -703,5 +709,88 @@ mod tests {
         // First pass has only tick 110; second pass (offset +360) has 440 and 470.
         let ticks: Vec<u32> = events.iter().map(|e| e.tick).collect();
         assert_eq!(ticks, vec![110, 440, 470]);
+    }
+
+    #[test]
+    fn test_try_unroll_gmsu_events_out_of_range_and_inverted_slice_return_empty() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.duration_ticks = 360;
+        proj.events = vec![
+            GMSUEvent::new(
+                0,
+                120,
+                2,
+                ID_REPEAT_START as i32,
+                0,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ),
+            GMSUEvent::new(
+                240,
+                120,
+                2,
+                ID_REPEAT_END as i32,
+                0,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ),
+            GMSUEvent::new(0, 60, 0, 1, 2, 100, 60, 100, Some("piano"), None),
+        ];
+
+        // start_tick past EOF (width * st == 360)
+        let (evs, tl, dur) = try_unroll_gmsu_events(&proj, 1000, None, Some(120)).unwrap();
+        assert!(evs.is_empty());
+        assert!(tl.is_empty());
+        assert_eq!(dur, 0);
+
+        // Inverted range end_tick < start_tick
+        let (evs2, tl2, dur2) = try_unroll_gmsu_events(&proj, 240, Some(120), Some(120)).unwrap();
+        assert!(evs2.is_empty());
+        assert!(tl2.is_empty());
+        assert_eq!(dur2, 0);
+    }
+
+    #[test]
+    fn test_try_unroll_gmsu_events_ignores_malformed_repeat_note_id() {
+        let mut proj = GMSUProject::new(480, 120.0);
+        proj.duration_ticks = 360;
+        proj.events = vec![
+            // Malformed cell_type == 2 with invalid note_id == 99 at col 1, row 0
+            GMSUEvent::new(120, 120, 2, 99, 0, 100, 60, 127, Some("other"), None),
+            // Valid repeat start at col 1, row 0 (must not be shadowed by note_id 99)
+            GMSUEvent::new(
+                120,
+                120,
+                2,
+                ID_REPEAT_START as i32,
+                0,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ),
+            GMSUEvent::new(
+                240,
+                120,
+                2,
+                ID_REPEAT_END as i32,
+                0,
+                100,
+                60,
+                127,
+                Some("other"),
+                None,
+            ),
+        ];
+
+        let (_, tl, _) = try_unroll_gmsu_events(&proj, 0, None, Some(120)).unwrap();
+        assert_eq!(tl, vec![0, 1, 2, 1, 2]);
     }
 }

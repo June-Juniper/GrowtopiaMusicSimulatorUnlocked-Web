@@ -571,6 +571,17 @@ pub fn heatmap_density_color(density: u32) -> Color32 {
     }
 }
 
+/// Returns high-contrast text color for a heatmap density cell:
+/// white on dark background (`<=14`) or red (`>30`), black on bright amber (`15..=30`).
+#[inline]
+pub(crate) fn heatmap_text_color(density: u32) -> Color32 {
+    if (15..=30).contains(&density) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
 /// Renders the 36px Crowded Notes Map (`canvas_heatmap`) green/yellow/red collision strip.
 pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapResponse {
     let desired_w = ui.available_width().max(240.0);
@@ -662,11 +673,7 @@ pub fn show_collision_heatmap(ui: &mut Ui, data: &HeatmapData<'_>) -> HeatmapRes
             Align2::CENTER_CENTER,
             density.to_string(),
             FontId::monospace(9.5),
-            if density > 14 {
-                Color32::WHITE
-            } else {
-                Color32::BLACK
-            },
+            heatmap_text_color(density),
         );
     }
 
@@ -710,6 +717,12 @@ mod tests {
         assert_eq!(heatmap_density_color(15), hex("#ffcc00"));
         assert_eq!(heatmap_density_color(30), hex("#ffcc00"));
         assert_eq!(heatmap_density_color(31), hex("#ff3333"));
+
+        assert_eq!(heatmap_text_color(1), Color32::WHITE);
+        assert_eq!(heatmap_text_color(14), Color32::WHITE);
+        assert_eq!(heatmap_text_color(15), Color32::BLACK);
+        assert_eq!(heatmap_text_color(30), Color32::BLACK);
+        assert_eq!(heatmap_text_color(31), Color32::WHITE);
     }
 
     #[test]

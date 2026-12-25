@@ -89,9 +89,11 @@ pub(super) fn draw_gmsu_layers(
         hh,
         rh,
         st,
+        page_start_t,
         page_end_t,
         render_start_t,
         render_end_t,
+        end_t,
         vp,
         data,
         atlas,
@@ -125,9 +127,9 @@ fn draw_gmsu_ruler_and_grid(
     } else {
         (data.range_end_tick, data.range_start_tick)
     };
-    let rx0 = vp.tick_to_x(st_t as f32).max(lw);
-    let rx1 = vp.tick_to_x(en_t as f32).min(w);
-    draw_range_highlight(rx0, rx1, hh, grid_bottom, out);
+    let raw_rx0 = vp.tick_to_x(st_t as f32);
+    let raw_rx1 = vp.tick_to_x(en_t as f32);
+    draw_range_highlight(raw_rx0, raw_rx1, lw, w, hh, grid_bottom, out);
 
     // Sub-step snap division lines
     let snap_q = vp.snap_step_ticks;
@@ -499,18 +501,26 @@ fn draw_gmsu_events(
     hh: f32,
     rh: f32,
     st: u32,
+    page_start_t: u32,
     page_end_t: u32,
     render_start_t: u32,
     render_end_t: u32,
+    end_t: u32,
     vp: &SequencerViewportState,
     data: &SequencerRenderData,
     atlas: &mut GlyphAtlas,
     scratch: &mut SequencerBatchScratch,
     out: &mut SequencerBatch,
 ) {
+    if vp.page_mode_100 && end_t < page_start_t {
+        scratch.visible_gmsu.clear();
+        return;
+    }
     let ev_list = &data.gmsu_events;
     let cutoff_t: u64 = if vp.page_mode_100 {
-        page_end_t as u64
+        (render_end_t as u64)
+            .saturating_add(1)
+            .min(page_end_t as u64)
     } else {
         (render_end_t as u64).saturating_add(1)
     };
@@ -519,11 +529,18 @@ fn draw_gmsu_events(
     } else {
         ev_list.iter().map(|e| e.duration_ticks).max().unwrap_or(0)
     };
-    let start_search_t = render_start_t.saturating_sub(max_dur);
+    // Pad lookback for minimum visual quad widths (up to 16pt for RepeatStart/RepeatEnd + 1pt x0 offset).
+    let min_vis_ticks = (17.0 / vp.pixels_per_tick.max(1e-6)).ceil() as u32;
+    let start_search_t = render_start_t.saturating_sub(max_dur.max(min_vis_ticks));
     let start_idx = if data.is_dragging_move {
         0
     } else {
         ev_list.partition_point(|e| e.tick < start_search_t)
+    };
+    let min_vis_x = if vp.page_mode_100 {
+        lw.max(vp.tick_to_x(page_start_t as f32))
+    } else {
+        lw
     };
 
     let white = [1.0, 1.0, 1.0, 1.0];
@@ -542,9 +559,6 @@ fn draw_gmsu_events(
             }
         }
         let ev_end_t = ev.tick.saturating_add(ev.duration_ticks.max(1));
-        if ev_end_t < render_start_t {
-            continue;
-        }
         let x0 = vp.tick_to_x(ev.tick as f32) + 1.0;
         let x1 = match ev.kind {
             RenderEventKind::RepeatStart | RenderEventKind::RepeatEnd => {
@@ -552,6 +566,9 @@ fn draw_gmsu_events(
             }
             _ => (vp.tick_to_x(ev_end_t as f32) - 1.0).max(x0 + 5.0),
         };
+        if x1 <= min_vis_x {
+            continue;
+        }
         let raw_y0 = vp.row_to_y(ev.row_y) + 1.0;
         let y1 = raw_y0 + rh - 2.0;
         if y1 <= hh + 1.0 {

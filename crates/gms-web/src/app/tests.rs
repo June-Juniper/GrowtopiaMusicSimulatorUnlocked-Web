@@ -16,8 +16,9 @@ use crate::api::{AutoSweepRequest, CompactRequest};
 use super::playback::resolve_gmsu_playhead_tick;
 use super::projection::{build_gmsf_grid_from_project, build_gmsf_grid_from_project_with_opts};
 use super::transforms::{
-    apply_song_settings_to_project, format_gear_row_label, format_gear_slot_label,
-    reassign_project_instrument, shift_gear_data_rows, transpose_project_events,
+    apply_song_settings_to_project, format_cursor_drum_label, format_gear_row_label,
+    format_gear_slot_label, reassign_project_instrument, shift_gear_data_rows,
+    transpose_project_events,
 };
 use super::{GmsWebStudioApp, StudioTool, UndoEntry};
 
@@ -1430,16 +1431,25 @@ fn format_gear_slot_and_row_labels_render_cleanly() {
     assert_eq!(format_gear_slot_label(3), "Flat Piano");
     assert_eq!(format_gear_slot_label(7), "Drum");
 
-    assert_eq!(format_gear_row_label(0, 6), "—");
-    assert_eq!(format_gear_row_label(ID_AUDIO_GEAR, 6), "—");
-    assert_eq!(format_gear_row_label(1, 0), "0: B");
-    assert_eq!(format_gear_row_label(1, 6), "6: C");
-    assert_eq!(format_gear_row_label(2, 6), "6: C#");
-    assert_eq!(format_gear_row_label(3, 6), "6: Cb");
-    assert_eq!(format_gear_row_label(1, 99), "13: c");
-    assert_eq!(format_gear_row_label(7, 0), "0: Kick");
-    assert_eq!(format_gear_row_label(7, 6), "6: Crash");
-    assert_eq!(format_gear_row_label(7, 7), "7: Kick");
+    assert_eq!(format_gear_row_label(0, 6, false), "—");
+    assert_eq!(format_gear_row_label(ID_AUDIO_GEAR, 6, false), "—");
+    assert_eq!(format_gear_row_label(1, 0, false), "0: B");
+    assert_eq!(format_gear_row_label(1, 6, false), "6: C");
+    assert_eq!(format_gear_row_label(2, 6, false), "6: C#");
+    assert_eq!(format_gear_row_label(3, 6, false), "6: Cb");
+    assert_eq!(format_gear_row_label(1, 99, false), "13: c");
+    assert_eq!(format_gear_row_label(7, 0, false), "0: Kick");
+    assert_eq!(format_gear_row_label(7, 6, false), "6: Crash");
+    assert_eq!(format_gear_row_label(7, 7, false), "7: Kick");
+    assert_eq!(format_gear_row_label(7, 13, false), "13: Crash");
+    assert_eq!(format_gear_row_label(7, 7, true), "7: Crash");
+    assert_eq!(format_gear_row_label(7, 13, true), "13: Kick");
+
+    assert_eq!(format_cursor_drum_label(6, false), "-");
+    assert_eq!(format_cursor_drum_label(7, false), "Kick");
+    assert_eq!(format_cursor_drum_label(13, false), "Crash");
+    assert_eq!(format_cursor_drum_label(7, true), "Crash");
+    assert_eq!(format_cursor_drum_label(13, true), "Kick");
 }
 
 #[test]
@@ -2451,4 +2461,152 @@ fn handle_viewport_input_ignores_competing_buttons_mid_drag() {
     run_viewport_frame(&mut app, vec![egui::Event::PointerMoved(grid_empty_drag)]);
     assert!(matches!(app.sel.drag_op, DragOperation::Pan { .. }));
     assert_eq!(app.doc.project.events.len(), 1);
+}
+
+#[test]
+fn apply_selected_note_panel_edits_preserves_audio_gear_clears_when_changed_and_rejects_blank() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    let mut gd = [0u8; 10];
+    gd[0] = 4; // Bass
+    gd[1] = 8; // row 8 => MIDI 28 + 10 = 38
+    app.doc.project.events.push(GMSUEvent::new(
+        0,
+        120,
+        1,
+        ID_AUDIO_GEAR as i32,
+        6,
+        90,
+        38,
+        114,
+        Some("audio_gear"),
+        Some(&gd),
+    ));
+    app.sel.selected_idx = Some(0);
+    app.sync_selected_inspector();
+
+    // 1. Editing tick/row/vol on an AudioGear keeps key="audio_gear" and derives raw_midi from gear_data
+    app.note_panel.ev_tick = 240;
+    app.note_panel.ev_row = 2;
+    app.note_panel.ev_vol = 80;
+    app.apply_selected_note_panel_edits();
+    assert_eq!(app.doc.project.events[0].cell_type, 1);
+    assert_eq!(app.doc.project.events[0].key, "audio_gear");
+    assert_eq!(app.doc.project.events[0].gear_data, gd);
+    assert_eq!(
+        app.doc.project.events[0].raw_midi,
+        app.doc.project.compute_raw_midi_for_cell(4, 8)
+    );
+    assert_eq!(app.note_panel.ev_midi, app.doc.project.events[0].raw_midi);
+
+    // 2. Switching to ID_BLANK (8) is disallowed; switching to plain Piano (1) clears gear_data
+    app.note_panel.ev_nid = gms_core_public::registry::ID_BLANK;
+    app.apply_selected_note_panel_edits();
+    assert_ne!(
+        app.doc.project.events[0].note_id,
+        gms_core_public::registry::ID_BLANK
+    );
+    assert_eq!(app.doc.project.events[0].cell_type, 0);
+    assert_eq!(app.doc.project.events[0].gear_data, [0u8; 10]);
+    assert_eq!(app.note_panel.gear_slots, [(0, 0); 5]);
+}
+
+#[test]
+fn draw_audio_gear_uses_audio_gear_key_not_other() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.tools.tool = StudioTool::Draw;
+    app.tools.active_note_id = ID_AUDIO_GEAR;
+    app.handle_primary_press(Pos2::ZERO, Pos2::ZERO, 0, 6, Modifiers::NONE, 2.0);
+    app.finish_drag_op();
+    assert_eq!(app.doc.project.events.len(), 1);
+    assert_eq!(app.doc.project.events[0].cell_type, 1);
+    assert_eq!(app.doc.project.events[0].key, "audio_gear");
+
+    app.tools.vp.view_mode = SequencerViewMode::Gmsf;
+    assert!(app.place_gmsf_cell_if_absent(120, 5, false));
+    assert_eq!(app.doc.project.events.len(), 2);
+    assert_eq!(app.doc.project.events[1].cell_type, 1);
+    assert_eq!(app.doc.project.events[1].key, "audio_gear");
+}
+
+#[test]
+fn timeline_edits_shift_tempo_map_and_c5_pinned_ranges() {
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.doc.project = GMSUProject::new(480, 120.0);
+    app.doc.project.duration_ticks = 1440;
+    // Tempo changes: 0 -> 120 BPM (500k), 480 -> 150 BPM (400k), 960 -> 100 BPM (600k)
+    app.doc.project.tempo_map = vec![(0, 500_000), (480, 400_000), (960, 600_000)];
+    app.compact5.c5_pinned_ranges = vec![(120, 360), (480, 720), (1080, 1320)];
+
+    // 1. Insert silence of 240 ticks at tick 480
+    app.sel.range_start_tick = 480;
+    app.sel.range_end_tick = 720;
+    app.action_insert_silence_range();
+    assert_eq!(
+        app.doc.project.tempo_map,
+        vec![(0, 500_000), (720, 400_000), (1200, 600_000)]
+    );
+    assert_eq!(
+        app.compact5.c5_pinned_ranges,
+        vec![(120, 360), (720, 960), (1320, 1560)]
+    );
+
+    // 2. Ripple delete [240..720) -> preserves 150 BPM (400k) at tick 240 and shifts 1200 -> 720
+    app.sel.range_start_tick = 240;
+    app.sel.range_end_tick = 720;
+    app.action_ripple_delete_range();
+    assert_eq!(
+        app.doc.project.tempo_map,
+        vec![(0, 500_000), (240, 400_000), (720, 600_000)]
+    );
+    assert_eq!(
+        app.compact5.c5_pinned_ranges,
+        vec![(120, 240), (240, 480), (840, 1080)]
+    );
+
+    // 3. Trim Outside keeping [360..840): effective tempo at 360 is 400k -> placed at tick 0;
+    //    720 shifts to 360; pinned ranges clamp & shift to [0..480)
+    app.sel.range_start_tick = 360;
+    app.sel.range_end_tick = 840;
+    app.action_trim_to_selected_range();
+    assert_eq!(
+        app.doc.project.tempo_map,
+        vec![(0, 400_000), (360, 600_000)]
+    );
+    assert_eq!(app.compact5.c5_pinned_ranges, vec![(0, 120)]);
+}
+
+#[test]
+fn apply_compact_result_gmsu_resets_q_step_ticks_and_pinned_ranges() {
+    use crate::api::{encode_gmsu_b64, CompactTrackResultDto};
+
+    let mut app = GmsWebStudioApp::new_for_test();
+    app.timing_panel.q_step_ticks = 240;
+    app.compact5.c5_pinned_ranges = vec![(0, 480)];
+
+    let compacted = GMSUProject::new(480, 140.0);
+    let dto = CompactTrackResultDto {
+        tempo_mode: "uniform".to_string(),
+        gap_mode: "rhythm_safe".to_string(),
+        orig_cols: 400,
+        final_cols: 280,
+        orig_bpm: 120,
+        final_bpm: 140,
+        passes_executed: 1,
+        macro_loops: 1,
+        macro_saved: 100,
+        micro_loops: 1,
+        micro_saved: 20,
+        hcomp_saved: 0,
+        collisions: 0,
+        fits_target: true,
+        payoff_score: 99.0,
+        output_format: "gmsu".to_string(),
+        output_base64: encode_gmsu_b64(&compacted),
+        gmsu_base64: None,
+    };
+
+    app.apply_compact_result(&dto, false);
+    assert_eq!(app.timing_panel.q_step_ticks, 0);
+    assert!(app.compact5.c5_pinned_ranges.is_empty());
+    assert_eq!(app.doc.project.bpm, 140);
 }

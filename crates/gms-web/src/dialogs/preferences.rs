@@ -67,6 +67,15 @@ impl PreferencesDialogState {
         *self = Self::from_settings(current);
         self.open = true;
     }
+
+    pub fn sync_draft_and_validate(&mut self) {
+        self.draft.project_defaults.base_midi = if self.base_midi_auto {
+            BaseMidiSetting::Mode("auto".to_string())
+        } else {
+            BaseMidiSetting::Fixed(self.base_midi_num.clamp(0, 127))
+        };
+        self.draft.validate();
+    }
 }
 
 pub(super) fn show_preferences_dialog(
@@ -127,7 +136,7 @@ pub(super) fn show_preferences_dialog(
                     ui.set_max_width((inner_max_w - 12.0).max(1.0));
                     match st.active_tab {
                         PrefsTab::Ui => show_prefs_ui(ui, &mut st.draft),
-                        PrefsTab::Gpu => show_prefs_gpu(ui, &mut st.draft, active_adapter, actions),
+                        PrefsTab::Gpu => show_prefs_gpu(ui, st, active_adapter, actions),
                         PrefsTab::Audio => show_prefs_audio(
                             ui,
                             &mut st.draft,
@@ -157,14 +166,8 @@ pub(super) fn show_preferences_dialog(
                     });
                 }
                 if ui.button("Export JSON...").clicked() {
-                    let mut clean = st.draft.clone();
-                    clean.project_defaults.base_midi = if st.base_midi_auto {
-                        BaseMidiSetting::Mode("auto".to_string())
-                    } else {
-                        BaseMidiSetting::Fixed(st.base_midi_num.clamp(0, 127))
-                    };
-                    clean.validate();
-                    match clean.to_json_string_pretty() {
+                    st.sync_draft_and_validate();
+                    match st.draft.to_json_string_pretty() {
                         Ok(json) => {
                             if let Err(e) = trigger_file_download(
                                 "gms_settings.json",
@@ -195,12 +198,7 @@ pub(super) fn show_preferences_dialog(
                  actions: &mut Vec<DialogAction>,
                  close_clicked: &mut bool| {
                     if ui.button(RichText::new("Save & Apply").strong()).clicked() {
-                        st.draft.project_defaults.base_midi = if st.base_midi_auto {
-                            BaseMidiSetting::Mode("auto".to_string())
-                        } else {
-                            BaseMidiSetting::Fixed(st.base_midi_num.clamp(0, 127))
-                        };
-                        st.draft.validate();
+                        st.sync_draft_and_validate();
                         actions.push(DialogAction::ApplySettings(st.draft.clone()));
                         *close_clicked = true;
                     }
@@ -352,10 +350,11 @@ fn gpu_pref_label(value: &str) -> &str {
 
 fn show_prefs_gpu(
     ui: &mut Ui,
-    s: &mut AppSettings,
+    st: &mut PreferencesDialogState,
     active_adapter: &str,
     actions: &mut Vec<DialogAction>,
 ) {
+    let s = &mut st.draft;
     ui.horizontal_wrapped(|ui| {
         ui.label("Active GPU Adapter:");
         ui.add(
@@ -418,7 +417,8 @@ fn show_prefs_gpu(
     );
     ui.add_space(6.0);
     if ui.button("Apply GPU Preference & Reload Page").clicked() {
-        actions.push(DialogAction::ApplySettingsAndReload(s.clone()));
+        st.sync_draft_and_validate();
+        actions.push(DialogAction::ApplySettingsAndReload(st.draft.clone()));
     }
 }
 
